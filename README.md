@@ -1,8 +1,9 @@
 # Order-system-webportal
 
-A customer + staff web portal for a small services business: individual and
-business customers submit orders across several service lines (translation,
-hotel, venue, transport, scheduling), staff work them through a shared queue,
+A customer + staff web portal for TransCOM Language Service: individual and
+organisation customers build orders from the published service price list
+(accommodation, meals, transport, training facilities) or raise a
+translation/venue/scheduling request, staff work them through a shared queue,
 and money follows either a pay-now or bill-monthly path.
 
 **Stack:** Python + Flask + SQLite, vanilla HTML/CSS/JS frontend, no build step.
@@ -13,13 +14,13 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (79 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (144 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
 Environment overrides: `PORTAL_SECRET_KEY` (set this in production — the
 built-in dev key is printed as a warning on start), `PORTAL_DB`,
-`PORTAL_TOKEN_TTL`.
+`PORTAL_TOKEN_TTL`, `PORTAL_USD_THB` (the indicative USD→THB display rate).
 
 ### Demo accounts
 
@@ -32,24 +33,56 @@ built-in dev key is printed as a warning on start), `PORTAL_DB`,
 | alex@globex.example | password123 | business admin (Globex, invoice-billed) |
 | jordan@globex.example | password123 | business user (Globex) |
 
-New individual customers can also sign themselves up from the login screen.
+Customers sign themselves up from the login screen, as an **individual** or as
+an **organisation** (which creates the organisation and makes them its
+administrator). Signup can only ever produce a customer account — staff and
+administrator logins exist solely through *Accounts*, which only an
+administrator can reach.
+
+### What signup asks for
+
+| | Individual | Organisation |
+|---|---|---|
+| Required | full name, email, password, phone | organisation name, contact person, work email, password, phone, billing address |
+| Optional | country, address | tax / company registration ID, country |
+
+An organisation starts on **prepaid** terms; an administrator switches it to
+monthly invoicing (and sets the payment terms) once it's approved.
 
 ## What it does
 
-- **Polymorphic orders.** One `orders` table plus a JSON detail row per order,
-  so a new service type is a dictionary entry in `SERVICE_TYPES` — no
-  migration, and the order form, validation and filters all pick it up.
+- **Orders are baskets.** One order holds many services, each priced from the
+  published list: unit price × the quantities it is sold in. A 3-star double
+  with breakfast at 65 USD per room/night × 5 rooms × 2 nights is 650 USD, and
+  the nights are worked out from the check-in and check-out dates. Transport
+  multiplies vehicles × days, meals and gym time multiply people × days, pool
+  hire multiplies days. The order total, its currency and its due date all
+  follow the lines.
+- **The price list is data.** `CATALOGUE_SEED` holds the published codes
+  (ACC-01A … FCI-02B) with their units; an administrator re-prices or adds
+  services on the *Price list* page. Each line copies the price and wording it
+  was sold at, so re-pricing never rewrites an order already quoted.
+- **Role-gated accounts.** Customers sign themselves up (individual or
+  organisation). Staff and administrator logins come only from
+  `POST /api/team`, which administrators can call; an organisation
+  administrator can add seats inside their own organisation and nothing else.
+- **Polymorphic requests too.** Anything not on the price list is still a
+  typed request (translation, hotel, venue, transport, scheduling) with its own
+  fields, defined in `SERVICE_TYPES` — no migration to add one.
 - **A lifecycle both sides drive.** Staff move an order through the full
   state machine; customers accept or decline their quote and can pull a
   request that hasn't been worked yet. Illegal jumps are refused server-side
   and every change lands in `status_history`.
-- **Quote → accept → pay.** Staff price an order in one action, the customer
-  is notified, accepts, and pays their own balance (a simulated gateway).
-  Payment status is always derived from the payment rows, refunds included.
+- **Quote → accept → pay.** A price-list order quotes itself from its lines;
+  anything else staff price in one action. The customer is notified, accepts,
+  and pays their own balance (a simulated gateway). Payment status is always
+  derived from the payment rows, refunds included.
 - **Invoice billing for organisations.** Delivered orders for an
-  invoice-billed org accrue into a generated monthly invoice; settling the
-  invoice settles its line items, so an order's payment state never disagrees
-  with the invoice it was billed on.
+  invoice-billed org accrue into a generated monthly invoice, which shows the
+  arithmetic behind every line rather than one opaque figure. Invoices are
+  single-currency (price-list work is USD, older orders THB), and settling one
+  settles its orders, so an order's payment state never disagrees with the
+  invoice it was billed on.
 - **Vendors.** Hotel/venue/transport orders carry a supplier and a cost, which
   gives staff a per-order margin and a revenue dashboard that nets it off.
 - **Messages per order,** with staff-only internal notes, replacing the
@@ -72,9 +105,10 @@ frontend and test suite in one file, in that order. The sections are:
 | Config + schema | env overrides, `SCHEMA_SQL`, `COLUMN_ADDITIONS` |
 | Domain logic | service types, status machine, money rules, validation |
 | Auth + database | hashing, JWT, request-scoped connections, `ensure_schema` |
-| Seed data | one org, six users, three vendors, an order per lifecycle stage |
-| API routes | `/api/*` — auth, orders, messages, payments, vendors, invoices, notifications, stats |
-| Frontend | CSS, shared JS, and the eight pages, served as strings |
+| Seed data | the price list, one org, six users, three vendors, an order per lifecycle stage plus a worked price-list order |
+| Catalogue | pricing units, the published price list, line-total maths |
+| API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
+| Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
 
 `ensure_schema()` runs on every start: new tables and columns are added to an
@@ -82,7 +116,14 @@ existing `portal.db` in place, so upgrading doesn't mean `--reset`.
 
 Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
-`/account.html`.
+`/catalogue.html` (price list), `/team.html` (accounts), `/account.html`.
+
+### Currency
+
+The price list is published in USD, so price-list orders are priced, quoted
+and billed in USD. Screens show an indicative THB figure beside USD totals,
+converted at `PORTAL_USD_THB` (default 36.0) — display only, never charged and
+never stored. Older single-service orders remain in THB.
 
 ### `work-order-portal/`
 
@@ -94,20 +135,23 @@ current one.
 ## Not yet built
 
 - File attachments on orders (source documents, signed quotes).
+- Translation and interpreting rates: they aren't on the published price list,
+  so staff add them as a custom priced line on the order.
+- Live FX: the USD→THB hint is a fixed configured rate, not a market rate.
 - Email/SMS delivery — notifications are in-app only; `notify()` is the one
   place a provider would hook in.
 - A real payment gateway: `POST /api/orders/:id/pay` simulates a successful
   charge rather than redirecting and waiting on a webhook.
-- Multi-currency conversion (the schema carries a currency per order and
-  payment, but every rate is 1:1).
-- Admin screens for creating staff and business accounts — those are seeded
-  or inserted directly today.
+- Emailing a customer their temporary password: an administrator reads it off
+  the screen once and passes it on.
 
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and covers auth and registration, per-role visibility, the order
-lifecycle from both sides, quoting, payments and refunds, messages and
-internal notes, vendors, invoice generation and settlement, notifications,
-stats, every page rendering, and the schema upgrade path. Run it after any
-change in here.
+database and runs 144 checks: signup for both account types (and that signup
+can't grant itself a staff role), who may create which accounts, per-role
+visibility, the order lifecycle from both sides, the price list and the
+line-item arithmetic, quoting, payments and refunds, messages and internal
+notes, vendors, invoice generation and settlement, notifications, stats, every
+page rendering, and the schema upgrade path — including rebuilding an older
+`orders` table in place. Run it after any change in here.

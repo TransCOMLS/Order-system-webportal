@@ -66,7 +66,11 @@ JWT_SECRET_KEY = os.environ.get("PORTAL_SECRET_KEY") or DEV_SECRET_KEY
 TOKEN_TTL_HOURS = int(os.environ.get("PORTAL_TOKEN_TTL") or 12)
 PBKDF2_ITERATIONS = 200_000
 
-DEFAULT_CURRENCY = "THB"
+DEFAULT_CURRENCY = "THB"          # legacy single-service orders
+CATALOGUE_CURRENCY = "USD"        # the published service price list is in USD
+# Indicative only, for the "≈ THB" hint next to USD totals. Set the real rate
+# you bill at with PORTAL_USD_THB; nothing is charged in THB on this rate.
+USD_THB_RATE = float(os.environ.get("PORTAL_USD_THB") or 36.0)
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 100
 MAX_TEXT_LENGTH = 2000
@@ -93,6 +97,10 @@ CREATE TABLE IF NOT EXISTS organizations (
     billing_type         TEXT NOT NULL DEFAULT 'prepaid' CHECK (billing_type IN ('prepaid','invoice')),
     billing_terms_days   INTEGER NOT NULL DEFAULT 30,
     primary_contact_email TEXT,
+    tax_id               TEXT,
+    billing_address      TEXT,
+    phone                TEXT,
+    country              TEXT,
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -105,8 +113,12 @@ CREATE TABLE IF NOT EXISTS users (
     role           TEXT NOT NULL CHECK (role IN ('individual','business_admin','business_user','staff','admin')),
     org_id         INTEGER REFERENCES organizations(id),
     skills         TEXT,
+    phone          TEXT,
+    country        TEXT,
+    address        TEXT,
     is_active      INTEGER NOT NULL DEFAULT 1,
     last_login_at  TEXT,
+    created_by     INTEGER REFERENCES users(id),
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -128,6 +140,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     period_start  TEXT NOT NULL,
     period_end    TEXT NOT NULL,
     total_amount  REAL NOT NULL DEFAULT 0,
+    currency      TEXT NOT NULL DEFAULT 'THB',
     status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','sent','paid','overdue')),
     due_date      TEXT,
     reference     TEXT,
@@ -139,7 +152,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id        INTEGER NOT NULL REFERENCES users(id),
     org_id             INTEGER REFERENCES organizations(id),
-    service_type       TEXT NOT NULL CHECK (service_type IN ('translation','hotel','venue','transport','scheduling')),
+    service_type       TEXT NOT NULL CHECK (service_type IN ('translation','hotel','venue','transport','scheduling','package')),
     status             TEXT NOT NULL DEFAULT 'requested'
                        CHECK (status IN ('requested','quoted','confirmed','in_progress','completed','closed','cancelled','on_hold')),
     assigned_staff_id  INTEGER REFERENCES users(id),
@@ -153,6 +166,35 @@ CREATE TABLE IF NOT EXISTS orders (
     invoice_id         INTEGER REFERENCES invoices(id),
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS catalogue_items (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    code           TEXT NOT NULL UNIQUE,
+    category       TEXT NOT NULL,
+    description    TEXT NOT NULL,
+    unit_price     REAL NOT NULL,
+    currency       TEXT NOT NULL DEFAULT 'USD',
+    pricing_unit   TEXT NOT NULL,
+    notes          TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS order_items (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id           INTEGER NOT NULL REFERENCES orders(id),
+    catalogue_item_id  INTEGER REFERENCES catalogue_items(id),
+    code               TEXT,
+    description        TEXT NOT NULL,
+    pricing_unit       TEXT NOT NULL,
+    unit_price         REAL NOT NULL,
+    currency           TEXT NOT NULL DEFAULT 'USD',
+    quantities         TEXT NOT NULL DEFAULT '{}',
+    details            TEXT NOT NULL DEFAULT '{}',
+    line_total         REAL NOT NULL DEFAULT 0,
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS order_details (
@@ -201,6 +243,8 @@ CREATE TABLE IF NOT EXISTS payments (
     paid_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_catalogue_code ON catalogue_items(code);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_org ON orders(org_id);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
@@ -218,6 +262,16 @@ COLUMN_ADDITIONS = {
     "users": [
         ("is_active", "INTEGER NOT NULL DEFAULT 1"),
         ("last_login_at", "TEXT"),
+        ("phone", "TEXT"),
+        ("country", "TEXT"),
+        ("address", "TEXT"),
+        ("created_by", "INTEGER REFERENCES users(id)"),
+    ],
+    "organizations": [
+        ("tax_id", "TEXT"),
+        ("billing_address", "TEXT"),
+        ("phone", "TEXT"),
+        ("country", "TEXT"),
     ],
     "orders": [
         ("vendor_id", "INTEGER REFERENCES vendors(id)"),
@@ -227,6 +281,7 @@ COLUMN_ADDITIONS = {
     "invoices": [
         ("reference", "TEXT"),
         ("paid_at", "TEXT"),
+        ("currency", "TEXT NOT NULL DEFAULT 'THB'"),
     ],
     "payments": [
         ("recorded_by", "INTEGER REFERENCES users(id)"),
@@ -270,6 +325,14 @@ SERVICE_TYPES = {
         "required": ["appointment_time", "duration_minutes", "location"],
         "optional": ["notes"],
     },
+    # A basket built from the published price list: the detail lives on the
+    # order's line items rather than in one set of order-level fields.
+    "package": {
+        "label": "Price-list order",
+        "required": [],
+        "optional": ["group_name", "reference", "notes"],
+        "catalogue": True,
+    },
 }
 
 # Kept as its own name because the seed data and tests read it directly.
@@ -304,6 +367,204 @@ TERMINAL_STATUSES = ("closed", "cancelled")
 BILLABLE_STATUSES = ("completed", "closed")
 
 PAYMENT_METHODS = ("card", "bank_transfer", "cash", "invoice", "refund")
+
+
+# --------------------------------------------------------------------------
+# Service catalogue + line-item pricing
+#
+# An order is a basket: each line names a catalogue item and the quantities
+# that item is sold in, and the line total is the published unit price times
+# those quantities — 65 USD per room/night x 5 rooms x 2 nights = 650 USD.
+# The unit price and description are copied onto the line when it is added, so
+# re-pricing the catalogue never rewrites an order that is already out.
+# --------------------------------------------------------------------------
+
+PRICING_UNITS = {
+    "per_room_night": {
+        "label": "per room / night",
+        "dimensions": [{"key": "rooms", "label": "Rooms"}, {"key": "nights", "label": "Nights"}],
+        "detail_fields": [
+            {"key": "check_in", "label": "Check-in", "type": "date"},
+            {"key": "check_out", "label": "Check-out", "type": "date"},
+            {"key": "notes", "label": "Rooming notes", "type": "text"},
+        ],
+        "derive": {"key": "nights", "from": ("check_in", "check_out"), "inclusive": False},
+    },
+    "per_person_day": {
+        "label": "per person / day",
+        "dimensions": [{"key": "people", "label": "People"}, {"key": "days", "label": "Days"}],
+        "detail_fields": [
+            {"key": "start_date", "label": "First day", "type": "date"},
+            {"key": "end_date", "label": "Last day", "type": "date"},
+            {"key": "notes", "label": "Notes", "type": "text"},
+        ],
+        "derive": {"key": "days", "from": ("start_date", "end_date"), "inclusive": True},
+    },
+    "per_vehicle_day": {
+        "label": "per vehicle / day",
+        "dimensions": [{"key": "vehicles", "label": "Vehicles"}, {"key": "days", "label": "Days"}],
+        "detail_fields": [
+            {"key": "start_date", "label": "First day", "type": "date"},
+            {"key": "end_date", "label": "Last day", "type": "date"},
+            {"key": "pickup", "label": "Pick-up", "type": "text"},
+            {"key": "dropoff", "label": "Drop-off", "type": "text"},
+            {"key": "pickup_time", "label": "Pick-up time", "type": "text"},
+            {"key": "notes", "label": "Notes", "type": "text"},
+        ],
+        "derive": {"key": "days", "from": ("start_date", "end_date"), "inclusive": True},
+    },
+    "per_day": {
+        "label": "per day",
+        "dimensions": [{"key": "days", "label": "Days"}],
+        "detail_fields": [
+            {"key": "start_date", "label": "First day", "type": "date"},
+            {"key": "end_date", "label": "Last day", "type": "date"},
+            {"key": "people", "label": "Expected attendance", "type": "number"},
+            {"key": "notes", "label": "Notes", "type": "text"},
+        ],
+        "derive": {"key": "days", "from": ("start_date", "end_date"), "inclusive": True},
+    },
+    "per_unit": {
+        "label": "per unit",
+        "dimensions": [{"key": "quantity", "label": "Quantity"}],
+        "detail_fields": [
+            {"key": "start_date", "label": "Date needed", "type": "date"},
+            {"key": "notes", "label": "Notes", "type": "text"},
+        ],
+    },
+}
+
+CATALOGUE_CATEGORIES = {
+    "accommodation": "Accommodation",
+    "meals": "Meals",
+    "transportation": "Transportation",
+    "facility": "Training facility",
+    "other": "Other services",
+}
+
+# TransCOM Language Service — service price list. Codes, wording and prices are
+# taken from the published list; sync_catalogue() seeds any code that is
+# missing and leaves prices an administrator has since edited alone.
+CATALOGUE_SEED = [
+    ("ACC-01A", "accommodation", "Single room *** (with breakfast)", 65, "per_room_night"),
+    ("ACC-01B", "accommodation", "Single room *** (without breakfast)", 50, "per_room_night"),
+    ("ACC-02A", "accommodation", "Double room *** (with breakfast)", 65, "per_room_night"),
+    ("ACC-02B", "accommodation", "Double room *** (without breakfast)", 50, "per_room_night"),
+    ("ACC-03A", "accommodation", "Single room **** (with breakfast)", 85, "per_room_night"),
+    ("ACC-03B", "accommodation", "Single room **** (without breakfast)", 60, "per_room_night"),
+    ("ACC-04A", "accommodation", "Double room **** (with breakfast)", 85, "per_room_night"),
+    ("ACC-04B", "accommodation", "Double room **** (without breakfast)", 60, "per_room_night"),
+    ("FOD-01", "meals", "2 additional meals (lunch & dinner) — non-buffet, refillable, under 20 pax",
+     50, "per_person_day"),
+    ("FOD-02", "meals", "2 additional meals (lunch & dinner) — buffet, refillable, min 20 pax",
+     65, "per_person_day"),
+    ("TRS-01", "transportation", "Transportation (airport / hotel / pool) — fuel & tolls included",
+     100, "per_vehicle_day"),
+    ("FCI-01A", "facility", "Pool, diving — Assumption University, Suvarnabhumi campus", 180, "per_day"),
+    ("FCI-01B", "facility", "Pool, swimming — Assumption University, Suvarnabhumi campus", 330, "per_day"),
+    ("FCI-02C", "facility", "Gym & fitness facility", 10, "per_person_day"),
+    ("FCI-02A", "facility", "Pool, diving — Thammasat University, Rangsit campus", 20, "per_person_day"),
+    ("FCI-02B", "facility", "Pool, swimming — Thammasat University, Rangsit campus", 20, "per_person_day"),
+]
+
+MAX_QUANTITY = 10_000
+
+
+def sync_catalogue(conn):
+    """Insert price-list codes the database doesn't have yet."""
+    have = {r["code"] for r in conn.execute("SELECT code FROM catalogue_items")}
+    for index, (code, category, description, price, unit) in enumerate(CATALOGUE_SEED):
+        if code in have:
+            continue
+        conn.execute(
+            """INSERT INTO catalogue_items (code, category, description, unit_price, currency, pricing_unit, sort_order)
+               VALUES (?,?,?,?,?,?,?)""",
+            (code, category, description, price, CATALOGUE_CURRENCY, unit, index))
+
+
+def pricing_unit_label(unit):
+    spec = PRICING_UNITS.get(unit)
+    return spec["label"] if spec else str(unit).replace("_", " ")
+
+
+def dimension_keys(pricing_unit):
+    return [d["key"] for d in PRICING_UNITS[pricing_unit]["dimensions"]]
+
+
+def parse_date(value):
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def derive_quantities(pricing_unit, quantities, details):
+    """Fill in nights/days from the dates the customer already gave us."""
+    rule = PRICING_UNITS[pricing_unit].get("derive")
+    if not rule or quantities.get(rule["key"]):
+        return quantities
+    start, end = parse_date(details.get(rule["from"][0])), parse_date(details.get(rule["from"][1]))
+    if start and end and end >= start:
+        span = (end - start).days + (1 if rule["inclusive"] else 0)
+        if span > 0:
+            quantities[rule["key"]] = span
+    return quantities
+
+
+def clean_quantities(pricing_unit, quantities, details):
+    """Every dimension of the unit must be a whole number of at least one."""
+    if pricing_unit not in PRICING_UNITS:
+        raise ApiError(f"Unknown pricing unit '{pricing_unit}'")
+    raw = {k: v for k, v in (quantities or {}).items() if k in dimension_keys(pricing_unit)}
+    raw = derive_quantities(pricing_unit, raw, details or {})
+    cleaned = {}
+    for dim in PRICING_UNITS[pricing_unit]["dimensions"]:
+        value = raw.get(dim["key"])
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError):
+            raise ApiError(f"{dim['label']} is required for a {pricing_unit_label(pricing_unit)} item")
+        if number < 1:
+            raise ApiError(f"{dim['label']} must be at least 1")
+        if number > MAX_QUANTITY:
+            raise ApiError(f"{dim['label']} looks wrong — {MAX_QUANTITY:,} is the most we can take here")
+        cleaned[dim["key"]] = number
+    return cleaned
+
+
+def clean_line_details(pricing_unit, details):
+    known = {f["key"] for f in PRICING_UNITS[pricing_unit]["detail_fields"]}
+    cleaned = {}
+    for key, value in (details or {}).items():
+        if key in known and str(value).strip():
+            cleaned[key] = str(value).strip()[:MAX_TEXT_LENGTH]
+    start, end = parse_date(cleaned.get("check_in") or cleaned.get("start_date")), \
+        parse_date(cleaned.get("check_out") or cleaned.get("end_date"))
+    if start and end and end < start:
+        raise ApiError("The end date can't be before the start date")
+    return cleaned
+
+
+def compute_line_total(unit_price, pricing_unit, quantities):
+    total = float(unit_price or 0)
+    for key in dimension_keys(pricing_unit):
+        total *= int(quantities[key])
+    return round(total, 2)
+
+
+def line_calculation(item):
+    """Human-readable sum behind a line: 'USD 65.00 x 5 rooms x 2 nights'."""
+    parts = [fmt_money(item["unit_price"], item["currency"])]
+    for dim in PRICING_UNITS[item["pricing_unit"]]["dimensions"]:
+        parts.append(f"{item['quantities'][dim['key']]} {dim['label'].lower()}")
+    return " x ".join(parts)
+
+
+def approx_thb(amount, currency):
+    """Indicative THB figure for a USD total — display only, never charged."""
+    if currency != "USD" or not USD_THB_RATE:
+        return None
+    return round(float(amount or 0) * USD_THB_RATE, 2)
 
 
 def service_label(service_type):
@@ -394,6 +655,49 @@ def parse_money(value, field="amount", allow_negative=False):
         raise ApiError(f"{field} is out of range")
     return amount
 
+
+# What we ask for at signup. The frontend renders these fields from
+# /api/meta/registration, so the form and the validation can't drift apart.
+REGISTRATION_FIELDS = {
+    "individual": {
+        "label": "Individual",
+        "blurb": "For one person booking for themselves.",
+        "required": [
+            ("name", "Full name"),
+            ("email", "Email"),
+            ("password", "Password"),
+            ("phone", "Phone number"),
+        ],
+        "optional": [
+            ("country", "Country"),
+            ("address", "Address"),
+        ],
+    },
+    "organization": {
+        "label": "Organisation",
+        "blurb": "For a company or institution. You become its administrator and can add colleagues.",
+        "required": [
+            ("organization_name", "Organisation name"),
+            ("name", "Contact person"),
+            ("email", "Work email"),
+            ("password", "Password"),
+            ("phone", "Phone number"),
+            ("billing_address", "Billing address"),
+        ],
+        "optional": [
+            ("tax_id", "Tax / company registration ID"),
+            ("country", "Country"),
+        ],
+    },
+}
+
+ROLE_LABELS = {
+    "individual": "Individual customer",
+    "business_user": "Organisation member",
+    "business_admin": "Organisation administrator",
+    "staff": "TransCOM staff",
+    "admin": "Administrator",
+}
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$")
 
@@ -542,6 +846,42 @@ def db():
 get_db = connect_db
 
 
+def table_sql(name, as_name=None):
+    """Pull one CREATE TABLE out of SCHEMA_SQL, optionally under another name."""
+    match = re.search(rf"CREATE TABLE IF NOT EXISTS {name} \((.*?)\n\);", SCHEMA_SQL, re.S)
+    if not match:
+        raise KeyError(f"no CREATE TABLE for {name} in SCHEMA_SQL")
+    return f"CREATE TABLE {as_name or name} ({match.group(1)}\n)"
+
+
+def migrate_orders_table(conn):
+    """Widen the orders.service_type CHECK so multi-item 'package' orders fit.
+
+    SQLite can't alter a CHECK constraint, so an older database gets the table
+    rebuilt around its existing rows. Runs once — after that the stored SQL
+    already mentions 'package' and this is a no-op.
+    """
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='orders'").fetchone()
+    if not row or "'package'" in (row["sql"] or ""):
+        return False
+    old_columns = [r["name"] for r in conn.execute("PRAGMA table_info(orders)")]
+    new_columns = re.findall(r"^\s{4}(\w+)\s", table_sql("orders"), re.M)
+    shared = ", ".join(c for c in new_columns if c in old_columns)
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = off")
+    conn.executescript(f"""
+        BEGIN;
+        {table_sql("orders", "orders_migrated")};
+        INSERT INTO orders_migrated ({shared}) SELECT {shared} FROM orders;
+        DROP TABLE orders;
+        ALTER TABLE orders_migrated RENAME TO orders;
+        COMMIT;
+    """)
+    conn.execute("PRAGMA foreign_keys = on")
+    conn.executescript(SCHEMA_SQL)  # the indexes went with the old table
+    return True
+
+
 def ensure_schema(conn):
     """Create anything missing, then add columns introduced by later versions.
 
@@ -556,6 +896,8 @@ def ensure_schema(conn):
         for column, definition in columns:
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    migrate_orders_table(conn)
+    sync_catalogue(conn)
     conn.commit()
 
 
@@ -568,7 +910,7 @@ def init_db(reset=False, seed=True, quiet=False):
         DB_PATH.unlink()
     conn = connect_db()
     try:
-        ensure_schema(conn)
+        ensure_schema(conn)   # also seeds the price list
         if seed and db_is_empty(conn):
             seed_demo_data(conn, quiet=quiet)
             conn.commit()
@@ -588,11 +930,12 @@ def seed_demo_data(conn, quiet=False):
     def day(offset):
         return (today + timedelta(days=offset)).isoformat()
 
-    def add_user(name, email, password, role, org_id=None, skills=None):
+    def add_user(name, email, password, role, org_id=None, skills=None, phone=None, country="Thailand"):
         pw_hash, salt = hash_password(password)
         cur = conn.execute(
-            "INSERT INTO users (name, email, password_hash, password_salt, role, org_id, skills) VALUES (?,?,?,?,?,?,?)",
-            (name, email, pw_hash, salt, role, org_id, json.dumps(skills) if skills else None),
+            """INSERT INTO users (name, email, password_hash, password_salt, role, org_id, skills, phone, country)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (name, email, pw_hash, salt, role, org_id, json.dumps(skills) if skills else None, phone, country),
         )
         return cur.lastrowid
 
@@ -636,9 +979,36 @@ def seed_demo_data(conn, quiet=False):
             (order_id, author_id, body, internal, f"-{days_ago} days"),
         )
 
+    def add_package_order(customer_id, org_id, lines, status, assigned_staff_id=None,
+                          attributes=None, days_ago=0):
+        """A basket order: lines priced straight off the catalogue."""
+        order_id = add_order(customer_id, org_id, "package", attributes or {}, status=status,
+                             assigned_staff_id=assigned_staff_id, days_ago=days_ago)
+        currency, total, first_date = CATALOGUE_CURRENCY, 0, None
+        for code, quantities, details in lines:
+            item = conn.execute("SELECT * FROM catalogue_items WHERE code = ?", (code,)).fetchone()
+            line_total = compute_line_total(item["unit_price"], item["pricing_unit"], quantities)
+            total += line_total
+            currency = item["currency"]
+            conn.execute(
+                """INSERT INTO order_items (order_id, catalogue_item_id, code, description, pricing_unit,
+                                            unit_price, currency, quantities, details, line_total)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (order_id, item["id"], item["code"], item["description"], item["pricing_unit"],
+                 item["unit_price"], item["currency"], json.dumps(quantities), json.dumps(details), line_total))
+            start = details.get("check_in") or details.get("start_date")
+            if start and (first_date is None or start < first_date):
+                first_date = start
+        conn.execute("UPDATE orders SET total_amount = ?, currency = ?, due_at = ? WHERE id = ?",
+                     (round(total, 2), currency, first_date, order_id))
+        return order_id
+
     globex_id = conn.execute(
-        "INSERT INTO organizations (name, billing_type, billing_terms_days, primary_contact_email) VALUES (?,?,?,?)",
-        ("Globex Trading Co.", "invoice", 30, "accounts@globex.example"),
+        """INSERT INTO organizations (name, billing_type, billing_terms_days, primary_contact_email,
+                                      tax_id, billing_address, phone, country)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        ("Globex Trading Co.", "invoice", 30, "accounts@globex.example", "0105558001234",
+         "88 Sathorn Road, Bangkok 10120", "+66 2 000 1234", "Thailand"),
     ).lastrowid
 
     admin_id = add_user("Nan (Admin)", "admin@portal.local", "admin123", "admin")
@@ -646,7 +1016,8 @@ def seed_demo_data(conn, quiet=False):
                          skills=["en-th translation", "th-en translation"])
     staff2_id = add_user("Beam", "beam@portal.local", "staff123", "staff",
                          skills=["has vehicle", "venue coordination"])
-    individual_id = add_user("Somchai Customer", "somchai@example.com", "password123", "individual")
+    individual_id = add_user("Somchai Customer", "somchai@example.com", "password123", "individual",
+                             phone="+66 81 234 5678")
     biz_admin_id = add_user("Alex (Globex Admin)", "alex@globex.example", "password123", "business_admin", org_id=globex_id)
     biz_user_id = add_user("Jordan (Globex Staff)", "jordan@globex.example", "password123", "business_user", org_id=globex_id)
 
@@ -688,6 +1059,18 @@ def seed_demo_data(conn, quiet=False):
                    status="closed", assigned_staff_id=staff2_id, total_amount=3200,
                    vendor_id=wheels_id, vendor_cost=2400, days_ago=45)
 
+    # The worked example from the price list: 3-star double rooms with
+    # breakfast, 5 rooms x 2 nights = 650 USD, plus meals, vans and pool time.
+    o8 = add_package_order(
+        biz_admin_id, globex_id,
+        [("ACC-02A", {"rooms": 5, "nights": 2}, {"check_in": day(21), "check_out": day(23)}),
+         ("FOD-02", {"people": 20, "days": 2}, {"start_date": day(21), "end_date": day(22)}),
+         ("TRS-01", {"vehicles": 2, "days": 2}, {"start_date": day(21), "end_date": day(22),
+                                                 "pickup": "Suvarnabhumi Airport", "dropoff": "Riverside Hotel"}),
+         ("FCI-01B", {"days": 2}, {"start_date": day(21), "end_date": day(22)})],
+        status="quoted", assigned_staff_id=staff2_id, days_ago=2,
+        attributes={"group_name": "Globex dive team", "reference": "GLX-TRAIN-11"})
+
     conn.execute(
         """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference)
            VALUES (?, 1600, 'THB', 'card', 'succeeded', ?, 'demo-card-0001')""",
@@ -699,9 +1082,9 @@ def seed_demo_data(conn, quiet=False):
     period_start = (today.replace(day=1) - timedelta(days=1)).replace(day=1).isoformat()
     period_end = (today.replace(day=1) - timedelta(days=1)).isoformat()
     invoice_id = conn.execute(
-        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, status, due_date, reference)
-           VALUES (?, ?, ?, ?, 'sent', ?, ?)""",
-        (globex_id, period_start, period_end, 3200, day(12), f"INV-{period_start[:7].replace('-', '')}-1"),
+        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, currency, status, due_date, reference)
+           VALUES (?, ?, ?, ?, 'THB', 'sent', ?, ?)""",
+        (globex_id, period_start, period_end, 3200, day(12), f"INV-{period_start[:7].replace('-', '')}-1-1"),
     ).lastrowid
     conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o7))
 
@@ -709,6 +1092,7 @@ def seed_demo_data(conn, quiet=False):
     add_message(o2, staff1_id, "Yes — stamped and signed, ready with the delivery on Friday.", days_ago=4)
     add_message(o2, staff1_id, "Customer's visa appointment is the 20th, do not slip the deadline.", internal=1, days_ago=4)
     add_message(o3, biz_user_id, "Please make sure both rooms are on the same floor if possible.", days_ago=2)
+    add_message(o8, biz_admin_id, "Can we add a second van on the arrival day?", days_ago=1)
 
     conn.execute(
         """INSERT INTO notifications (user_id, order_id, kind, body, created_at)
@@ -727,7 +1111,7 @@ def seed_demo_data(conn, quiet=False):
     return {
         "org_id": globex_id, "admin_id": admin_id, "staff1_id": staff1_id, "staff2_id": staff2_id,
         "individual_id": individual_id, "biz_admin_id": biz_admin_id, "biz_user_id": biz_user_id,
-        "orders": [o1, o2, o3, o4, o5, o6, o7], "invoice_id": invoice_id,
+        "orders": [o1, o2, o3, o4, o5, o6, o7, o8], "invoice_id": invoice_id,
         "vendors": [riverside_id, hall_id, wheels_id],
     }
 
@@ -740,7 +1124,7 @@ def fmt_money(amount, currency=DEFAULT_CURRENCY):
     return f"{currency} {float(amount or 0):,.2f}"
 
 
-def serialize_orders(conn, rows, user=None):
+def serialize_orders(conn, rows, user=None, with_items=False):
     """Turn order rows into API dicts, loading the related rows in bulk.
 
     Staff see the supply side (vendor, cost, margin); customers never do.
@@ -760,6 +1144,8 @@ def serialize_orders(conn, rows, user=None):
     paid = {r["order_id"]: r["paid"] for r in conn.execute(
         f"""SELECT order_id, COALESCE(SUM(amount), 0) AS paid FROM payments
             WHERE status = 'succeeded' AND order_id IN ({marks}) GROUP BY order_id""", ids)}
+    item_counts = {r["order_id"]: r["n"] for r in conn.execute(
+        f"SELECT order_id, COUNT(*) AS n FROM order_items WHERE order_id IN ({marks}) GROUP BY order_id", ids)}
 
     people_ids = {r["customer_id"] for r in rows} | {r["assigned_staff_id"] for r in rows if r["assigned_staff_id"]}
     people = {}
@@ -804,8 +1190,13 @@ def serialize_orders(conn, rows, user=None):
             "assigned_staff": {"id": staff["id"], "name": staff["name"]} if staff else None,
             "organization": orgs.get(row["org_id"]) if row["org_id"] else None,
             "message_count": message_counts.get(row["id"], 0),
+            "item_count": item_counts.get(row["id"], 0),
+            "approx_thb": approx_thb(row["total_amount"], row["currency"]),
             "next_statuses": next_statuses(row["status"], user["role"] if user else "staff"),
         }
+        if with_items:
+            order["items"] = load_order_items(conn, row["id"])
+            order["can_edit_items"] = order_items_editable(user, row) if user else False
         if staff_view:
             order["vendor"] = vendors.get(row["vendor_id"]) if row["vendor_id"] else None
             order["vendor_cost"] = row["vendor_cost"]
@@ -814,8 +1205,144 @@ def serialize_orders(conn, rows, user=None):
     return result
 
 
+def serialize_item(row):
+    quantities = json.loads(row["quantities"] or "{}")
+    item = {
+        "id": row["id"], "code": row["code"], "description": row["description"],
+        "pricing_unit": row["pricing_unit"], "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
+        "unit_price": row["unit_price"], "currency": row["currency"],
+        "quantities": quantities, "details": json.loads(row["details"] or "{}"),
+        "line_total": row["line_total"], "catalogue_item_id": row["catalogue_item_id"],
+    }
+    item["calculation"] = line_calculation(item)
+    return item
+
+
+def load_order_items(conn, order_id):
+    rows = conn.execute("SELECT * FROM order_items WHERE order_id = ? ORDER BY id", (order_id,)).fetchall()
+    return [serialize_item(r) for r in rows]
+
+
+def earliest_item_date(items):
+    dates = []
+    for item in items:
+        for key in ("check_in", "start_date"):
+            parsed = parse_date(item["details"].get(key))
+            if parsed:
+                dates.append(parsed)
+    return min(dates).isoformat() if dates else None
+
+
+def refresh_order_from_items(conn, order_id):
+    """The order total, currency and due date all follow its line items."""
+    items = load_order_items(conn, order_id)
+    if not items:
+        return None
+    total = round(sum(item["line_total"] for item in items), 2)
+    currency = items[0]["currency"]
+    due_at = earliest_item_date(items)
+    conn.execute(
+        """UPDATE orders SET total_amount = ?, currency = ?, due_at = COALESCE(?, due_at),
+               updated_at = datetime('now') WHERE id = ?""",
+        (total, currency, due_at, order_id))
+    refresh_payment_status(conn, order_id, total)
+    return total
+
+
+def build_line(conn, data, user, order_currency=None):
+    """Turn a request body into a line ready to insert.
+
+    A line either points at a catalogue code — price and wording copied from
+    the price list — or is a custom line, which only staff can price.
+    """
+    code = clean_text(data.get("code"), max_length=40)
+    catalogue_row = None
+    if code or data.get("catalogue_item_id"):
+        if code:
+            catalogue_row = conn.execute("SELECT * FROM catalogue_items WHERE code = ?", (code.upper(),)).fetchone()
+        else:
+            catalogue_row = conn.execute("SELECT * FROM catalogue_items WHERE id = ?",
+                                         (data.get("catalogue_item_id"),)).fetchone()
+        if not catalogue_row:
+            raise ApiError(f"'{code or data.get('catalogue_item_id')}' isn't a service code we know")
+        if not catalogue_row["is_active"]:
+            raise ApiError(f"{catalogue_row['code']} is no longer offered")
+
+    if catalogue_row:
+        pricing_unit = catalogue_row["pricing_unit"]
+        description = catalogue_row["description"]
+        currency = catalogue_row["currency"]
+        unit_price = catalogue_row["unit_price"]
+        # Staff may override the published price for one line (a negotiated
+        # rate); customers always get the list price.
+        if "unit_price" in data and is_staff(user):
+            unit_price = parse_money(data.get("unit_price"), "unit_price")
+    else:
+        if not is_staff(user):
+            raise ApiError("Pick a service from the price list")
+        pricing_unit = data.get("pricing_unit") or "per_unit"
+        if pricing_unit not in PRICING_UNITS:
+            raise ApiError(f"Unknown pricing unit '{pricing_unit}'")
+        description = clean_text(data.get("description"), "Description", required=True, max_length=300)
+        currency = (data.get("currency") or order_currency or CATALOGUE_CURRENCY).upper()[:3]
+        # Negative is allowed here so staff can put a discount on its own line.
+        unit_price = parse_money(data.get("unit_price"), "unit_price", allow_negative=True)
+
+    if order_currency and currency != order_currency:
+        raise ApiError(f"This order is priced in {order_currency}; that line is in {currency}")
+
+    details = clean_line_details(pricing_unit, data.get("details"))
+    quantities = clean_quantities(pricing_unit, data.get("quantities"), details)
+    return {
+        "catalogue_item_id": catalogue_row["id"] if catalogue_row else None,
+        "code": catalogue_row["code"] if catalogue_row else None,
+        "description": description,
+        "pricing_unit": pricing_unit,
+        "unit_price": unit_price,
+        "currency": currency,
+        "quantities": quantities,
+        "details": details,
+        "line_total": compute_line_total(unit_price, pricing_unit, quantities),
+    }
+
+
+def insert_line(conn, order_id, line):
+    cur = conn.execute(
+        """INSERT INTO order_items (order_id, catalogue_item_id, code, description, pricing_unit,
+                                    unit_price, currency, quantities, details, line_total)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (order_id, line["catalogue_item_id"], line["code"], line["description"], line["pricing_unit"],
+         line["unit_price"], line["currency"], json.dumps(line["quantities"]), json.dumps(line["details"]),
+         line["line_total"]))
+    return cur.lastrowid
+
+
+def order_items_editable(user, order_row):
+    try:
+        assert_can_edit_items(user, order_row)
+        return True
+    except ApiError:
+        return False
+
+
+def assert_can_edit_items(user, order_row):
+    """Customers shape the basket while it is still a request; once it has been
+    quoted the lines are the quote, and only staff can move them."""
+    if is_staff(user):
+        if order_row["status"] in TERMINAL_STATUSES:
+            raise ApiError(f"This order is {order_row['status']} — its lines are fixed")
+        return
+    if not can_view_order(user, order_row):
+        raise Forbidden("You don't have permission to change this order")
+    if order_row["customer_id"] != user["sub"] and not (
+            user["role"] == "business_admin" and order_row["org_id"] == user["org_id"]):
+        raise Forbidden("Only the customer who raised this order can change it")
+    if order_row["status"] != "requested":
+        raise ApiError("This order has already been quoted — send a message and we'll adjust it for you")
+
+
 def row_to_order(conn, row, user=None):
-    return serialize_orders(conn, [row], user)[0]
+    return serialize_orders(conn, [row], user, with_items=True)[0]
 
 
 def load_order(conn, order_id):
@@ -949,23 +1476,55 @@ def login():
 
 @app.post("/api/auth/register")
 def register():
-    """Self-service signup for individual customers. Business seats and staff
-    accounts are created by an admin, so the role isn't caller-controlled."""
+    """Self-service signup, for customers only.
+
+    Two shapes: a person signing up for themselves, or someone registering
+    their organisation — which creates the organisation and makes them its
+    administrator. The role is decided here, never taken from the request, so
+    no one can sign themselves up as staff. Staff and administrator accounts
+    come from POST /api/team, which only an administrator can call.
+    """
     data = body()
-    name = clean_text(data.get("name"), "Name", required=True, max_length=120)
+    account_type = (data.get("account_type") or "individual").strip().lower()
+    if account_type not in REGISTRATION_FIELDS:
+        raise ApiError(f"account_type must be one of: {', '.join(REGISTRATION_FIELDS)}")
+
+    values = {}
+    for key, label in REGISTRATION_FIELDS[account_type]["required"]:
+        if key in ("email", "password"):
+            continue
+        values[key] = clean_text(data.get(key), label, required=True, max_length=300)
+    for key, _label in REGISTRATION_FIELDS[account_type]["optional"]:
+        values[key] = clean_text(data.get(key), max_length=300)
     email = validate_email(data.get("email"))
     password = validate_password(data.get("password"))
 
     conn = db()
     if conn.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
         raise ApiError("An account with that email already exists", 409)
+
+    org_id, role = None, "individual"
+    if account_type == "organization":
+        role = "business_admin"
+        org_id = conn.execute(
+            """INSERT INTO organizations (name, billing_type, billing_terms_days, primary_contact_email,
+                                          tax_id, billing_address, phone, country)
+               VALUES (?, 'prepaid', 30, ?, ?, ?, ?, ?)""",
+            (values["organization_name"], email, values.get("tax_id") or None,
+             values.get("billing_address") or None, values.get("phone") or None,
+             values.get("country") or None)).lastrowid
+
     pw_hash, salt = hash_password(password)
     cur = conn.execute(
-        "INSERT INTO users (name, email, password_hash, password_salt, role) VALUES (?,?,?,?, 'individual')",
-        (name, email, pw_hash, salt),
-    )
-    conn.commit()
+        """INSERT INTO users (name, email, password_hash, password_salt, role, org_id, phone, country, address)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (values["name"], email, pw_hash, salt, role, org_id, values.get("phone") or None,
+         values.get("country") or None, values.get("address") or None))
     user = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+    if account_type == "organization":
+        notify(conn, [r["id"] for r in conn.execute("SELECT id FROM users WHERE role = 'admin' AND is_active = 1")],
+               "account", f"{values['organization_name']} registered — on prepaid terms until you change it.")
+    conn.commit()
     return jsonify({"token": generate_token(user),
                     "user": {"id": user["id"], "name": user["name"], "email": user["email"],
                              "role": user["role"], "org_id": user["org_id"]}}), 201
@@ -1131,6 +1690,19 @@ def create_order():
         raise ApiError(f"Missing required fields for {service_label(service_type)}: {', '.join(missing)}")
 
     conn = db()
+    # Price the basket before writing anything, so a bad line doesn't leave a
+    # half-built order behind.
+    raw_items = data.get("items") or []
+    if not isinstance(raw_items, list):
+        raise ApiError("items must be a list")
+    if service_type == "package" and not raw_items:
+        raise ApiError("A price-list order needs at least one service on it")
+    lines, order_currency = [], None
+    for raw in raw_items:
+        line = build_line(conn, raw, user, order_currency)
+        order_currency = line["currency"]
+        lines.append(line)
+
     customer_id, org_id = user["sub"], (user["org_id"] if user["role"] in BUSINESS_ROLES else None)
     if is_staff(user):
         # Staff raise orders on behalf of a customer (phone/email requests).
@@ -1143,9 +1715,14 @@ def create_order():
     cur = conn.execute(
         """INSERT INTO orders (customer_id, org_id, service_type, status, total_amount, currency, payment_status, due_at)
            VALUES (?, ?, ?, 'requested', 0, ?, 'unpaid', ?)""",
-        (customer_id, org_id, service_type, DEFAULT_CURRENCY, derive_due_at(service_type, attributes)),
+        (customer_id, org_id, service_type, order_currency or DEFAULT_CURRENCY,
+         derive_due_at(service_type, attributes)),
     )
     order_id = cur.lastrowid
+    for line in lines:
+        insert_line(conn, order_id, line)
+    if lines:
+        refresh_order_from_items(conn, order_id)
     conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)", (order_id, json.dumps(attributes)))
     log_event(conn, order_id, "requested", user["sub"], "Order submitted")
     notify(conn, staff_user_ids(conn), "new_order",
@@ -1165,6 +1742,194 @@ def get_order(order_id):
     return jsonify(row_to_order(conn, row, g.current_user))
 
 
+# --------------------------------------------------------------------------
+# Order line items — the basket behind a price-list order
+# --------------------------------------------------------------------------
+
+@app.get("/api/orders/<int:order_id>/items")
+@require_auth
+def list_order_items(order_id):
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    items = load_order_items(conn, order_id)
+    return jsonify({"items": items,
+                    "total": round(sum(i["line_total"] for i in items), 2),
+                    "currency": row["currency"],
+                    "can_edit": order_items_editable(g.current_user, row)})
+
+
+@app.post("/api/orders/<int:order_id>/items")
+@require_auth
+def add_order_item(order_id):
+    user = g.current_user
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+    assert_can_edit_items(user, row)
+    existing = load_order_items(conn, order_id)
+    currency = existing[0]["currency"] if existing else (row["currency"] if existing else None)
+    line = build_line(conn, body(), user, currency if existing else None)
+    insert_line(conn, order_id, line)
+    total = refresh_order_from_items(conn, order_id)
+    log_event(conn, order_id, row["status"], user["sub"],
+              f"Added {line['code'] or line['description']} — {fmt_money(line['line_total'], line['currency'])}",
+              event="note")
+    if is_staff(user):
+        notify(conn, order_customer_ids(conn, row), "order_updated",
+               f"A service was added to order #{order_id} — now {fmt_money(total, line['currency'])}",
+               order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
+
+
+@app.patch("/api/orders/<int:order_id>/items/<int:item_id>")
+@require_auth
+def update_order_item(order_id, item_id):
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+    assert_can_edit_items(user, row)
+    item = conn.execute("SELECT * FROM order_items WHERE id = ? AND order_id = ?",
+                        (item_id, order_id)).fetchone()
+    if not item:
+        raise NotFound("That line isn't on this order")
+
+    unit = item["pricing_unit"]
+    details = clean_line_details(unit, data["details"] if "details" in data else json.loads(item["details"]))
+    quantities = clean_quantities(unit, data["quantities"] if "quantities" in data else json.loads(item["quantities"]),
+                                  details)
+    unit_price, description = item["unit_price"], item["description"]
+    if is_staff(user):
+        if "unit_price" in data:
+            unit_price = parse_money(data.get("unit_price"), "unit_price")
+        if "description" in data:
+            description = clean_text(data.get("description"), "Description", required=True, max_length=300)
+    line_total = compute_line_total(unit_price, unit, quantities)
+
+    conn.execute(
+        """UPDATE order_items SET description = ?, unit_price = ?, quantities = ?, details = ?, line_total = ?
+           WHERE id = ?""",
+        (description, unit_price, json.dumps(quantities), json.dumps(details), line_total, item_id))
+    total = refresh_order_from_items(conn, order_id)
+    log_event(conn, order_id, row["status"], user["sub"],
+              f"Updated {item['code'] or description} — {fmt_money(line_total, item['currency'])}", event="note")
+    if is_staff(user) and total is not None:
+        notify(conn, order_customer_ids(conn, row), "order_updated",
+               f"Order #{order_id} was re-priced — now {fmt_money(total, item['currency'])}",
+               order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
+
+
+@app.delete("/api/orders/<int:order_id>/items/<int:item_id>")
+@require_auth
+def delete_order_item(order_id, item_id):
+    user = g.current_user
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+    assert_can_edit_items(user, row)
+    item = conn.execute("SELECT * FROM order_items WHERE id = ? AND order_id = ?",
+                        (item_id, order_id)).fetchone()
+    if not item:
+        raise NotFound("That line isn't on this order")
+    remaining = conn.execute("SELECT COUNT(*) AS n FROM order_items WHERE order_id = ?",
+                             (order_id,)).fetchone()["n"] - 1
+    if remaining == 0 and row["service_type"] == "package":
+        raise ApiError("A price-list order needs at least one service — cancel the order instead")
+
+    conn.execute("DELETE FROM order_items WHERE id = ?", (item_id,))
+    if remaining:
+        refresh_order_from_items(conn, order_id)
+    else:
+        conn.execute("UPDATE orders SET total_amount = 0, updated_at = datetime('now') WHERE id = ?", (order_id,))
+        refresh_payment_status(conn, order_id, 0)
+    log_event(conn, order_id, row["status"], user["sub"],
+              f"Removed {item['code'] or item['description']}", event="note")
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
+
+
+# --------------------------------------------------------------------------
+# Service catalogue — the published price list
+# --------------------------------------------------------------------------
+
+def catalogue_to_json(row):
+    return {"id": row["id"], "code": row["code"], "category": row["category"],
+            "category_label": CATALOGUE_CATEGORIES.get(row["category"], row["category"].title()),
+            "description": row["description"], "unit_price": row["unit_price"], "currency": row["currency"],
+            "pricing_unit": row["pricing_unit"], "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
+            "notes": row["notes"], "is_active": bool(row["is_active"]),
+            "approx_thb": approx_thb(row["unit_price"], row["currency"])}
+
+
+@app.get("/api/catalogue")
+@require_auth
+def list_catalogue():
+    conn = db()
+    clauses = [] if is_staff(g.current_user) and request.args.get("all") == "1" else ["is_active = 1"]
+    category = request.args.get("category")
+    params = []
+    if category:
+        clauses.append("category = ?"); params.append(category)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT * FROM catalogue_items {where} ORDER BY sort_order, code", params).fetchall()
+    return jsonify({
+        "items": [catalogue_to_json(r) for r in rows],
+        "categories": CATALOGUE_CATEGORIES,
+        "pricing_units": PRICING_UNITS,
+        "currency": CATALOGUE_CURRENCY,
+        "usd_thb_rate": USD_THB_RATE,
+    })
+
+
+@app.post("/api/catalogue")
+@require_auth
+@require_role("admin")
+def create_catalogue_item():
+    data = body()
+    conn = db()
+    code = clean_text(data.get("code"), "Service ID", required=True, max_length=40).upper()
+    if conn.execute("SELECT 1 FROM catalogue_items WHERE code = ?", (code,)).fetchone():
+        raise ApiError(f"{code} is already in the price list", 409)
+    category = data.get("category")
+    if category not in CATALOGUE_CATEGORIES:
+        raise ApiError(f"Category must be one of: {', '.join(CATALOGUE_CATEGORIES)}")
+    pricing_unit = data.get("pricing_unit")
+    if pricing_unit not in PRICING_UNITS:
+        raise ApiError(f"Pricing unit must be one of: {', '.join(PRICING_UNITS)}")
+    cur = conn.execute(
+        """INSERT INTO catalogue_items (code, category, description, unit_price, currency, pricing_unit, notes, sort_order)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (code, category, clean_text(data.get("description"), "Description", required=True, max_length=300),
+         parse_money(data.get("unit_price"), "unit_price"), (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3],
+         pricing_unit, clean_text(data.get("notes"), max_length=500),
+         conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM catalogue_items").fetchone()["n"]))
+    conn.commit()
+    return jsonify(catalogue_to_json(conn.execute("SELECT * FROM catalogue_items WHERE id = ?",
+                                                  (cur.lastrowid,)).fetchone())), 201
+
+
+@app.patch("/api/catalogue/<int:item_id>")
+@require_auth
+@require_role("admin")
+def update_catalogue_item(item_id):
+    """Prices already copied onto an order's lines are untouched by this."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM catalogue_items WHERE id = ?", (item_id,)).fetchone()
+    if not row:
+        raise NotFound("Price list item not found")
+    unit_price = parse_money(data.get("unit_price", row["unit_price"]), "unit_price")
+    description = clean_text(data.get("description", row["description"]), "Description", required=True, max_length=300)
+    is_active = 1 if data.get("is_active", bool(row["is_active"])) else 0
+    conn.execute(
+        """UPDATE catalogue_items SET description = ?, unit_price = ?, notes = ?, is_active = ?,
+               updated_at = datetime('now') WHERE id = ?""",
+        (description, unit_price, clean_text(data.get("notes", row["notes"]), max_length=500), is_active, item_id))
+    conn.commit()
+    return jsonify(catalogue_to_json(conn.execute("SELECT * FROM catalogue_items WHERE id = ?", (item_id,)).fetchone()))
+
+
 @app.patch("/api/orders/<int:order_id>")
 @require_auth
 @require_role(*STAFF_ROLES)
@@ -1175,6 +1940,10 @@ def update_order(order_id):
     row = load_order(conn, order_id)
 
     total_amount = parse_money(data.get("total_amount", row["total_amount"]), "total_amount")
+    if conn.execute("SELECT COUNT(*) AS n FROM order_items WHERE order_id = ?", (order_id,)).fetchone()["n"]:
+        if abs(total_amount - float(row["total_amount"] or 0)) > 0.01:
+            raise ApiError("This order is priced from its line items — change a line, not the total")
+        total_amount = row["total_amount"]
     vendor_cost = parse_money(data.get("vendor_cost", row["vendor_cost"]), "vendor_cost")
     po_number = clean_text(data.get("po_number", row["po_number"]), max_length=60)
     due_at = clean_text(data.get("due_at", row["due_at"]), max_length=25) or None
@@ -1273,7 +2042,15 @@ def quote_order(order_id):
     row = load_order(conn, order_id)
     if row["status"] not in ("requested", "quoted"):
         raise ApiError(f"An order that's already {row['status'].replace('_', ' ')} can't be re-quoted")
-    amount = parse_money(data.get("amount"), "amount")
+    items = load_order_items(conn, order_id)
+    if items:
+        # The basket prices itself; adjusting a line is how a quote changes.
+        computed = round(sum(i["line_total"] for i in items), 2)
+        if data.get("amount") not in (None, "") and abs(parse_money(data.get("amount"), "amount") - computed) > 0.01:
+            raise ApiError("This order is priced from its line items — change a line, not the total")
+        amount = computed
+    else:
+        amount = parse_money(data.get("amount"), "amount")
     if amount <= 0:
         raise ApiError("A quote needs an amount above zero")
     vendor_cost = parse_money(data.get("vendor_cost", row["vendor_cost"]), "vendor_cost")
@@ -1609,6 +2386,164 @@ def list_customers():
     return jsonify([dict(r) for r in rows])
 
 
+# --------------------------------------------------------------------------
+# Team management — the only way a staff or administrator account is created.
+#
+# Administrators create any account. An organisation's administrator creates
+# seats inside their own organisation and nothing else. Everyone else is
+# refused, so no one can grant themselves a staff login.
+# --------------------------------------------------------------------------
+
+def assignable_roles(actor):
+    if actor["role"] == "admin":
+        return ["individual", "business_user", "business_admin", "staff", "admin"]
+    if actor["role"] == "business_admin":
+        return ["business_user", "business_admin"]
+    return []
+
+
+def team_member_json(row):
+    data = {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"],
+            "role_label": ROLE_LABELS.get(row["role"], row["role"]), "org_id": row["org_id"],
+            "phone": row["phone"], "country": row["country"], "is_active": bool(row["is_active"]),
+            "last_login_at": row["last_login_at"], "created_at": row["created_at"]}
+    if "org_name" in row.keys():
+        data["org_name"] = row["org_name"]
+    if row["skills"]:
+        data["skills"] = json.loads(row["skills"])
+    return data
+
+
+@app.get("/api/team")
+@require_auth
+def list_team():
+    actor = g.current_user
+    if not assignable_roles(actor):
+        raise Forbidden("Only administrators manage accounts")
+    conn = db()
+    clauses, params = [], []
+    if actor["role"] == "business_admin":
+        clauses.append("u.org_id = ?"); params.append(actor["org_id"])
+    role = request.args.get("role")
+    if role in ROLE_LABELS:
+        clauses.append("u.role = ?"); params.append(role)
+    search = clean_text(request.args.get("q"), max_length=80)
+    if search:
+        like = f"%{search}%"
+        clauses.append("(u.name LIKE ? OR u.email LIKE ?)"); params.extend([like, like])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(
+        f"""SELECT u.*, org.name AS org_name FROM users u
+            LEFT JOIN organizations org ON org.id = u.org_id
+            {where} ORDER BY u.role, u.name""", params).fetchall()
+    return jsonify({"members": [team_member_json(r) for r in rows],
+                    "assignable_roles": assignable_roles(actor),
+                    "role_labels": ROLE_LABELS})
+
+
+@app.post("/api/team")
+@require_auth
+def create_team_member():
+    actor = g.current_user
+    data = body()
+    allowed = assignable_roles(actor)
+    if not allowed:
+        raise Forbidden("Only administrators create accounts")
+    role = data.get("role")
+    if role not in allowed:
+        raise Forbidden(f"You can create: {', '.join(allowed)}")
+
+    conn = db()
+    org_id = data.get("org_id")
+    if actor["role"] == "business_admin":
+        org_id = actor["org_id"]
+    if role in BUSINESS_ROLES:
+        if not org_id:
+            raise ApiError("An organisation seat needs an organisation")
+        if not conn.execute("SELECT 1 FROM organizations WHERE id = ?", (org_id,)).fetchone():
+            raise ApiError("Unknown organisation")
+    else:
+        org_id = None
+
+    name = clean_text(data.get("name"), "Name", required=True, max_length=120)
+    email = validate_email(data.get("email"))
+    if conn.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
+        raise ApiError("An account with that email already exists", 409)
+    # A generated password is shown to the creator once, to pass on.
+    temporary = None
+    if data.get("password"):
+        password = validate_password(data.get("password"))
+    else:
+        password = temporary = secrets.token_urlsafe(9)
+    skills = [clean_text(x, max_length=60) for x in (data.get("skills") or []) if clean_text(x, max_length=60)]
+
+    pw_hash, salt = hash_password(password)
+    cur = conn.execute(
+        """INSERT INTO users (name, email, password_hash, password_salt, role, org_id, phone, country, skills, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (name, email, pw_hash, salt, role, org_id, clean_text(data.get("phone"), max_length=40) or None,
+         clean_text(data.get("country"), max_length=80) or None,
+         json.dumps(skills) if skills else None, actor["sub"]))
+    notify(conn, [cur.lastrowid], "account",
+           f"{actor['name']} created your {ROLE_LABELS.get(role, role)} account.")
+    conn.commit()
+    row = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
+                          LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
+                       (cur.lastrowid,)).fetchone()
+    result = team_member_json(row)
+    if temporary:
+        result["temporary_password"] = temporary
+    return jsonify(result), 201
+
+
+@app.patch("/api/team/<int:user_id>")
+@require_auth
+def update_team_member(user_id):
+    actor = g.current_user
+    data = body()
+    allowed = assignable_roles(actor)
+    if not allowed:
+        raise Forbidden("Only administrators manage accounts")
+    conn = db()
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        raise NotFound("Account not found")
+    if actor["role"] == "business_admin":
+        if row["org_id"] != actor["org_id"] or row["role"] not in BUSINESS_ROLES:
+            raise Forbidden("You can only manage seats in your own organisation")
+
+    role = data.get("role", row["role"])
+    if role != row["role"] and role not in allowed:
+        raise Forbidden(f"You can assign: {', '.join(allowed)}")
+    is_active = 1 if data.get("is_active", bool(row["is_active"])) else 0
+    if row["id"] == actor["sub"] and (role != row["role"] or not is_active):
+        # Locking yourself out is never the intent.
+        raise ApiError("You can't change your own role or deactivate your own account")
+
+    name = clean_text(data.get("name", row["name"]), "Name", required=True, max_length=120)
+    skills = data.get("skills")
+    skills_json = json.dumps([clean_text(x, max_length=60) for x in skills if clean_text(x, max_length=60)]) \
+        if skills is not None else row["skills"]
+    conn.execute(
+        """UPDATE users SET name = ?, role = ?, is_active = ?, phone = ?, country = ?, skills = ? WHERE id = ?""",
+        (name, role, is_active, clean_text(data.get("phone", row["phone"]), max_length=40) or None,
+         clean_text(data.get("country", row["country"]), max_length=80) or None, skills_json, user_id))
+
+    temporary = None
+    if data.get("reset_password"):
+        temporary = secrets.token_urlsafe(9)
+        pw_hash, salt = hash_password(temporary)
+        conn.execute("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?", (pw_hash, salt, user_id))
+    conn.commit()
+    updated = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
+                              LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
+                           (user_id,)).fetchone()
+    result = team_member_json(updated)
+    if temporary:
+        result["temporary_password"] = temporary
+    return jsonify(result)
+
+
 @app.get("/api/organizations")
 @require_auth
 @require_role(*STAFF_ROLES)
@@ -1635,13 +2570,16 @@ def get_organization(org_id):
 
 def invoice_to_json(conn, row):
     lines = conn.execute(
-        """SELECT id, service_type, total_amount, status, created_at FROM orders
+        """SELECT id, service_type, total_amount, currency, status, created_at FROM orders
            WHERE invoice_id = ? ORDER BY created_at""", (row["id"],)).fetchall()
     org = conn.execute("SELECT id, name, billing_type FROM organizations WHERE id = ?", (row["org_id"],)).fetchone()
     data = dict(row)
     data["display_status"] = invoice_display_status(row)
     data["organization"] = dict(org) if org else None
-    data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"])} for line in lines]
+    # Each billed order carries its priced lines, so the invoice shows the
+    # arithmetic (unit price x quantities) rather than one opaque figure.
+    data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"]),
+                                    "items": load_order_items(conn, line["id"])} for line in lines]
     return data
 
 
@@ -1703,21 +2641,31 @@ def generate_invoice(org_id):
     if not orders:
         raise ApiError("No unbilled completed orders found in that period")
 
+    # One invoice, one currency — price-list work is in USD, older orders in THB.
+    currencies = sorted({o["currency"] for o in orders})
+    currency = (data.get("currency") or "").upper() or (currencies[0] if len(currencies) == 1 else None)
+    if not currency:
+        raise ApiError(f"That period has orders in {' and '.join(currencies)} — bill one currency at a time")
+    orders = [o for o in orders if o["currency"] == currency]
+    if not orders:
+        raise ApiError(f"No unbilled {currency} orders in that period")
+
     total = round(sum(o["total_amount"] for o in orders), 2)
     due_date = clean_text(data.get("due_date"), max_length=10) or (
         date.fromisoformat(period_end) + timedelta(days=org["billing_terms_days"] or 30)).isoformat()
-    reference = f"INV-{period_start[:7].replace('-', '')}-{org_id}"
+    sequence = conn.execute("SELECT COUNT(*) + 1 AS n FROM invoices WHERE org_id = ?", (org_id,)).fetchone()["n"]
+    reference = f"INV-{period_start[:7].replace('-', '')}-{org_id}-{sequence}"
     cur = conn.execute(
-        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, status, due_date, reference)
-           VALUES (?, ?, ?, ?, 'sent', ?, ?)""",
-        (org_id, period_start, period_end, total, due_date, reference))
+        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, currency, status, due_date, reference)
+           VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)""",
+        (org_id, period_start, period_end, total, currency, due_date, reference))
     invoice_id = cur.lastrowid
     for o in orders:
         conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o["id"]))
     admins = [r["id"] for r in conn.execute(
         "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1", (org_id,))]
     notify(conn, admins, "invoice",
-           f"Invoice {reference} for {fmt_money(total)} is ready — {len(orders)} order(s), due {due_date}.",
+           f"Invoice {reference} for {fmt_money(total, currency)} is ready — {len(orders)} order(s), due {due_date}.",
            exclude=user["sub"])
     conn.commit()
     return jsonify(invoice_to_json(conn, conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone())), 201
@@ -1898,6 +2846,13 @@ def service_types():
     return jsonify(SERVICE_TYPES)
 
 
+@app.get("/api/meta/registration")
+def registration_fields():
+    """Public: the signup form renders itself from this. Note there is no role
+    in here — self-signup can only ever produce a customer account."""
+    return jsonify({"account_types": REGISTRATION_FIELDS})
+
+
 @app.get("/api/meta/lifecycle")
 def lifecycle():
     return jsonify({
@@ -1907,6 +2862,10 @@ def lifecycle():
         "payment_methods": list(PAYMENT_METHODS),
         "vendor_service_types": list(VENDOR_SERVICE_TYPES),
         "currency": DEFAULT_CURRENCY,
+        "catalogue_currency": CATALOGUE_CURRENCY,
+        "usd_thb_rate": USD_THB_RATE,
+        "pricing_units": PRICING_UNITS,
+        "roles": ROLE_LABELS,
     })
 
 
@@ -2013,8 +2972,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .right { text-align: right; }
 .nowrap { white-space: nowrap; }
 .section-title { margin-top: 28px; }
-.login-shell { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg); padding: 24px; }
-.login-card { width: 360px; max-width: 100%; }
+/* auto margins rather than align-items:center, so a tall signup form can
+   still scroll to its own top instead of being clipped */
+.login-shell { min-height: 100vh; display: flex; background: var(--bg); padding: 24px; }
+.login-card { width: 360px; max-width: 100%; margin: auto; }
 .login-card p.hint { color: var(--muted); font-size: 13px; margin-top: 16px; }
 .error-banner { background: var(--danger-soft); color: var(--danger); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
 .info-banner { background: var(--accent-soft); color: var(--st-completed-ink); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
@@ -2142,11 +3103,14 @@ async function guard(id, fn) {
 /* ---------- topbar + notifications ---------- */
 function navLinksFor(user) {
   if (isStaff(user)) {
-    return [["/staff.html", "Queue"], ["/dashboard.html", "Dashboard"],
-            ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"]];
+    const links = [["/staff.html", "Queue"], ["/dashboard.html", "Dashboard"],
+                   ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"],
+                   ["/catalogue.html", "Price list"]];
+    if (user.role === "admin") links.push(["/team.html", "Accounts"]);
+    return links;
   }
-  const links = [["/orders.html", "My orders"]];
-  if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"]);
+  const links = [["/orders.html", "My orders"], ["/catalogue.html", "Price list"]];
+  if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"], ["/team.html", "My team"]);
   return links;
 }
 
@@ -2225,6 +3189,137 @@ function markNotificationRead(id) {
   api("/api/notifications/read", { method: "POST", body: JSON.stringify({ ids: [id] }) }).catch(() => {});
 }
 
+/* ---------- service catalogue + order lines ----------
+   One line editor, shared by the "new order" basket and the order page, so
+   the quantities a service is sold in are described in exactly one place. */
+const Catalogue = {
+  meta: null,
+  async load() {
+    if (!this.meta) this.meta = await api("/api/catalogue");
+    return this.meta;
+  },
+  items() { return (this.meta && this.meta.items) || []; },
+  byCode(code) { return this.items().find((i) => i.code === code); },
+  unitSpec(unit) { return (this.meta.pricing_units || {})[unit] || { dimensions: [], detail_fields: [] }; },
+  rate() { return (this.meta && this.meta.usd_thb_rate) || 0; },
+
+  optionsHtml() {
+    const groups = new Map();
+    this.items().forEach((item) => {
+      if (!groups.has(item.category_label)) groups.set(item.category_label, []);
+      groups.get(item.category_label).push(item);
+    });
+    return `<option value="">Choose a service&hellip;</option>` +
+      [...groups].map(([label, items]) =>
+        `<optgroup label="${esc(label)}">` + items.map((i) =>
+          `<option value="${esc(i.code)}">${esc(i.code)} — ${esc(i.description)} · ${formatMoney(i.unit_price, i.currency)} ${esc(i.pricing_unit_label)}</option>`
+        ).join("") + `</optgroup>`).join("");
+  },
+
+  // Inputs for one line: the quantities it multiplies by, then its details.
+  fieldsHtml(code, prefix, values) {
+    const item = this.byCode(code);
+    return item ? this.fieldsForUnit(item.pricing_unit, prefix, values) : "";
+  },
+
+  fieldsForUnit(unit, prefix, values) {
+    const spec = this.unitSpec(unit);
+    const q = (values && values.quantities) || {};
+    const d = (values && values.details) || {};
+    const dims = spec.dimensions.map((dim) => `
+      <div><label for="${prefix}-q-${dim.key}">${esc(dim.label)}</label>
+        <input id="${prefix}-q-${dim.key}" data-q="${dim.key}" type="number" min="1" step="1"
+               value="${q[dim.key] !== undefined ? q[dim.key] : ""}" /></div>`).join("");
+    const details = spec.detail_fields.map((field) => `
+      <div><label for="${prefix}-d-${field.key}">${esc(field.label)} <span class="muted">(optional)</span></label>
+        <input id="${prefix}-d-${field.key}" data-d="${field.key}" type="${field.type === "date" ? "date" : "text"}"
+               value="${esc(d[field.key] || "")}" /></div>`).join("");
+    return `<div class="grid-3">${dims}${details}</div>`;
+  },
+
+  // nights from the stay, days from the date range — same rule as the server
+  applyDerived(container, code, unit) {
+    const item = code ? this.byCode(code) : null;
+    const pricingUnit = unit || (item && item.pricing_unit);
+    if (!pricingUnit) return;
+    const rule = this.unitSpec(pricingUnit).derive;
+    if (!rule) return;
+    const start = container.querySelector(`[data-d="${rule.from[0]}"]`);
+    const end = container.querySelector(`[data-d="${rule.from[1]}"]`);
+    const target = container.querySelector(`[data-q="${rule.key}"]`);
+    if (!start || !end || !target) return;
+    const from = new Date(start.value), to = new Date(end.value);
+    if (isNaN(from) || isNaN(to) || to < from) return;
+    const span = Math.round((to - from) / 86400000) + (rule.inclusive ? 1 : 0);
+    if (span > 0) target.value = span;
+  },
+
+  read(container, code) {
+    const line = { code, quantities: {}, details: {} };
+    container.querySelectorAll("[data-q]").forEach((el) => {
+      if (el.value !== "") line.quantities[el.dataset.q] = Number(el.value);
+    });
+    container.querySelectorAll("[data-d]").forEach((el) => {
+      if (el.value !== "") line.details[el.dataset.d] = el.value;
+    });
+    return line;
+  },
+
+  // What the server will charge, shown live while the line is being filled in
+  compute(unitPrice, currency, unit, quantities) {
+    const spec = this.unitSpec(unit);
+    let total = Number(unitPrice);
+    const parts = [formatMoney(unitPrice, currency)];
+    for (const dim of spec.dimensions) {
+      const value = Number((quantities || {})[dim.key]);
+      if (!value || value < 1) return null;
+      total *= value;
+      parts.push(`${value} ${dim.label.toLowerCase()}`);
+    }
+    return { total: Math.round(total * 100) / 100, currency, calculation: parts.join(" x ") };
+  },
+
+  price(line) {
+    const item = this.byCode(line.code);
+    if (!item) return null;
+    const priced = this.compute(item.unit_price, item.currency, item.pricing_unit, line.quantities);
+    return priced ? { ...priced, description: item.description, item } : null;
+  },
+};
+
+function approxThbLabel(amount, currency, rate) {
+  if (currency !== "USD" || !rate) return "";
+  return `<span class="muted">≈ THB ${Number(amount * rate).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>`;
+}
+
+function itemsTableHtml(items, options = {}) {
+  if (!items || items.length === 0) return `<div class="muted">No services on this order yet.</div>`;
+  const rate = options.rate || 0;
+  const currency = items[0].currency;
+  const total = items.reduce((sum, i) => sum + i.line_total, 0);
+  const rows = items.map((item) => {
+    const details = Object.entries(item.details || {})
+      .map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
+    return `<tr>
+      <td><strong>${esc(item.code || "Custom")}</strong><div>${esc(item.description)}</div>
+        ${details ? `<div class="muted">${details}</div>` : ""}</td>
+      <td class="muted">${esc(item.calculation)}</td>
+      <td class="num">${formatMoney(item.line_total, item.currency)}</td>
+      ${options.editable ? `<td class="num nowrap">
+          <button class="small" onclick="editLine(${item.id})">Edit</button>
+          <button class="small danger" onclick="removeLine(${item.id})">Remove</button></td>` : ""}
+    </tr>`;
+  }).join("");
+  return `<table class="data"><thead><tr>
+      <th>Service</th><th>How it's priced</th><th class="num">Line total</th>${options.editable ? "<th></th>" : ""}
+    </tr></thead><tbody>${rows}</tbody>
+    <tfoot><tr>
+      <th colspan="2" class="num">Total</th>
+      <th class="num">${formatMoney(total, currency)}<div>${approxThbLabel(total, currency, rate)}</div></th>
+      ${options.editable ? "<th></th>" : ""}
+    </tr></tfoot></table>`;
+}
+
 /* ---------- pagination ---------- */
 function renderPager(containerId, state, onChange) {
   const el = $(containerId);
@@ -2259,47 +3354,84 @@ LOGIN_TEMPLATE = r'''<!doctype html>
       </div>
       <div id="error" style="display:none" class="error-banner"></div>
       <form id="auth-form">
-        <div id="name-field" style="display:none">
-          <label for="name">Full name</label>
-          <input id="name" type="text" autocomplete="name" />
+        <div id="account-type" style="display:none">
+          <label>Account type</label>
+          <div class="tabs" id="type-tabs" style="margin-bottom:0;"></div>
+          <p class="muted" style="font-size:13px;margin:6px 0 0;" id="type-blurb"></p>
         </div>
-        <label for="email">Email</label>
-        <input id="email" type="email" required autocomplete="username" />
-        <label for="password">Password</label>
-        <input id="password" type="password" required autocomplete="current-password" />
+        <div id="fields"></div>
         <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">Sign in</button>
       </form>
-      <p class="hint" id="hint">Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.</p>
+      <p class="hint" id="hint"></p>
     </div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    let mode = "login";
-    function landingFor(user) { return (user.role === "staff" || user.role === "admin") ? "/staff.html" : "/orders.html"; }
+    let mode = "login", accountType = "individual", spec = null;
+    const SIGN_IN_HINT = 'Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.';
+    const SIGN_UP_HINT = 'Signing up creates a <strong>customer</strong> account. Staff and administrator logins are issued by a TransCOM administrator &mdash; they sign in above with the same form.';
 
-    document.querySelectorAll(".tabs button").forEach((btn) => {
+    function inputType(key) {
+      if (key === "password") return "password";
+      if (key === "email") return "email";
+      if (key === "phone") return "tel";
+      return "text";
+    }
+
+    function loginFields() {
+      return `<label for="email">Email</label>
+        <input id="email" data-field="email" type="email" required autocomplete="username" />
+        <label for="password">Password</label>
+        <input id="password" data-field="password" type="password" required autocomplete="current-password" />`;
+    }
+
+    function registerFields() {
+      const conf = spec.account_types[accountType];
+      const row = (key, label, required) => `
+        <label for="f-${key}">${esc(label)}${required ? "" : ' <span class="muted">(optional)</span>'}</label>
+        <input id="f-${key}" data-field="${key}" type="${inputType(key)}" ${required ? "required" : ""}
+               autocomplete="${key === "password" ? "new-password" : (key === "email" ? "username" : "on")}" />`;
+      return conf.required.map(([key, label]) => row(key, label, true)).join("") +
+             conf.optional.map(([key, label]) => row(key, label, false)).join("");
+    }
+
+    function renderTypeTabs() {
+      $("type-tabs").innerHTML = Object.entries(spec.account_types).map(([key, conf]) =>
+        `<button type="button" data-type="${key}" class="${key === accountType ? "active" : ""}">${esc(conf.label)}</button>`).join("");
+      $("type-blurb").textContent = spec.account_types[accountType].blurb;
+      $("type-tabs").querySelectorAll("button").forEach((btn) => {
+        btn.addEventListener("click", () => { accountType = btn.dataset.type; renderForm(); });
+      });
+    }
+
+    function renderForm() {
+      const registering = mode === "register";
+      show("account-type", registering);
+      $("fields").innerHTML = registering ? registerFields() : loginFields();
+      if (registering) renderTypeTabs();
+      $("submit-btn").textContent = registering ? "Create account" : "Sign in";
+      $("subtitle").textContent = registering ? "Tell us who we're working with" : "Sign in to continue";
+      $("hint").innerHTML = registering ? SIGN_UP_HINT : SIGN_IN_HINT;
+      hideError("error");
+    }
+
+    document.querySelectorAll(".tabs button[data-mode]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tabs button[data-mode]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         mode = btn.dataset.mode;
-        const registering = mode === "register";
-        show("name-field", registering);
-        $("name").required = registering;
-        $("submit-btn").textContent = registering ? "Create account" : "Sign in";
-        $("subtitle").textContent = registering ? "New customers can sign up here" : "Sign in to continue";
-        $("password").autocomplete = registering ? "new-password" : "current-password";
-        $("hint").innerHTML = registering
-          ? "Self-signup creates an individual customer account. Business and staff seats are set up by an administrator."
-          : 'Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.';
-        hideError("error");
+        renderForm();
       });
     });
+
+    function landingFor(user) { return (user.role === "staff" || user.role === "admin") ? "/staff.html" : "/orders.html"; }
 
     $("auth-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       hideError("error");
-      const payload = { email: $("email").value.trim(), password: $("password").value };
-      if (mode === "register") payload.name = $("name").value.trim();
+      const payload = {};
+      $("fields").querySelectorAll("[data-field]").forEach((el) => { payload[el.dataset.field] = el.value.trim(); });
+      if (mode === "register") payload.account_type = accountType;
       const path = mode === "register" ? "/api/auth/register" : "/api/auth/login";
       $("submit-btn").disabled = true;
       try {
@@ -2310,11 +3442,14 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         window.location.href = landingFor(data.user);
       } catch (err) {
         showError("error", err.message);
+      } finally {
         $("submit-btn").disabled = false;
       }
     });
 
     (async () => {
+      spec = await (await fetch("/api/meta/registration")).json();
+      renderForm();
       if (!getToken()) return;
       try { const user = await api("/api/auth/me"); if (user) window.location.href = landingFor(user); }
       catch (e) { clearToken(); }
@@ -2331,17 +3466,45 @@ ORDERS_TEMPLATE = r'''<!doctype html>
   <div class="page">
     <div class="page-head"><h1 id="page-title">My orders</h1><button class="primary" id="new-order-btn">New order</button></div>
     <div class="stat-grid" id="summary" style="margin-bottom:20px;"></div>
+
     <div class="card" id="new-order-card" style="display:none; margin-bottom:20px;">
-      <h2>New order</h2>
-      <div id="new-order-error" class="field-error" style="display:none"></div>
-      <label for="service-type">Service type</label>
-      <select id="service-type"></select>
-      <div id="dynamic-fields"></div>
-      <div class="actions">
-        <button class="primary" id="submit-order-btn">Submit order</button>
-        <button id="cancel-order-btn">Cancel</button>
+      <div class="card-head"><h2>New order</h2><button class="small" id="cancel-order-btn">Close</button></div>
+      <div class="tabs" id="order-mode">
+        <button data-mode="package" class="active">From the price list</button>
+        <button data-mode="other">Other request</button>
       </div>
+
+      <div id="package-pane">
+        <div class="grid-2">
+          <div><label for="group-name">Group or project name <span class="muted">(optional)</span></label>
+            <input id="group-name" type="text" placeholder="e.g. Dive team, November intake" /></div>
+          <div><label for="order-reference">Your reference <span class="muted">(optional)</span></label>
+            <input id="order-reference" type="text" placeholder="e.g. PO or cost centre" /></div>
+        </div>
+        <div class="subcard">
+          <label for="service-code">Add a service</label>
+          <select id="service-code"></select>
+          <div id="line-fields"></div>
+          <div class="actions">
+            <button class="small primary" id="add-line-btn" disabled>Add to order</button>
+            <span class="muted" id="line-preview"></span>
+          </div>
+          <div id="line-error" class="field-error" style="display:none"></div>
+        </div>
+        <h3 class="section-title">Your order</h3>
+        <div id="basket"></div>
+      </div>
+
+      <div id="other-pane" style="display:none;">
+        <label for="service-type">What do you need?</label>
+        <select id="service-type"></select>
+        <div id="dynamic-fields"></div>
+      </div>
+
+      <div id="new-order-error" class="field-error" style="display:none"></div>
+      <div class="actions"><button class="primary" id="submit-order-btn">Submit order</button></div>
     </div>
+
     <div class="tabs" id="filters">
       <button data-filter="open" class="active">Open</button>
       <button data-filter="quoted">Awaiting your approval</button>
@@ -2351,12 +3514,64 @@ ORDERS_TEMPLATE = r'''<!doctype html>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    let serviceTypes = {}; let currentUser = null;
+    let serviceTypes = {}, currentUser = null, basket = [], orderMode = "package";
     let state = { filter: "open", offset: 0, limit: 10, total: 0 };
 
+    /* ---------- price-list basket ---------- */
+    function renderLineFields() {
+      const code = $("service-code").value;
+      const container = $("line-fields");
+      container.innerHTML = code ? Catalogue.fieldsHtml(code, "new", null) : "";
+      $("add-line-btn").disabled = !code;
+      $("line-preview").textContent = "";
+      container.querySelectorAll("input").forEach((input) => {
+        input.addEventListener("input", () => {
+          Catalogue.applyDerived(container, code);
+          const priced = Catalogue.price(Catalogue.read(container, code));
+          $("line-preview").textContent = priced ? `${priced.calculation} = ${formatMoney(priced.total, priced.currency)}` : "";
+        });
+      });
+    }
+
+    function renderBasket() {
+      if (basket.length === 0) {
+        $("basket").innerHTML = `<div class="muted">Nothing added yet — pick a service above. Prices multiply automatically, e.g. 65 USD per room/night x 5 rooms x 2 nights.</div>`;
+        return;
+      }
+      const priced = basket.map((line) => ({ line, priced: Catalogue.price(line) }));
+      const total = priced.reduce((sum, p) => sum + p.priced.total, 0);
+      const currency = priced[0].priced.currency;
+      $("basket").innerHTML = `<table class="data"><thead><tr>
+          <th>Service</th><th>How it's priced</th><th class="num">Line total</th><th></th></tr></thead><tbody>` +
+        priced.map(({ line, priced: pr }, index) => {
+          const details = Object.entries(line.details).map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
+          return `<tr><td><strong>${esc(line.code)}</strong><div>${esc(pr.description)}</div>
+              ${details ? `<div class="muted">${details}</div>` : ""}</td>
+            <td class="muted">${esc(pr.calculation)}</td>
+            <td class="num">${formatMoney(pr.total, pr.currency)}</td>
+            <td class="num"><button class="small danger" onclick="removeBasketLine(${index})">Remove</button></td></tr>`;
+        }).join("") +
+        `</tbody><tfoot><tr><th colspan="2" class="num">Estimated total</th>
+           <th class="num">${formatMoney(total, currency)}<div>${approxThbLabel(total, currency, Catalogue.rate())}</div></th><th></th>
+         </tr></tfoot></table>`;
+    }
+
+    function removeBasketLine(index) { basket.splice(index, 1); renderBasket(); }
+
+    $("add-line-btn").addEventListener("click", () => guard("line-error", async () => {
+      const code = $("service-code").value;
+      const line = Catalogue.read($("line-fields"), code);
+      const priced = Catalogue.price(line);
+      if (!priced) throw new Error("Fill in the quantities for this service first");
+      basket.push(line);
+      renderBasket();
+      $("service-code").value = "";
+      renderLineFields();
+    }));
+
+    /* ---------- other request ---------- */
     function fieldInputType(name) {
       if (/^(deadline|check_in|check_out|event_date)$/.test(name) || /_date$/.test(name)) return "date";
-      if (/time/.test(name)) return "text";
       if (/count|guests|capacity|passengers|duration_minutes/.test(name)) return "number";
       return "text";
     }
@@ -2370,15 +3585,20 @@ ORDERS_TEMPLATE = r'''<!doctype html>
                            : `<input id="f-${f}" type="${fieldInputType(f)}" data-field="${f}" />`}`).join("");
     }
 
+    /* ---------- listing ---------- */
     function renderSummary(orders) {
       const open = orders.filter((o) => !["closed", "cancelled"].includes(o.status)).length;
       const awaiting = orders.filter((o) => o.status === "quoted").length;
-      const due = orders.reduce((sum, o) => sum + (["cancelled"].includes(o.status) ? 0 : o.amount_due), 0);
+      const dues = {};
+      orders.forEach((o) => { if (o.status !== "cancelled" && o.amount_due) dues[o.currency] = (dues[o.currency] || 0) + o.amount_due; });
+      const dueLabel = Object.keys(dues).length
+        ? Object.entries(dues).map(([currency, amount]) => formatMoney(amount, currency)).join(" + ")
+        : formatMoney(0, "USD");
       $("summary").innerHTML = `
         <div class="stat"><div class="stat-label">Open orders</div><div class="stat-value">${open}</div></div>
         <div class="stat"><div class="stat-label">Awaiting your approval</div><div class="stat-value">${awaiting}</div>
           <div class="stat-note">${awaiting ? "Review the quote to get started" : "Nothing to approve"}</div></div>
-        <div class="stat"><div class="stat-label">Outstanding balance</div><div class="stat-value">${formatMoney(due)}</div></div>`;
+        <div class="stat"><div class="stat-label">Outstanding balance</div><div class="stat-value">${dueLabel}</div></div>`;
     }
 
     async function loadSummary() {
@@ -2399,13 +3619,14 @@ ORDERS_TEMPLATE = r'''<!doctype html>
         : data.items.map((o) => `
           <a class="order-row" href="/order.html?id=${o.id}" style="text-decoration:none;color:inherit;">
             <div><div class="service">${esc(o.service_label)}</div>
-              <div class="meta">Order #${o.id} &middot; ${formatDate(o.created_at)}${o.message_count ? ` &middot; ${o.message_count} message(s)` : ""}</div></div>
+              <div class="meta">Order #${o.id} &middot; ${formatDate(o.created_at)}${o.item_count ? ` &middot; ${o.item_count} service(s)` : ""}${o.message_count ? ` &middot; ${o.message_count} message(s)` : ""}</div></div>
             <div>${statusBadge(o.status)}</div><div>${paymentBadge(o.payment_status)}</div>
             <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "&mdash;"}</div>
           </a>`).join("");
       renderPager("orders-pager", state, (offset) => { state.offset = offset; loadOrders(); });
     }
 
+    /* ---------- wiring ---------- */
     $("new-order-btn").addEventListener("click", () => {
       show("new-order-card", true);
       $("new-order-btn").style.display = "none";
@@ -2414,15 +3635,34 @@ ORDERS_TEMPLATE = r'''<!doctype html>
       show("new-order-card", false);
       $("new-order-btn").style.display = "inline-block";
     });
+    document.querySelectorAll("#order-mode button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#order-mode button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        orderMode = btn.dataset.mode;
+        show("package-pane", orderMode === "package");
+        show("other-pane", orderMode === "other");
+      });
+    });
+    $("service-code").addEventListener("change", renderLineFields);
     $("service-type").addEventListener("change", (e) => renderDynamicFields(e.target.value));
+
     $("submit-order-btn").addEventListener("click", () => guard("new-order-error", async () => {
-      const service_type = $("service-type").value;
-      const attributes = {};
-      document.querySelectorAll("#dynamic-fields [data-field]").forEach((input) => { attributes[input.dataset.field] = input.value; });
-      await api("/api/orders", { method: "POST", body: JSON.stringify({ service_type, attributes }) });
+      let payload;
+      if (orderMode === "package") {
+        if (basket.length === 0) throw new Error("Add at least one service from the price list");
+        payload = { service_type: "package", items: basket,
+                    attributes: { group_name: $("group-name").value, reference: $("order-reference").value } };
+      } else {
+        const attributes = {};
+        document.querySelectorAll("#dynamic-fields [data-field]").forEach((input) => { attributes[input.dataset.field] = input.value; });
+        payload = { service_type: $("service-type").value, attributes };
+      }
+      await api("/api/orders", { method: "POST", body: JSON.stringify(payload) });
+      basket = []; renderBasket();
+      $("group-name").value = ""; $("order-reference").value = "";
       show("new-order-card", false);
       $("new-order-btn").style.display = "inline-block";
-      renderDynamicFields(service_type);
       state.offset = 0;
       await Promise.all([loadOrders(), loadSummary()]);
     }));
@@ -2442,10 +3682,17 @@ ORDERS_TEMPLATE = r'''<!doctype html>
       if (isStaff(currentUser)) { window.location.href = "/staff.html"; return; }
       renderTopbar(currentUser, "/orders.html");
       if (currentUser.org) $("page-title").textContent = `${currentUser.org.name} — orders`;
+
+      await Catalogue.load();
+      $("service-code").innerHTML = Catalogue.optionsHtml();
+      renderBasket();
+
       serviceTypes = await api("/api/meta/service-types");
-      const select = $("service-type");
-      select.innerHTML = Object.entries(serviceTypes).map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
-      renderDynamicFields(select.value);
+      $("service-type").innerHTML = Object.entries(serviceTypes)
+        .filter(([key]) => key !== "package")
+        .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+      renderDynamicFields($("service-type").value);
+
       await Promise.all([loadOrders(), loadSummary()]);
     })();
   </script>
@@ -2677,6 +3924,28 @@ ORDER_TEMPLATE = r'''<!doctype html>
     <div class="page-head"><h1 id="order-title">Loading&hellip;</h1><div id="order-badges"></div></div>
     <div class="card" id="details-card"></div>
 
+    <div class="card section-title" id="items-card" style="display:none;">
+      <div class="card-head"><h2>Services on this order</h2><span class="muted" id="items-note"></span></div>
+      <div id="items-table">Loading&hellip;</div>
+      <div class="subcard" id="line-editor" style="display:none;">
+        <h3 id="line-editor-title">Add a service</h3>
+        <div id="line-picker">
+          <label for="service-code">Service</label>
+          <select id="service-code"></select>
+        </div>
+        <div id="line-fields"></div>
+        <div class="actions">
+          <button class="small primary" id="save-line-btn">Add to order</button>
+          <button class="small" id="cancel-line-btn">Cancel</button>
+          <span class="muted" id="line-preview"></span>
+        </div>
+        <div id="line-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="actions" id="line-editor-actions" style="display:none;">
+        <button class="small" id="open-line-editor">Add a service</button>
+      </div>
+    </div>
+
     <div class="card section-title" id="customer-actions" style="display:none;">
       <h2 id="customer-actions-title">Your turn</h2>
       <div id="customer-actions-body"></div>
@@ -2688,7 +3957,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       <div class="subcard" id="quote-box" style="display:none;">
         <h3>Send a quote</h3>
         <div class="grid-3">
-          <div><label for="quote-amount">Price (THB)</label><input id="quote-amount" type="number" step="0.01" min="0" /></div>
+          <div><label for="quote-amount" id="quote-amount-label">Price</label><input id="quote-amount" type="number" step="0.01" min="0" /></div>
           <div><label for="quote-cost">Vendor cost (optional)</label><input id="quote-cost" type="number" step="0.01" min="0" /></div>
           <div><label for="quote-note">Note to customer</label><input id="quote-note" type="text" placeholder="e.g. Includes certified stamp" /></div>
         </div>
@@ -2701,8 +3970,8 @@ ORDER_TEMPLATE = r'''<!doctype html>
         <div class="grid-2">
           <div><label for="assign-select">Assigned to</label><select id="assign-select"></select></div>
           <div><label for="vendor-select">Vendor</label><select id="vendor-select"></select></div>
-          <div><label for="total-amount">Total amount (THB)</label><input id="total-amount" type="number" step="0.01" min="0" /></div>
-          <div><label for="vendor-cost">Vendor cost (THB)</label><input id="vendor-cost" type="number" step="0.01" min="0" /></div>
+          <div><label for="total-amount" id="total-amount-label">Total amount</label><input id="total-amount" type="number" step="0.01" min="0" /></div>
+          <div><label for="vendor-cost" id="vendor-cost-label">Vendor cost</label><input id="vendor-cost" type="number" step="0.01" min="0" /></div>
           <div><label for="po-number">PO number</label><input id="po-number" type="text" /></div>
           <div><label for="due-at">Due date</label><input id="due-at" type="date" /></div>
         </div>
@@ -2756,6 +4025,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
     const params = new URLSearchParams(window.location.search);
     const orderId = params.get("id");
     let currentUser = null, currentOrder = null, vendors = [], staffList = [];
+    let orderItems = [], itemsEditable = false, editingLine = null;
 
     function renderOrder(order) {
       currentOrder = order;
@@ -2772,7 +4042,8 @@ ORDER_TEMPLATE = r'''<!doctype html>
           <div><h3>Order info</h3><div>Submitted ${formatDate(order.created_at)}</div>
             <div>Assigned to: ${order.assigned_staff ? esc(order.assigned_staff.name) : "Unassigned"}</div>
             ${order.due_at ? `<div>Due: ${formatDate(order.due_at)}</div>` : ""}
-            <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}</div>
+            <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}
+              ${order.total_amount > 0 ? approxThbLabel(order.total_amount, order.currency, Catalogue.rate()) : ""}</div>
             ${order.amount_due > 0 ? `<div>Outstanding: ${formatMoney(order.amount_due, order.currency)}</div>` : ""}
             ${order.po_number ? `<div>PO: ${esc(order.po_number)}</div>` : ""}
             ${order.invoice_id ? `<div>Billed on <a href="/invoices.html">invoice #${order.invoice_id}</a></div>` : ""}
@@ -2832,7 +4103,15 @@ ORDER_TEMPLATE = r'''<!doctype html>
       show("internal-wrap", true);
       $("internal-wrap").style.display = "inline-flex";
       show("quote-box", ["requested", "quoted"].includes(order.status));
+      const priced = order.item_count > 0;
+      const money = ` (${order.currency})`;
+      $("quote-amount-label").textContent = (priced ? "Price, from the lines above" : "Price") + money;
+      $("total-amount-label").textContent = "Total amount" + money;
+      $("vendor-cost-label").textContent = "Vendor cost" + money;
       $("quote-amount").value = order.total_amount || "";
+      $("quote-amount").readOnly = priced;
+      $("quote-amount").title = priced ? "Priced from the line items above" : "";
+      $("total-amount").readOnly = priced;
       $("quote-cost").value = order.vendor_cost || "";
       $("total-amount").value = order.total_amount || "";
       $("vendor-cost").value = order.vendor_cost || "";
@@ -2879,6 +4158,100 @@ ORDER_TEMPLATE = r'''<!doctype html>
     }
 
     /* ---------- shared panels ---------- */
+    /* ---------- services on the order ---------- */
+    async function loadItems() {
+      const data = await api(`/api/orders/${orderId}/items`);
+      if (!data) return;
+      orderItems = data.items;
+      itemsEditable = data.can_edit;
+      const relevant = orderItems.length > 0 || itemsEditable;
+      show("items-card", relevant);
+      if (!relevant) return;
+      $("items-table").innerHTML = itemsTableHtml(orderItems, { editable: itemsEditable, rate: Catalogue.rate() });
+      $("items-note").innerHTML = itemsEditable
+        ? "Prices come from the published price list and multiply by the quantities."
+        : (orderItems.length ? "Quoted from the published price list." : "");
+      show("line-editor-actions", itemsEditable);
+      show("line-editor", false);
+    }
+
+    function openLineEditor(item) {
+      editingLine = item || null;
+      const picker = $("service-code");
+      show("line-picker", !item || !!(item && item.code));
+      if (item && item.code) picker.value = item.code;
+      if (!item) picker.value = "";
+      $("line-editor-title").textContent = item ? `Edit ${item.code || item.description}` : "Add a service";
+      $("save-line-btn").textContent = item ? "Save changes" : "Add to order";
+      $("line-fields").innerHTML = item
+        ? Catalogue.fieldsForUnit(item.pricing_unit, "line", item)
+        : "";
+      wireLineFields(item ? item.pricing_unit : null);
+      show("line-editor", true);
+      show("line-editor-actions", false);
+      hideError("line-error");
+      updateLinePreview();
+    }
+
+    function currentLineUnit() {
+      if (editingLine) return editingLine.pricing_unit;
+      const item = Catalogue.byCode($("service-code").value);
+      return item ? item.pricing_unit : null;
+    }
+
+    function updateLinePreview() {
+      const unit = currentLineUnit();
+      if (!unit) { $("line-preview").textContent = ""; return; }
+      const line = Catalogue.read($("line-fields"), editingLine ? editingLine.code : $("service-code").value);
+      const price = editingLine ? editingLine.unit_price : (Catalogue.byCode(line.code) || {}).unit_price;
+      const currency = editingLine ? editingLine.currency : (Catalogue.byCode(line.code) || {}).currency;
+      const priced = Catalogue.compute(price, currency, unit, line.quantities);
+      $("line-preview").textContent = priced ? `${priced.calculation} = ${formatMoney(priced.total, priced.currency)}` : "";
+    }
+
+    function wireLineFields(unit) {
+      $("line-fields").querySelectorAll("input").forEach((input) => {
+        input.addEventListener("input", () => {
+          Catalogue.applyDerived($("line-fields"), editingLine ? null : $("service-code").value, unit);
+          updateLinePreview();
+        });
+      });
+    }
+
+    function editLine(itemId) { openLineEditor(orderItems.find((i) => i.id === itemId)); }
+
+    async function removeLine(itemId) {
+      if (!window.confirm("Remove this service from the order?")) return;
+      try {
+        const updated = await api(`/api/orders/${orderId}/items/${itemId}`, { method: "DELETE" });
+        renderOrder(updated); await Promise.all([loadItems(), loadHistory()]);
+      } catch (e) { showError("line-error", e.message); show("line-editor", true); }
+    }
+
+    $("open-line-editor").addEventListener("click", () => openLineEditor(null));
+    $("cancel-line-btn").addEventListener("click", () => { show("line-editor", false); show("line-editor-actions", itemsEditable); });
+    $("service-code").addEventListener("change", () => {
+      const code = $("service-code").value;
+      $("line-fields").innerHTML = code ? Catalogue.fieldsHtml(code, "line", null) : "";
+      wireLineFields(null);
+      updateLinePreview();
+    });
+    $("save-line-btn").addEventListener("click", () => guard("line-error", async () => {
+      const code = editingLine ? editingLine.code : $("service-code").value;
+      if (!editingLine && !code) throw new Error("Pick a service first");
+      const line = Catalogue.read($("line-fields"), code);
+      let updated;
+      if (editingLine) {
+        updated = await api(`/api/orders/${orderId}/items/${editingLine.id}`, {
+          method: "PATCH", body: JSON.stringify({ quantities: line.quantities, details: line.details }) });
+      } else {
+        updated = await api(`/api/orders/${orderId}/items`, { method: "POST", body: JSON.stringify(line) });
+      }
+      editingLine = null;
+      renderOrder(updated);
+      await Promise.all([loadItems(), loadHistory()]);
+    }));
+
     async function loadMessages() {
       const messages = await api(`/api/orders/${orderId}/messages`);
       if (!messages) return;
@@ -2971,11 +4344,13 @@ ORDER_TEMPLATE = r'''<!doctype html>
       renderTopbar(currentUser, isStaff(currentUser) ? "/staff.html" : "/orders.html");
       $("back-link").href = isStaff(currentUser) ? "/staff.html" : "/orders.html";
       try {
+        await Catalogue.load();
+        $("service-code").innerHTML = Catalogue.optionsHtml();
         const order = await api(`/api/orders/${orderId}`);
         if (!order) return;
         renderOrder(order);
         if (isStaff(currentUser)) await Promise.all([loadStaffList(), loadVendors()]);
-        await Promise.all([loadMessages(), loadPayments(), loadHistory()]);
+        await Promise.all([loadItems(), loadMessages(), loadPayments(), loadHistory()]);
       } catch (e) {
         $("order-title").textContent = "Order not available";
         $("details-card").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
@@ -2999,6 +4374,9 @@ INVOICES_TEMPLATE = r'''<!doctype html>
       <div class="grid-2">
         <div><label for="org-select">Organisation</label><select id="org-select"></select></div>
         <div><label for="due-date">Due date (optional)</label><input id="due-date" type="date" /></div>
+        <div><label for="currency">Currency</label>
+          <select id="currency"><option value="">Whatever the orders are in</option>
+            <option value="USD">USD</option><option value="THB">THB</option></select></div>
         <div><label for="period-start">Period start</label><input id="period-start" type="date" /></div>
         <div><label for="period-end">Period end</label><input id="period-end" type="date" /></div>
       </div>
@@ -3015,9 +4393,11 @@ INVOICES_TEMPLATE = r'''<!doctype html>
     function invoiceCard(inv) {
       const lines = inv.orders.map((o) => `<tr>
           <td><a href="/order.html?id=${o.id}">#${o.id}</a></td>
-          <td>${esc(o.service_label)}</td>
+          <td>${esc(o.service_label)}
+            ${o.items && o.items.length ? `<div class="muted">${o.items.map((i) =>
+              `${esc(i.code || i.description)}: ${esc(i.calculation)} = ${formatMoney(i.line_total, i.currency)}`).join("<br />")}</div>` : ""}</td>
           <td class="muted nowrap">${formatDate(o.created_at)}</td>
-          <td class="num">${formatMoney(o.total_amount)}</td>
+          <td class="num">${formatMoney(o.total_amount, o.currency)}</td>
         </tr>`).join("");
       const actions = isStaff(currentUser) && inv.status !== "paid"
         ? `<div class="actions">
@@ -3031,7 +4411,7 @@ INVOICES_TEMPLATE = r'''<!doctype html>
             <div class="muted">${esc(inv.organization ? inv.organization.name : "")} &middot; ${formatDate(inv.period_start)} &ndash; ${formatDate(inv.period_end)}</div></div>
           <div style="text-align:right;">
             <div>${invoiceBadge(inv.display_status)}</div>
-            <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount)}</div>
+            <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount, inv.currency)}</div>
             <div class="muted" style="font-size:12.5px;">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
           </div>
         </div>
@@ -3078,8 +4458,9 @@ INVOICES_TEMPLATE = r'''<!doctype html>
           const invoice = await api(`/api/organizations/${$("org-select").value}/invoices/generate`, {
             method: "POST", body: JSON.stringify({
               period_start: $("period-start").value, period_end: $("period-end").value,
+              currency: $("currency").value || null,
               due_date: $("due-date").value || null }) });
-          $("generate-ok").textContent = `Created ${invoice.reference} for ${formatMoney(invoice.total_amount)} (${invoice.orders.length} order(s)).`;
+          $("generate-ok").textContent = `Created ${invoice.reference} for ${formatMoney(invoice.total_amount, invoice.currency)} (${invoice.orders.length} order(s)).`;
           show("generate-ok", true);
           await loadInvoices();
         }));
@@ -3189,6 +4570,264 @@ VENDORS_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+CATALOGUE_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Price list — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Service price list</h1><button class="primary" id="add-btn" style="display:none">Add a service</button></div>
+    <p class="muted" style="margin-top:-12px;">TransCOM Language Service — published rates. Order codes here are the ones that appear on your quotes and invoices.</p>
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="card" id="form-card" style="display:none;">
+      <h2 id="form-title">Add a service</h2>
+      <div class="grid-3">
+        <div><label for="c-code">Service ID</label><input id="c-code" type="text" placeholder="e.g. ACC-05A" /></div>
+        <div><label for="c-category">Category</label><select id="c-category"></select></div>
+        <div><label for="c-unit">Priced</label><select id="c-unit"></select></div>
+        <div><label for="c-price">Unit price</label><input id="c-price" type="number" step="0.01" min="0" /></div>
+        <div><label for="c-active">Status</label><select id="c-active"><option value="1">Offered</option><option value="0">Withdrawn</option></select></div>
+      </div>
+      <label for="c-description">Description</label><input id="c-description" type="text" />
+      <label for="c-notes">Notes <span class="muted">(optional)</span></label><input id="c-notes" type="text" />
+      <div class="actions"><button class="primary small" id="save-btn">Save</button><button class="small" id="cancel-btn">Cancel</button></div>
+      <div id="form-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="card section-title"><div id="list">Loading&hellip;</div></div>
+    <p class="muted" id="fx-note" style="font-size:13px;"></p>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let user = null, editingId = null, meta = null;
+
+    function render() {
+      const groups = new Map();
+      meta.items.forEach((item) => {
+        if (!groups.has(item.category_label)) groups.set(item.category_label, []);
+        groups.get(item.category_label).push(item);
+      });
+      $("list").innerHTML = [...groups].map(([label, items]) => `
+        <h3 class="section-title">${esc(label)}</h3>
+        <table class="data"><thead><tr>
+          <th>Service ID</th><th>Description</th><th>Priced</th><th class="num">Unit price</th>
+          ${user.role === "admin" ? "<th></th>" : ""}</tr></thead><tbody>` +
+        items.map((item) => `<tr>
+          <td><strong>${esc(item.code)}</strong>${item.is_active ? "" : ` <span class="badge plain">Withdrawn</span>`}</td>
+          <td>${esc(item.description)}${item.notes ? `<div class="muted">${esc(item.notes)}</div>` : ""}</td>
+          <td class="muted">${esc(item.pricing_unit_label)}</td>
+          <td class="num">${formatMoney(item.unit_price, item.currency)}
+            <div>${approxThbLabel(item.unit_price, item.currency, meta.usd_thb_rate)}</div></td>
+          ${user.role === "admin" ? `<td class="num"><button class="small" onclick="editItem(${item.id})">Edit</button></td>` : ""}
+        </tr>`).join("") + `</tbody></table>`).join("");
+      $("fx-note").textContent = meta.usd_thb_rate
+        ? `THB figures are indicative only, converted at ${meta.usd_thb_rate.toFixed(2)} THB per USD (PORTAL_USD_THB). Orders are priced and billed in ${meta.currency}.`
+        : "";
+    }
+
+    function openForm(item) {
+      editingId = item ? item.id : null;
+      $("form-title").textContent = item ? `Edit ${item.code}` : "Add a service";
+      $("c-code").value = item ? item.code : "";
+      $("c-code").disabled = !!item;
+      $("c-category").value = item ? item.category : Object.keys(meta.categories)[0];
+      $("c-category").disabled = !!item;
+      $("c-unit").value = item ? item.pricing_unit : Object.keys(meta.pricing_units)[0];
+      $("c-unit").disabled = !!item;
+      $("c-price").value = item ? item.unit_price : "";
+      $("c-description").value = item ? item.description : "";
+      $("c-notes").value = item && item.notes ? item.notes : "";
+      $("c-active").value = item && !item.is_active ? "0" : "1";
+      show("form-card", true);
+      hideError("form-error");
+    }
+
+    function editItem(id) { openForm(meta.items.find((i) => i.id === id)); }
+
+    async function load() {
+      Catalogue.meta = null;
+      meta = await api("/api/catalogue" + (user.role === "admin" ? "?all=1" : ""));
+      Catalogue.meta = meta;
+      render();
+    }
+
+    $("add-btn").addEventListener("click", () => openForm(null));
+    $("cancel-btn").addEventListener("click", () => show("form-card", false));
+    $("save-btn").addEventListener("click", () => guard("form-error", async () => {
+      const payload = {
+        description: $("c-description").value, unit_price: Number($("c-price").value),
+        notes: $("c-notes").value, is_active: $("c-active").value === "1",
+      };
+      if (editingId) {
+        await api(`/api/catalogue/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+      } else {
+        await api("/api/catalogue", { method: "POST", body: JSON.stringify({
+          ...payload, code: $("c-code").value, category: $("c-category").value, pricing_unit: $("c-unit").value }) });
+      }
+      show("form-card", false);
+      await load();
+    }));
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/catalogue.html");
+      await load();
+      if (user.role === "admin") {
+        $("add-btn").style.display = "inline-block";
+        $("c-category").innerHTML = Object.entries(meta.categories)
+          .map(([key, label]) => `<option value="${key}">${esc(label)}</option>`).join("");
+        $("c-unit").innerHTML = Object.entries(meta.pricing_units)
+          .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+      }
+    })();
+  </script>
+</body></html>'''
+
+
+TEAM_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Accounts — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1 id="title">Accounts</h1><button class="primary" id="add-btn">Add an account</button></div>
+    <p class="muted" style="margin-top:-12px;" id="blurb"></p>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div id="notice" class="info-banner" style="display:none"></div>
+
+    <div class="card" id="form-card" style="display:none;">
+      <h2>New account</h2>
+      <div class="grid-3">
+        <div><label for="u-name">Full name</label><input id="u-name" type="text" /></div>
+        <div><label for="u-email">Email</label><input id="u-email" type="email" /></div>
+        <div><label for="u-role">Role</label><select id="u-role"></select></div>
+        <div id="org-wrap"><label for="u-org">Organisation</label><select id="u-org"></select></div>
+        <div><label for="u-phone">Phone <span class="muted">(optional)</span></label><input id="u-phone" type="tel" /></div>
+        <div><label for="u-password">Password <span class="muted">(optional)</span></label>
+          <input id="u-password" type="text" placeholder="Leave blank to generate one" /></div>
+      </div>
+      <div id="skills-wrap" style="display:none;">
+        <label for="u-skills">Skills <span class="muted">(comma separated, staff only)</span></label>
+        <input id="u-skills" type="text" placeholder="en-th translation, venue coordination" />
+      </div>
+      <div class="actions"><button class="primary small" id="save-btn">Create account</button><button class="small" id="cancel-btn">Cancel</button></div>
+      <div id="form-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="toolbar">
+      <input class="grow" id="search" type="search" placeholder="Search name or email" />
+      <select id="role-filter"><option value="">All roles</option></select>
+    </div>
+    <div class="card"><div id="list">Loading&hellip;</div></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let user = null, data = null, orgs = [], query = "", roleFilter = "";
+
+    function render() {
+      const members = data.members;
+      $("list").innerHTML = members.length === 0
+        ? `<div class="empty-state">No accounts match.</div>`
+        : `<table class="data"><thead><tr>
+            <th>Name</th><th>Role</th><th>Contact</th><th>Last sign-in</th><th></th></tr></thead><tbody>` +
+          members.map((m) => `<tr>
+            <td><strong>${esc(m.name)}</strong>${m.is_active ? "" : ` <span class="badge plain">Deactivated</span>`}
+              ${m.org_name ? `<div class="muted">${esc(m.org_name)}</div>` : ""}
+              ${m.skills && m.skills.length ? `<div class="muted">${m.skills.map(esc).join(" · ")}</div>` : ""}</td>
+            <td>${esc(m.role_label)}</td>
+            <td class="muted">${esc(m.email)}${m.phone ? `<div>${esc(m.phone)}</div>` : ""}</td>
+            <td class="muted nowrap">${m.last_login_at ? formatDateTime(m.last_login_at) : "never"}</td>
+            <td class="num nowrap">
+              ${m.id === user.id ? `<span class="muted">you</span>` : `
+                <button class="small" onclick="toggleActive(${m.id}, ${m.is_active ? "false" : "true"})">${m.is_active ? "Deactivate" : "Reactivate"}</button>
+                <button class="small" onclick="resetPassword(${m.id})">Reset password</button>`}
+            </td></tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function load() {
+      const params = new URLSearchParams();
+      if (query) params.set("q", query);
+      if (roleFilter) params.set("role", roleFilter);
+      data = await api(`/api/team?${params.toString()}`);
+      if (!data) return;
+      render();
+    }
+
+    function showNotice(text) { $("notice").textContent = text; show("notice", true); }
+
+    async function toggleActive(id, active) {
+      hideError("error");
+      try { await api(`/api/team/${id}`, { method: "PATCH", body: JSON.stringify({ is_active: active }) }); await load(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    async function resetPassword(id) {
+      hideError("error");
+      try {
+        const updated = await api(`/api/team/${id}`, { method: "PATCH", body: JSON.stringify({ reset_password: true }) });
+        showNotice(`Temporary password for ${updated.name}: ${updated.temporary_password} — pass it on and ask them to change it.`);
+        await load();
+      } catch (e) { showError("error", e.message); }
+    }
+
+    function syncRoleFields() {
+      const role = $("u-role").value;
+      show("org-wrap", ["business_user", "business_admin"].includes(role) && user.role === "admin");
+      show("skills-wrap", ["staff", "admin"].includes(role));
+    }
+
+    $("add-btn").addEventListener("click", () => { show("form-card", true); hideError("form-error"); syncRoleFields(); });
+    $("cancel-btn").addEventListener("click", () => show("form-card", false));
+    $("u-role").addEventListener("change", syncRoleFields);
+    $("search").addEventListener("input", (e) => { query = e.target.value.trim(); load(); });
+    $("role-filter").addEventListener("change", (e) => { roleFilter = e.target.value; load(); });
+
+    $("save-btn").addEventListener("click", () => guard("form-error", async () => {
+      const role = $("u-role").value;
+      const payload = {
+        name: $("u-name").value, email: $("u-email").value, role,
+        phone: $("u-phone").value, password: $("u-password").value || undefined,
+      };
+      if (["business_user", "business_admin"].includes(role) && user.role === "admin") payload.org_id = Number($("u-org").value);
+      if (["staff", "admin"].includes(role) && $("u-skills").value.trim()) {
+        payload.skills = $("u-skills").value.split(",").map((x) => x.trim()).filter(Boolean);
+      }
+      const created = await api("/api/team", { method: "POST", body: JSON.stringify(payload) });
+      show("form-card", false);
+      ["u-name", "u-email", "u-phone", "u-password", "u-skills"].forEach((id) => { $(id).value = ""; });
+      if (created.temporary_password) {
+        showNotice(`${created.name}'s account is ready. Temporary password: ${created.temporary_password} — pass it on and ask them to change it.`);
+      } else {
+        showNotice(`${created.name}'s account is ready.`);
+      }
+      await load();
+    }));
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/team.html");
+      try {
+        await load();
+      } catch (e) { window.location.href = isStaff(user) ? "/staff.html" : "/orders.html"; return; }
+      $("title").textContent = user.role === "admin" ? "Accounts" : `${user.org ? user.org.name : "My"} team`;
+      $("blurb").textContent = user.role === "admin"
+        ? "Staff and administrator logins are created here and nowhere else — customers who sign up themselves can only ever get a customer account."
+        : "Add colleagues to your organisation. They see your organisation's orders; only you and TransCOM can see the billing side.";
+      $("u-role").innerHTML = data.assignable_roles
+        .map((role) => `<option value="${role}">${esc(data.role_labels[role])}</option>`).join("");
+      $("role-filter").innerHTML = `<option value="">All roles</option>` + Object.entries(data.role_labels)
+        .map(([role, label]) => `<option value="${role}">${esc(label)}</option>`).join("");
+      if (user.role === "admin") {
+        orgs = (await api("/api/organizations")) || [];
+        $("u-org").innerHTML = orgs.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join("");
+      }
+      syncRoleFields();
+    })();
+  </script>
+</body></html>'''
+
+
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -3267,6 +4906,8 @@ PAGES = {
     "/invoices.html": render_page(INVOICES_TEMPLATE),
     "/vendors.html": render_page(VENDORS_TEMPLATE),
     "/account.html": render_page(ACCOUNT_TEMPLATE),
+    "/catalogue.html": render_page(CATALOGUE_TEMPLATE),
+    "/team.html": render_page(TEAM_TEMPLATE),
 }
 
 
@@ -3355,16 +4996,42 @@ def run_selftest():
         biz_admin_token = login("alex@globex.example", "password123")
         biz_user_token = login("jordan@globex.example", "password123")
 
-        status, data = call("POST", "/api/auth/register",
-                            payload={"name": "Nid Newcomer", "email": "nid@example.com", "password": "hunter2hunter2"})
-        check("self-registration works", status == 201 and data["user"]["role"] == "individual", data)
+        individual_signup = {"name": "Nid Newcomer", "email": "nid@example.com",
+                             "password": "hunter2hunter2", "phone": "+66 89 000 1111"}
+        status, data = call("POST", "/api/auth/register", payload=individual_signup)
+        check("individual signup works", status == 201 and data["user"]["role"] == "individual", data)
         new_token = data.get("token")
-        status, _ = call("POST", "/api/auth/register",
-                         payload={"name": "Nid Again", "email": "nid@example.com", "password": "hunter2hunter2"})
+        status, _ = call("POST", "/api/auth/register", payload=individual_signup)
         check("duplicate email is refused", status == 409, status)
+        status, data = call("POST", "/api/auth/register",
+                            payload={"name": "No Phone", "email": "nophone@example.com", "password": "hunter2hunter2"})
+        check("signup asks for the details we need", status == 400 and "Phone" in data.get("error", ""), data)
         status, _ = call("POST", "/api/auth/register",
-                         payload={"name": "Shorty", "email": "shorty@example.com", "password": "short"})
+                         payload={"name": "Shorty", "email": "shorty@example.com", "password": "short",
+                                  "phone": "+66 89 000 2222"})
         check("short password is refused", status == 400, status)
+
+        # Self-signup must never be able to mint a staff or admin login.
+        status, data = call("POST", "/api/auth/register",
+                            payload={"name": "Sneaky", "email": "sneaky@example.com", "password": "hunter2hunter2",
+                                     "phone": "+66 89 000 3333", "role": "admin", "account_type": "individual"})
+        check("a signup can't grant itself a role", status == 201 and data["user"]["role"] == "individual", data)
+
+        status, data = call("POST", "/api/auth/register", payload={
+            "account_type": "organization", "organization_name": "Initech Thailand",
+            "name": "Pim Manager", "email": "pim@initech.example", "password": "hunter2hunter2",
+            "phone": "+66 2 555 0000", "billing_address": "12 Silom Road, Bangkok", "tax_id": "0105551234567"})
+        check("organisation signup creates an org admin",
+              status == 201 and data["user"]["role"] == "business_admin" and data["user"]["org_id"], data)
+        initech_token, initech_org = data["token"], data["user"]["org_id"]
+        status, data = call("GET", f"/api/organizations/{initech_org}", initech_token)
+        check("a new organisation starts on prepaid terms",
+              status == 200 and data["billing_type"] == "prepaid" and data["tax_id"] == "0105551234567", data)
+        status, data = call("POST", "/api/auth/register", payload={
+            "account_type": "organization", "organization_name": "No Address Co",
+            "name": "Someone", "email": "someone@noaddress.example", "password": "hunter2hunter2",
+            "phone": "+66 2 555 1111"})
+        check("an organisation must give a billing address", status == 400, data)
 
         status, data = call("GET", "/api/auth/me", customer_token)
         check("me returns the signed-in customer", status == 200 and data["email"] == "somchai@example.com", data)
@@ -3559,6 +5226,187 @@ def run_selftest():
         status, _ = call("GET", "/api/stats", customer_token)
         check("stats are staff-only", status == 403, status)
 
+        # --- the price list -----------------------------------------------------
+        status, catalogue = call("GET", "/api/catalogue", customer_token)
+        codes = {i["code"]: i for i in catalogue["items"]}
+        check("the price list is published to customers",
+              status == 200 and len(codes) == len(CATALOGUE_SEED), len(codes))
+        check("a room rate carries its unit and price",
+              codes["ACC-02A"]["unit_price"] == 65 and codes["ACC-02A"]["pricing_unit"] == "per_room_night",
+              codes.get("ACC-02A"))
+        check("USD totals carry an indicative THB figure", codes["ACC-02A"]["approx_thb"] > 0, codes["ACC-02A"])
+
+        # --- multi-item orders priced off the list -------------------------------
+        stay_in, stay_out = (date.today() + timedelta(days=30)), (date.today() + timedelta(days=32))
+        status, pack = call("POST", "/api/orders", customer_token, {
+            "service_type": "package",
+            "attributes": {"group_name": "Dive squad"},
+            "items": [
+                {"code": "ACC-02A", "quantities": {"rooms": 5},
+                 "details": {"check_in": stay_in.isoformat(), "check_out": stay_out.isoformat()}},
+                {"code": "TRS-01", "quantities": {"vehicles": 2, "days": 2},
+                 "details": {"pickup": "Suvarnabhumi", "dropoff": "Riverside Hotel"}},
+            ]})
+        check("a customer can build an order from the price list",
+              status == 201 and pack["service_type"] == "package" and len(pack["items"]) == 2, pack)
+        rooms = pack["items"][0]
+        check("nights are worked out from the dates", rooms["quantities"]["nights"] == 2, rooms["quantities"])
+        check("the room line multiplies out (65 x 5 x 2)", rooms["line_total"] == 650, rooms)
+        check("the transport line multiplies out (100 x 2 x 2)", pack["items"][1]["line_total"] == 400, pack["items"][1])
+        check("the order total is the sum of its lines", pack["total_amount"] == 1050, pack["total_amount"])
+        check("a price-list order is priced in USD", pack["currency"] == "USD", pack["currency"])
+        check("the line shows its arithmetic", "x 5 rooms x 2 nights" in rooms["calculation"], rooms["calculation"])
+        pack_id = pack["id"]
+
+        status, data = call("POST", "/api/orders", customer_token, {"service_type": "package", "items": []})
+        check("a price-list order needs at least one service", status == 400, status)
+        status, data = call("POST", "/api/orders", customer_token, {
+            "service_type": "package", "items": [{"code": "NOPE-01", "quantities": {"rooms": 1, "nights": 1}}]})
+        check("an unknown service code is refused", status == 400, data)
+        status, data = call("POST", "/api/orders", customer_token, {
+            "service_type": "package", "items": [{"code": "ACC-02A", "quantities": {"rooms": 0, "nights": 2}}]})
+        check("a quantity below one is refused", status == 400, data)
+        status, data = call("POST", "/api/orders", customer_token, {
+            "service_type": "package", "items": [{"code": "ACC-02A", "quantities": {"rooms": 2}}]})
+        check("a missing quantity is caught", status == 400 and "Nights" in data.get("error", ""), data)
+
+        status, data = call("POST", f"/api/orders/{pack_id}/items", customer_token,
+                            {"code": "FOD-02", "quantities": {"people": 20, "days": 2}})
+        check("a customer can add a service while it's still a request",
+              status == 201 and data["total_amount"] == 3650, data["total_amount"])
+        meal_line = [i for i in data["items"] if i["code"] == "FOD-02"][0]
+        status, data = call("PATCH", f"/api/orders/{pack_id}/items/{meal_line['id']}", customer_token,
+                            {"quantities": {"people": 25, "days": 2}})
+        check("changing a quantity re-prices the order", data["total_amount"] == 1050 + 3250, data["total_amount"])
+        status, data = call("POST", f"/api/orders/{pack_id}/items", customer_token,
+                            {"description": "Make me a price", "unit_price": 1, "quantities": {"quantity": 1}})
+        check("customers can't invent their own priced line", status == 400, data)
+
+        status, data = call("DELETE", f"/api/orders/{pack_id}/items/{meal_line['id']}", customer_token)
+        check("removing a service re-prices the order", data["total_amount"] == 1050, data["total_amount"])
+
+        status, data = call("POST", f"/api/orders/{pack_id}/quote", staff_token, {})
+        check("a price-list order quotes itself",
+              status == 200 and data["status"] == "quoted" and data["total_amount"] == 1050, data["total_amount"])
+        status, data = call("POST", f"/api/orders/{pack_id}/quote", staff_token, {"amount": 99})
+        check("staff can't quote a figure the lines don't add up to", status == 400, data)
+        status, data = call("PATCH", f"/api/orders/{pack_id}", staff_token, {"total_amount": 99})
+        check("the order total can't be overridden either", status == 400, data)
+
+        status, data = call("POST", f"/api/orders/{pack_id}/items", customer_token,
+                            {"code": "FCI-02C", "quantities": {"people": 5, "days": 2}})
+        check("customers can't change the basket after it's quoted", status == 400, data)
+        status, data = call("POST", f"/api/orders/{pack_id}/items", staff_token,
+                            {"code": "FCI-02C", "quantities": {"people": 5, "days": 2}})
+        check("staff can still adjust a quoted order", status == 201 and data["total_amount"] == 1150, data["total_amount"])
+        status, data = call("POST", f"/api/orders/{pack_id}/items", staff_token,
+                            {"description": "Repeat-booking discount", "unit_price": -50, "quantities": {"quantity": 1}})
+        check("staff can put a discount on its own line",
+              status == 201 and data["total_amount"] == 1100, data["total_amount"])
+
+        last_line = data["items"][-1]["id"]
+        status, data = call("DELETE", f"/api/orders/{pack_id}/items/{last_line}", staff_token)
+        check("that discount can be taken off again", data["total_amount"] == 1150, data["total_amount"])
+        for item in data["items"][:-1]:
+            call("DELETE", f"/api/orders/{pack_id}/items/{item['id']}", staff_token)
+        status, data = call("DELETE", f"/api/orders/{pack_id}/items/{data['items'][-1]['id']}", staff_token)
+        check("a price-list order can't be emptied", status == 400, data)
+
+        # a re-priced catalogue must not rewrite orders already out
+        status, standing = call("POST", "/api/orders", customer_token, {
+            "service_type": "package",
+            "items": [{"code": "ACC-01A", "quantities": {"rooms": 1, "nights": 1}}]})
+        check("a second price-list order goes through", status == 201 and standing["total_amount"] == 65, standing)
+        status, data = call("PATCH", f"/api/catalogue/{codes['ACC-01A']['id']}", staff_token, {"unit_price": 999})
+        check("staff can't change the price list", status == 403, status)
+        status, data = call("PATCH", f"/api/catalogue/{codes['ACC-01A']['id']}", admin_token, {"unit_price": 70})
+        check("an administrator can re-price the list", status == 200 and data["unit_price"] == 70, data)
+        status, data = call("GET", f"/api/orders/{standing['id']}", customer_token)
+        check("re-pricing leaves orders already placed alone",
+              data["items"][0]["unit_price"] == 65 and data["total_amount"] == 65, data["items"][0])
+        status, data = call("POST", "/api/orders", customer_token, {
+            "service_type": "package",
+            "items": [{"code": "ACC-01A", "quantities": {"rooms": 1, "nights": 1}}]})
+        check("the new price applies to the next order", data["total_amount"] == 70, data["total_amount"])
+        status, data = call("POST", "/api/catalogue", admin_token, {
+            "code": "TRN-99", "category": "other", "description": "Document translation, per page",
+            "unit_price": 12, "pricing_unit": "per_unit"})
+        check("an administrator can add a service", status == 201 and data["code"] == "TRN-99", data)
+
+        # --- accounts: staff logins come from an administrator only --------------
+        status, data = call("POST", "/api/team", admin_token,
+                            {"name": "Kaew Staffer", "email": "kaew@portal.local", "role": "staff",
+                             "skills": ["logistics"]})
+        check("an administrator creates a staff account", status == 201 and data["role"] == "staff", data)
+        check("a temporary password comes back once", bool(data.get("temporary_password")), list(data))
+        kaew_password, kaew_id = data["temporary_password"], data["id"]
+        status, _ = call("POST", "/api/auth/login", payload={"email": "kaew@portal.local", "password": kaew_password})
+        check("the new staff member can sign in", status == 200, status)
+
+        status, data = call("POST", "/api/team", staff_token,
+                            {"name": "Rogue", "email": "rogue@portal.local", "role": "staff"})
+        check("ordinary staff can't create accounts", status == 403, data)
+        status, data = call("POST", "/api/team", customer_token,
+                            {"name": "Rogue", "email": "rogue2@portal.local", "role": "staff"})
+        check("customers can't create accounts", status == 403, data)
+        status, data = call("POST", "/api/team", biz_admin_token,
+                            {"name": "Rogue", "email": "rogue3@portal.local", "role": "staff"})
+        check("an organisation admin can't create staff", status == 403, data)
+        status, data = call("POST", "/api/team", biz_admin_token,
+                            {"name": "Nok Colleague", "email": "nok@globex.example", "role": "business_user"})
+        check("an organisation admin can add a colleague",
+              status == 201 and data["role"] == "business_user" and data["org_id"] == 1, data)
+        status, data = call("POST", "/api/team", biz_admin_token,
+                            {"name": "Outsider", "email": "outsider@initech.example", "role": "business_user",
+                             "org_id": initech_org})
+        check("a colleague lands in the admin's own organisation", status == 201 and data["org_id"] == 1, data)
+        status, data = call("GET", "/api/team", biz_admin_token)
+        check("an organisation admin only sees their own people",
+              status == 200 and all(m["org_id"] == 1 for m in data["members"]), data.get("members"))
+        status, data = call("GET", "/api/team", customer_token)
+        check("customers have no account list", status == 403, status)
+
+        status, data = call("PATCH", f"/api/team/{kaew_id}", admin_token, {"is_active": False})
+        check("an account can be deactivated", status == 200 and data["is_active"] is False, data)
+        status, data = call("POST", "/api/auth/login",
+                            payload={"email": "kaew@portal.local", "password": kaew_password})
+        check("a deactivated account can't sign in", status == 403, status)
+        status, data = call("PATCH", f"/api/team/{kaew_id}", admin_token, {"reset_password": True})
+        check("a password can be reset", status == 200 and bool(data.get("temporary_password")), list(data))
+        admin_id = call("GET", "/api/auth/me", admin_token)[1]["id"]
+        status, data = call("PATCH", f"/api/team/{admin_id}", admin_token, {"is_active": False})
+        check("an administrator can't lock themselves out", status == 400, data)
+
+        # --- invoices stay single-currency ---------------------------------------
+        status, package_order = call("POST", "/api/orders", staff_token, {
+            "service_type": "package", "customer_id": 5,
+            "items": [{"code": "ACC-04A", "quantities": {"rooms": 2, "nights": 3}}]})
+        check("staff can raise a price-list order for a customer", status == 201, package_order)
+        call("POST", f"/api/orders/{package_order['id']}/quote", staff_token, {})
+        call("POST", f"/api/orders/{package_order['id']}/status", biz_admin_token, {"status": "confirmed"})
+        for target in ("in_progress", "completed"):
+            call("POST", f"/api/orders/{package_order['id']}/status", staff_token, {"status": target})
+        # a THB order in the same period, so the two currencies collide
+        status, thb_order = call("POST", "/api/orders", staff_token, {
+            "service_type": "scheduling", "customer_id": 5,
+            "attributes": {"appointment_time": "10:00", "duration_minutes": "60", "location": "Globex HQ"}})
+        call("PATCH", f"/api/orders/{thb_order['id']}", staff_token, {"total_amount": 1200})
+        call("POST", f"/api/orders/{thb_order['id']}/status", staff_token, {"status": "confirmed"})
+        for target in ("in_progress", "completed"):
+            call("POST", f"/api/orders/{thb_order['id']}/status", staff_token, {"status": target})
+
+        status, data = call("POST", "/api/organizations/1/invoices/generate", staff_token,
+                            {"period_start": period_start, "period_end": period_end})
+        check("mixed currencies in a period are refused",
+              status == 400 and "THB" in data.get("error", "") and "USD" in data.get("error", ""), data)
+        status, usd_invoice = call("POST", "/api/organizations/1/invoices/generate", staff_token,
+                                   {"period_start": period_start, "period_end": period_end, "currency": "USD"})
+        check("an invoice can be raised per currency",
+              status == 201 and usd_invoice["currency"] == "USD" and usd_invoice["total_amount"] == 510, usd_invoice)
+        check("the invoice carries the line-by-line arithmetic",
+              usd_invoice["orders"][0]["items"][0]["calculation"].startswith("USD 85.00 x 2 rooms"),
+              usd_invoice["orders"][0]["items"])
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -3578,6 +5426,42 @@ def run_selftest():
         check("an older database gains new columns", {"is_active", "last_login_at"} <= columns, columns)
         history_columns = {r["name"] for r in conn.execute("PRAGMA table_info(status_history)")}
         check("the audit trail gains its event column", "event" in history_columns, history_columns)
+        conn.close()
+
+        # An older database with the original orders table: its CHECK has no
+        # 'package', so the table has to be rebuilt around the existing rows.
+        legacy_orders = workdir / "legacy-orders.db"
+        conn = connect_db(legacy_orders)
+        conn.executescript("""
+            CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+                role TEXT NOT NULL, org_id INTEGER, skills TEXT, created_at TEXT);
+            CREATE TABLE orders (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id INTEGER NOT NULL,
+                org_id INTEGER, service_type TEXT NOT NULL CHECK (service_type IN
+                    ('translation','hotel','venue','transport','scheduling')),
+                status TEXT NOT NULL DEFAULT 'requested', assigned_staff_id INTEGER,
+                total_amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'THB',
+                payment_status TEXT NOT NULL DEFAULT 'unpaid', po_number TEXT, invoice_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+            INSERT INTO users (id, name, email, password_hash, password_salt, role)
+                VALUES (1, 'Old Customer', 'old@example.com', 'x', 'y', 'individual');
+            INSERT INTO orders (id, customer_id, service_type, status, total_amount)
+                VALUES (7, 1, 'translation', 'completed', 4200);
+        """)
+        conn.commit()
+        ensure_schema(conn)
+        kept = conn.execute("SELECT * FROM orders WHERE id = 7").fetchone()
+        check("an older database keeps its orders through the rebuild",
+              kept and kept["total_amount"] == 4200 and kept["service_type"] == "translation", dict(kept) if kept else None)
+        conn.execute("INSERT INTO orders (customer_id, service_type, status) VALUES (1, 'package', 'requested')")
+        check("and can then take a price-list order",
+              conn.execute("SELECT COUNT(*) AS n FROM orders WHERE service_type = 'package'").fetchone()["n"] == 1)
+        check("the price list is seeded into it",
+              conn.execute("SELECT COUNT(*) AS n FROM catalogue_items").fetchone()["n"] == len(CATALOGUE_SEED))
+        check("its indexes survive the rebuild",
+              {r["name"] for r in conn.execute("PRAGMA index_list(orders)")} >= {"idx_orders_status"},
+              {r["name"] for r in conn.execute("PRAGMA index_list(orders)")})
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         check("an older database gains new tables", {"vendors", "messages", "notifications"} <= tables, tables)
         conn.close()
