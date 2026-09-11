@@ -224,6 +224,8 @@ CREATE TABLE IF NOT EXISTS order_items (
     quantities         TEXT NOT NULL DEFAULT '{}',
     details            TEXT NOT NULL DEFAULT '{}',
     line_total         REAL NOT NULL DEFAULT 0,
+    vendor_id          INTEGER REFERENCES vendors(id),
+    vendor_cost        REAL NOT NULL DEFAULT 0,
     created_at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -452,6 +454,10 @@ COLUMN_ADDITIONS = {
     ],
     "catalogue_items": [
         ("unit_capacity", "INTEGER"),
+    ],
+    "order_items": [
+        ("vendor_id", "INTEGER REFERENCES vendors(id)"),
+        ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
     ],
 }
 
@@ -1724,6 +1730,8 @@ def serialize_orders(conn, rows, user=None, with_items=False):
         }
         if with_items:
             order["items"] = load_order_items(conn, row["id"])
+            if not staff_view:
+                strip_supply_info(order["items"])
             order["can_edit_items"] = order_items_editable(user, row) if user else False
         if staff_view:
             order["vendor"] = vendors.get(row["vendor_id"]) if row["vendor_id"] else None
@@ -1747,15 +1755,30 @@ def serialize_item(row):
     item["unit_noun"] = UNIT_NOUNS.get(row["pricing_unit"], "Unit")
     item["assignable"] = is_assignable(row["pricing_unit"])
     item["unit_capacity"] = row["unit_capacity"] if "unit_capacity" in row.keys() else None
+    keys = row.keys()
+    item["vendor"] = ({"id": row["vendor_id"], "name": row["vendor_name"]}
+                      if "vendor_id" in keys and row["vendor_id"] else None)
+    item["vendor_cost"] = row["vendor_cost"] if "vendor_cost" in keys else 0
+    item["margin"] = round(float(row["line_total"] or 0) - float(item["vendor_cost"] or 0), 2)
     return item
 
 
 def load_order_items(conn, order_id):
     rows = conn.execute(
-        """SELECT oi.*, ci.unit_capacity FROM order_items oi
+        """SELECT oi.*, ci.unit_capacity, v.name AS vendor_name FROM order_items oi
            LEFT JOIN catalogue_items ci ON ci.id = oi.catalogue_item_id
+           LEFT JOIN vendors v ON v.id = oi.vendor_id
            WHERE oi.order_id = ? ORDER BY oi.id""", (order_id,)).fetchall()
     return [serialize_item(r) for r in rows]
+
+
+def strip_supply_info(items):
+    """What a line costs us is never a customer's business."""
+    for item in items:
+        item.pop("vendor", None)
+        item.pop("vendor_cost", None)
+        item.pop("margin", None)
+    return items
 
 
 def earliest_item_date(items):
@@ -1776,6 +1799,9 @@ def refresh_order_from_items(conn, order_id):
     total = round(sum(item["line_total"] for item in items), 2)
     currency = items[0]["currency"]
     due_at = earliest_item_date(items)
+    line_cost = round(sum(float(item["vendor_cost"] or 0) for item in items), 2)
+    if line_cost:
+        conn.execute("UPDATE orders SET vendor_cost = ? WHERE id = ?", (line_cost, order_id))
     conn.execute(
         """UPDATE orders SET total_amount = ?, currency = ?, due_at = COALESCE(?, due_at),
                updated_at = datetime('now') WHERE id = ?""",
@@ -1828,7 +1854,15 @@ def build_line(conn, data, user, order_currency=None):
 
     details = clean_line_details(pricing_unit, data.get("details"))
     quantities = clean_quantities(pricing_unit, data.get("quantities"), details)
+    vendor_id = data.get("vendor_id")
+    if vendor_id and is_staff(user):
+        if not conn.execute("SELECT 1 FROM vendors WHERE id = ?", (vendor_id,)).fetchone():
+            raise ApiError("Unknown vendor")
+    else:
+        vendor_id = None
     return {
+        "vendor_id": vendor_id,
+        "vendor_cost": parse_money(data.get("vendor_cost"), "vendor_cost") if is_staff(user) else 0,
         "catalogue_item_id": catalogue_row["id"] if catalogue_row else None,
         "code": catalogue_row["code"] if catalogue_row else None,
         "description": description,
@@ -1844,11 +1878,12 @@ def build_line(conn, data, user, order_currency=None):
 def insert_line(conn, order_id, line):
     cur = conn.execute(
         """INSERT INTO order_items (order_id, catalogue_item_id, code, description, pricing_unit,
-                                    unit_price, currency, quantities, details, line_total)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                                    unit_price, currency, quantities, details, line_total,
+                                    vendor_id, vendor_cost)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (order_id, line["catalogue_item_id"], line["code"], line["description"], line["pricing_unit"],
          line["unit_price"], line["currency"], json.dumps(line["quantities"]), json.dumps(line["details"]),
-         line["line_total"]))
+         line["line_total"], line.get("vendor_id"), line.get("vendor_cost") or 0))
     return cur.lastrowid
 
 
@@ -2597,6 +2632,8 @@ def list_order_items(order_id):
     conn = db()
     row = load_visible_order(conn, order_id, g.current_user)
     items = load_order_items(conn, order_id)
+    if not is_staff(g.current_user):
+        strip_supply_info(items)
     return jsonify({"items": items,
                     "total": round(sum(i["line_total"] for i in items), 2),
                     "currency": row["currency"],
@@ -2644,17 +2681,25 @@ def update_order_item(order_id, item_id):
     quantities = clean_quantities(unit, data["quantities"] if "quantities" in data else json.loads(item["quantities"]),
                                   details)
     unit_price, description = item["unit_price"], item["description"]
+    vendor_id, vendor_cost = item["vendor_id"], item["vendor_cost"]
     if is_staff(user):
         if "unit_price" in data:
-            unit_price = parse_money(data.get("unit_price"), "unit_price")
+            unit_price = parse_money(data.get("unit_price"), "unit_price", allow_negative=not item["code"])
         if "description" in data:
             description = clean_text(data.get("description"), "Description", required=True, max_length=300)
+        if "vendor_id" in data:
+            vendor_id = data.get("vendor_id") or None
+            if vendor_id and not conn.execute("SELECT 1 FROM vendors WHERE id = ?", (vendor_id,)).fetchone():
+                raise ApiError("Unknown vendor")
+        if "vendor_cost" in data:
+            vendor_cost = parse_money(data.get("vendor_cost"), "vendor_cost")
     line_total = compute_line_total(unit_price, unit, quantities)
 
     conn.execute(
-        """UPDATE order_items SET description = ?, unit_price = ?, quantities = ?, details = ?, line_total = ?
-           WHERE id = ?""",
-        (description, unit_price, json.dumps(quantities), json.dumps(details), line_total, item_id))
+        """UPDATE order_items SET description = ?, unit_price = ?, quantities = ?, details = ?, line_total = ?,
+               vendor_id = ?, vendor_cost = ? WHERE id = ?""",
+        (description, unit_price, json.dumps(quantities), json.dumps(details), line_total,
+         vendor_id, vendor_cost, item_id))
     total = refresh_order_from_items(conn, order_id)
     log_event(conn, order_id, row["status"], user["sub"],
               f"Updated {item['code'] or description} — {fmt_money(line_total, item['currency'])}", event="note")
@@ -4057,7 +4102,8 @@ def invoice_to_json(conn, row):
     # Each billed order carries its priced lines, so the invoice shows the
     # arithmetic (unit price x quantities) rather than one opaque figure.
     data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"]),
-                                    "items": load_order_items(conn, line["id"])} for line in lines]
+                                    "items": strip_supply_info(load_order_items(conn, line["id"]))}
+                      for line in lines]
     return data
 
 
@@ -4332,14 +4378,21 @@ def vendor_request(order_id):
     user = g.current_user
     conn = db()
     row = load_order(conn, order_id)
-    vendor = conn.execute("SELECT * FROM vendors WHERE id = ?", (row["vendor_id"],)).fetchone() \
-        if row["vendor_id"] else None
+    all_items = load_order_items(conn, order_id)
+    wanted = data.get("vendor_id") or row["vendor_id"]
+    vendor = conn.execute("SELECT * FROM vendors WHERE id = ?", (wanted,)).fetchone() if wanted else None
     if not vendor:
-        raise ApiError("Put a vendor on this order first")
+        raise ApiError("Put a vendor on the order, or on the lines you want to send")
 
-    items = load_order_items(conn, order_id)
+    # Only this supplier's lines: the hotel doesn't need the van company's run.
+    items = [item for item in all_items if item["vendor"] and item["vendor"]["id"] == vendor["id"]]
+    if not items and row["vendor_id"] == vendor["id"]:
+        items = [item for item in all_items if not item["vendor"]]
+    if not items:
+        raise ApiError(f"No lines on this order are sourced to {vendor['name']}")
     people = load_participants(conn, order_id)
-    plan = rooming_plan(conn, order_id, items, people)
+    wanted_ids = {item["id"] for item in items}
+    plan = [line for line in rooming_plan(conn, order_id, all_items, people) if line["item_id"] in wanted_ids]
     customer = conn.execute("SELECT name FROM users WHERE id = ?", (row["customer_id"],)).fetchone()
     org = conn.execute("SELECT name FROM organizations WHERE id = ?", (row["org_id"],)).fetchone() \
         if row["org_id"] else None
@@ -4385,8 +4438,13 @@ def vendor_request(order_id):
               f"Booking request prepared for {vendor['name']}", event="note")
     audit(conn, "vendor.request", "order", order_id, vendor["name"])
     conn.commit()
+    suppliers = {}
+    for item in all_items:
+        if item["vendor"]:
+            suppliers[item["vendor"]["id"]] = item["vendor"]["name"]
     return jsonify({"vendor": {"id": vendor["id"], "name": vendor["name"], "email": vendor["contact_email"]},
                     "subject": subject, "text": text, "queued": bool(queued),
+                    "lines": len(items), "suppliers": [{"id": k, "name": v} for k, v in suppliers.items()],
                     "email_configured": email_enabled()})
 
 
@@ -5092,7 +5150,8 @@ function itemsTableHtml(items, options = {}) {
       .map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
     return `<tr>
       <td><strong>${esc(item.code || "Custom")}</strong><div>${esc(item.description)}</div>
-        ${details ? `<div class="muted">${details}</div>` : ""}</td>
+        ${details ? `<div class="muted">${details}</div>` : ""}
+        ${item.vendor ? `<div class="muted">via ${esc(item.vendor.name)}${item.vendor_cost ? ` · costs ${formatMoney(item.vendor_cost, item.currency)} · margin ${formatMoney(item.margin, item.currency)}` : ""}</div>` : ""}</td>
       <td class="muted">${esc(item.calculation)}</td>
       <td class="num">${formatMoney(item.line_total, item.currency)}</td>
       ${options.editable ? `<td class="num nowrap">
@@ -6087,14 +6146,24 @@ ORDER_TEMPLATE = r'''<!doctype html>
       if (!item) picker.value = "";
       $("line-editor-title").textContent = item ? `Edit ${item.code || item.description}` : "Add a service";
       $("save-line-btn").textContent = item ? "Save changes" : "Add to order";
-      $("line-fields").innerHTML = item
-        ? Catalogue.fieldsForUnit(item.pricing_unit, "line", item)
-        : "";
+      $("line-fields").innerHTML = (item ? Catalogue.fieldsForUnit(item.pricing_unit, "line", item) : "")
+        + (isStaff(currentUser) ? supplyFieldsHtml(item) : "");
       wireLineFields(item ? item.pricing_unit : null);
       show("line-editor", true);
       show("line-editor-actions", false);
       hideError("line-error");
       updateLinePreview();
+    }
+
+    function supplyFieldsHtml(item) {
+      const options = vendors.map((v) => `<option value="${v.id}"
+        ${item && item.vendor && item.vendor.id === v.id ? "selected" : ""}>${esc(v.name)}</option>`).join("");
+      return `<div class="grid-2" style="margin-top:4px;">
+        <div><label for="line-vendor">Supplier <span class="muted">(staff only)</span></label>
+          <select id="line-vendor"><option value="">None</option>${options}</select></div>
+        <div><label for="line-vendor-cost">What it costs us</label>
+          <input id="line-vendor-cost" type="number" step="0.01" value="${item && item.vendor_cost ? item.vendor_cost : ""}" /></div>
+      </div>`;
     }
 
     function currentLineUnit() {
@@ -6144,10 +6213,14 @@ ORDER_TEMPLATE = r'''<!doctype html>
       const code = editingLine ? editingLine.code : $("service-code").value;
       if (!editingLine && !code) throw new Error("Pick a service first");
       const line = Catalogue.read($("line-fields"), code);
+      if (isStaff(currentUser) && $("line-vendor")) {
+        line.vendor_id = $("line-vendor").value ? Number($("line-vendor").value) : null;
+        line.vendor_cost = Number($("line-vendor-cost").value || 0);
+      }
       let updated;
       if (editingLine) {
         updated = await api(`/api/orders/${orderId}/items/${editingLine.id}`, {
-          method: "PATCH", body: JSON.stringify({ quantities: line.quantities, details: line.details }) });
+          method: "PATCH", body: JSON.stringify(line) });
       } else {
         updated = await api(`/api/orders/${orderId}/items`, { method: "POST", body: JSON.stringify(line) });
       }
@@ -6490,13 +6563,26 @@ ORDER_TEMPLATE = r'''<!doctype html>
     }));
 
     $("vendor-request-btn").addEventListener("click", () => guard("assignment-error", async () => {
-      const result = await api(`/api/orders/${orderId}/vendor-request`, { method: "POST", body: JSON.stringify({}) });
+      const suppliers = [...new Map(orderItems.filter((i) => i.vendor).map((i) => [i.vendor.id, i.vendor])).values()];
+      let vendorId = null;
+      if (suppliers.length > 1) {
+        const choice = window.prompt(
+          `Which supplier is this for?\n${suppliers.map((v, i) => `${i + 1}. ${v.name}`).join("\n")}`, "1");
+        if (choice === null) return;
+        const picked = suppliers[Number(choice) - 1];
+        if (!picked) throw new Error("Pick one of the numbers listed");
+        vendorId = picked.id;
+      } else if (suppliers.length === 1) {
+        vendorId = suppliers[0].id;
+      }
+      const result = await api(`/api/orders/${orderId}/vendor-request`, { method: "POST",
+        body: JSON.stringify({ vendor_id: vendorId }) });
       $("vendor-request-title").textContent = `Booking request to ${result.vendor.name}`;
       $("vendor-request-text").value = result.text;
-      $("vendor-request-note").textContent = result.queued
+      $("vendor-request-note").textContent = `${result.lines} line(s). ` + (result.queued
         ? `Emailed to ${result.vendor.email}.`
         : (result.email_configured ? "No email address on that vendor — copy it instead."
-                                   : "Email isn't configured, so copy this and send it yourself.");
+                                   : "Email isn't configured, so copy this and send it yourself."));
       show("vendor-request-box", true);
       await loadHistory();
     }));
@@ -8442,6 +8528,35 @@ def run_selftest():
               request_data["text"][:200])
         check("it carries our reference and the note",
               "TCL-00008" in request_data["text"] and "adjoining" in request_data["text"], request_data["text"][-200:])
+
+        # each line can have its own supplier, and each supplier gets only their lines
+        status, order8 = call("GET", "/api/orders/8", staff_token)
+        hotel_line = [i for i in order8["items"] if i["code"] == "ACC-02A"][0]
+        van_line = [i for i in order8["items"] if i["code"] == "TRS-01"][0]
+        wheels = [v for v in vendor_row if "Wheels" in v["name"]][0]
+        status, data = call("PATCH", f"/api/orders/8/items/{hotel_line['id']}", staff_token,
+                            {"vendor_id": hotel_vendor["id"], "vendor_cost": 520})
+        check("a line can be sourced to a supplier at a cost",
+              status == 200 and [i for i in data["items"] if i["id"] == hotel_line["id"]][0]["margin"] == 130, data)
+        status, data = call("PATCH", f"/api/orders/8/items/{van_line['id']}", staff_token,
+                            {"vendor_id": wheels["id"], "vendor_cost": 300})
+        check("the order's cost adds up its lines", data["vendor_cost"] == 820, data["vendor_cost"])
+
+        status, hotel_request = call("POST", "/api/orders/8/vendor-request", staff_token,
+                                     {"vendor_id": hotel_vendor["id"]})
+        check("the hotel is sent only the rooms",
+              "ACC-02A" in hotel_request["text"] and "TRS-01" not in hotel_request["text"], hotel_request["text"])
+        status, van_request = call("POST", "/api/orders/8/vendor-request", staff_token, {"vendor_id": wheels["id"]})
+        check("and the van company only the transport",
+              "TRS-01" in van_request["text"] and "ACC-02A" not in van_request["text"], van_request["text"])
+        check("the request names every supplier on the order",
+              {v["name"] for v in van_request["suppliers"]} >= {hotel_vendor["name"], wheels["name"]},
+              van_request["suppliers"])
+
+        status, seen = call("GET", "/api/orders/8", biz_admin_token)
+        check("a customer never sees what a line costs us",
+              all("vendor_cost" not in i and "margin" not in i and "vendor" not in i for i in seen["items"]),
+              seen["items"][0])
         status, _ = call("POST", "/api/orders/8/vendor-request", customer_token, {})
         check("customers can't send booking requests", status == 403, status)
 

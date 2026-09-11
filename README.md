@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (256 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (262 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -83,10 +83,11 @@ monthly invoicing (and sets the payment terms) once it's approved.
   single-currency (price-list work is USD, older orders THB), and settling one
   settles its orders, so an order's payment state never disagrees with the
   invoice it was billed on.
-- **Vendors.** Hotel/venue/transport orders carry a supplier and a cost, which
-  gives staff a per-order margin and a revenue dashboard that nets it off. One
-  click composes the booking request — dates, rooms and who is in them —
-  emails it to the supplier and keeps a copy on the order's timeline.
+- **Vendors, line by line.** Each service on an order can have its own
+  supplier and cost — the hotel on the rooms, the van company on the
+  transport — so the margin is real and the booking request sent to each
+  supplier contains only their lines, with the dates and the rooming list.
+  Costs and margins are staff-only and never reach a customer's copy.
 - **Find anyone fast.** The staff queue searches travellers' names, passport
   numbers and flight numbers as well as customers and order details, so the
   person who just phoned can be found from what they tell you.
@@ -239,7 +240,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 256 checks: signup for both account types (and that signup
+database and runs 262 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
