@@ -135,6 +135,9 @@ and that is what the importer asks for — it says so if a `.hy3` is uploaded.
 - **Records are flagged automatically.** Put the marks the organisers publish
   on file — world, Asian, championship, meet, national — and any swim that
   goes under one is marked on the scoreboard and listed as a highlight.
+- **A team sees its own.** Their workspace shows their results, their medal
+  count and any record they broke, and the scoreboard has an "our team only"
+  filter for them.
 - **Nothing is public until staff publish it.** Until then only staff see
   results; publishing emails every team contact. Re-importing a corrected
   file replaces that race rather than doubling it, and any import can be
@@ -348,7 +351,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 392 checks: signup for both account types (and that signup
+database and runs 394 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

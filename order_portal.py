@@ -5725,7 +5725,8 @@ def delegation_to_json(conn, row, detail=False):
     data["competition"] = {"id": competition["id"], "name": competition["name"],
                            "status": competition["status"], "start_date": competition["start_date"],
                            "end_date": competition["end_date"], "entry_deadline": competition["entry_deadline"],
-                           "currency": competition["currency"]} if competition else None
+                           "currency": competition["currency"],
+                           "results_published": bool(competition["results_published"])} if competition else None
     counts = conn.execute(
         """SELECT COUNT(*) AS people,
                   SUM(CASE WHEN p.designation_code IN
@@ -7537,11 +7538,14 @@ def list_results(competition_id):
             order.append(key)
         groups[key]["results"].append(result_to_json(row))
     disciplines = sorted({r["discipline"] for r in rows if r["discipline"]})
+    mine = user_delegations(conn, g.current_user)
+    my_delegations = [d["id"] for d in (mine or {}).values() if d["competition_id"] == competition_id]
     return jsonify({
         "competition": {"id": competition["id"], "name": competition["name"],
                         "course": competition["course"], "status": competition["status"],
                         "results_published": bool(competition["results_published"])},
         "can_edit": is_staff(g.current_user),
+        "my_delegations": my_delegations,
         "disciplines": [{"key": d, "label": DISCIPLINES.get(d, {}).get("label", humanise(d))} for d in disciplines],
         "count": len(rows), "events": [groups[k] for k in order],
     })
@@ -11591,6 +11595,11 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       <div id="submit-error" class="field-error" style="display:none"></div>
     </div>
 
+    <div class="card section-title" id="results-card" style="display:none;">
+      <div class="card-head"><h2>Our results</h2><span class="muted" id="results-note"></span></div>
+      <div id="team-results"></div>
+    </div>
+
     <div class="card section-title" id="money-card" style="display:none;">
       <div class="card-head"><h2>Invoice &amp; receipts</h2><span class="muted" id="money-note"></span></div>
       <div id="money"></div>
@@ -11670,6 +11679,33 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
   <script>
     const delegationId = new URLSearchParams(window.location.search).get("id");
     let user = null, delegation = null, editingPerson = null;
+
+    async function loadTeamResults() {
+      const comp = delegation.competition || {};
+      if (!comp.results_published) { show("results-card", false); return; }
+      let data;
+      try { data = await api(`/api/competitions/${comp.id}/results?delegation_id=${delegation.id}`); }
+      catch (e) { show("results-card", false); return; }
+      if (!data || !data.count) { show("results-card", false); return; }
+      show("results-card", true);
+      const medals = { gold: 0, silver: 0, bronze: 0 };
+      data.events.forEach((g) => g.results.forEach((r) => { if (r.medal) medals[r.medal] += 1; }));
+      const total = medals.gold + medals.silver + medals.bronze;
+      $("results-note").innerHTML = `${data.count} result${data.count === 1 ? "" : "s"}` +
+        (total ? ` · ${medals.gold} gold, ${medals.silver} silver, ${medals.bronze} bronze` : "") +
+        ` · <a href="/results.html?id=${comp.id}">full results</a>`;
+      $("team-results").innerHTML = `<table class="data"><thead><tr><th>Event</th><th>Who</th>
+          <th class="num">Place</th><th class="num">Mark</th><th></th></tr></thead><tbody>` +
+        data.events.map((group) => group.results.map((r) => `<tr>
+          <td>${esc(group.event_name || "")}<div class="muted">${esc(group.round_label || "")}</div></td>
+          <td>${esc(r.athlete_name || r.team_name || "")}</td>
+          <td class="num">${r.place || ""}</td>
+          <td class="num nowrap">${esc(r.result_time ? r.result_time.replace(/^00:0?/, "").replace(/^0:/, "")
+            : (r.score !== null && r.score !== undefined ? Number(r.score).toFixed(2) : ""))}</td>
+          <td class="nowrap">${r.medal ? esc(r.medal_label) : (r.status === "OK" ? "" : esc(r.status_label))}
+            ${(r.records || []).map((rec) => ` <strong>${esc(rec.code)}</strong>`).join("")}</td>
+        </tr>`).join("")).join("") + `</tbody></table>`;
+    }
 
     function renderMoney() {
       const billing = delegation.billing || {};
@@ -11899,6 +11935,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
+      loadTeamResults();
       const options = (delegation.designations || []).map((d) =>
         `<option value="${d.code}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
       if (!$("m-designation").options.length) $("m-designation").innerHTML = options;
@@ -12304,6 +12341,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <select id="discipline-filter"><option value="">All disciplines</option></select>
             <input id="search" type="search" placeholder="Athlete, team or event" />
             <label class="inline" for="medals-only"><input type="checkbox" id="medals-only" /> Medals only</label>
+            <label class="inline" for="mine-only" id="mine-only-label" style="display:none;">
+              <input type="checkbox" id="mine-only" /> Our team only</label>
             <button class="small" id="results-csv">Download CSV</button>
           </div>
           <div id="results-list">Loading&hellip;</div>
@@ -12348,7 +12387,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
     let user = null, competitionId = null, competition = null, meta = null;
-    let events = [], results = null, records = null;
+    let events = [], results = null, records = null, myDelegations = [];
 
     function medalDot(medal) { return medal ? `<span class="medal ${medal}" title="${fieldLabel(medal)}"></span>` : ""; }
 
@@ -12409,6 +12448,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       if ($("discipline-filter").value) params.set("discipline", $("discipline-filter").value);
       if ($("search").value.trim()) params.set("q", $("search").value.trim());
       if ($("medals-only").checked) params.set("medals", "1");
+      if ($("mine-only").checked && myDelegations.length) params.set("delegation_id", myDelegations[0]);
       return params.toString() ? `?${params}` : "";
     }
 
@@ -12427,6 +12467,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       }
       if (!results) return;
       competition = results.competition;
+      myDelegations = results.my_delegations || [];
+      $("mine-only-label").style.display = myDelegations.length ? "inline-flex" : "none";
       $("title").textContent = `${competition.name} — results`;
       renderPublish();
       const picker = $("discipline-filter");
@@ -12641,7 +12683,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       });
     });
 
-    ["discipline-filter", "medals-only"].forEach((id) =>
+    ["discipline-filter", "medals-only", "mine-only"].forEach((id) =>
       $(id).addEventListener("change", () => guard("error", loadResults)));
     let searchTimer = null;
     $("search").addEventListener("input", () => {
@@ -14266,6 +14308,13 @@ def run_selftest():
         status, seen = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)
         check("and then the teams can read them", status == 200 and seen["count"] > 0, status)
         check("but they can't edit them", seen["can_edit"] is False, seen["can_edit"])
+        check("a team is told which results are theirs to filter to",
+              seen["my_delegations"] == [delegation_id], seen["my_delegations"])
+        status, ours = call("GET", f"/api/competitions/{comp_id}/results?delegation_id={delegation_id}",
+                            biz_admin_token)
+        names = {r["athlete_name"] for e in ours["events"] for r in e["results"]}
+        check("and filtering to them gives their swimmers only",
+              status == 200 and names == {"Jonas Lee"}, names)
         status, _ = call("GET", f"/api/competitions/{comp_id}/results", customer_token)
         check("once published, results are there for anyone signed in to read", status == 200, status)
 
