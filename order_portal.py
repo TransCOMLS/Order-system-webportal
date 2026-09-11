@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS catalogue_items (
     currency       TEXT NOT NULL DEFAULT 'USD',
     pricing_unit   TEXT NOT NULL,
     notes          TEXT,
+    unit_capacity  INTEGER,
     is_active      INTEGER NOT NULL DEFAULT 1,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
@@ -221,6 +222,38 @@ CREATE TABLE IF NOT EXISTS order_items (
     details            TEXT NOT NULL DEFAULT '{}',
     line_total         REAL NOT NULL DEFAULT 0,
     created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS participants (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id          INTEGER NOT NULL REFERENCES orders(id),
+    full_name         TEXT NOT NULL,
+    passport_no       TEXT,
+    nationality       TEXT,
+    date_of_birth     TEXT,
+    phone             TEXT,
+    email             TEXT,
+    dietary           TEXT,
+    medical           TEXT,
+    emergency_contact TEXT,
+    arrival_flight    TEXT,
+    arrival_at        TEXT,
+    arrival_airport   TEXT,
+    departure_flight  TEXT,
+    departure_at      TEXT,
+    departure_airport TEXT,
+    notes             TEXT,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS participant_assignments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id INTEGER NOT NULL REFERENCES participants(id),
+    order_item_id  INTEGER NOT NULL REFERENCES order_items(id),
+    unit_index     INTEGER NOT NULL DEFAULT 1,
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (participant_id, order_item_id)
 );
 
 CREATE TABLE IF NOT EXISTS order_details (
@@ -329,6 +362,8 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
+CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
 CREATE INDEX IF NOT EXISTS idx_catalogue_code ON catalogue_items(code);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_orders_org ON orders(org_id);
@@ -395,6 +430,9 @@ COLUMN_ADDITIONS = {
     ],
     "status_history": [
         ("event", "TEXT NOT NULL DEFAULT 'status'"),
+    ],
+    "catalogue_items": [
+        ("unit_capacity", "INTEGER"),
     ],
 }
 
@@ -564,26 +602,28 @@ CATALOGUE_CATEGORIES = {
 # TransCOM Language Service — service price list. Codes, wording and prices are
 # taken from the published list; sync_catalogue() seeds any code that is
 # missing and leaves prices an administrator has since edited alone.
+# The last column is how many people one unit holds — a double room sleeps two,
+# a van seats ten. It drives the rooming list and the vehicle manifest.
 CATALOGUE_SEED = [
-    ("ACC-01A", "accommodation", "Single room *** (with breakfast)", 65, "per_room_night"),
-    ("ACC-01B", "accommodation", "Single room *** (without breakfast)", 50, "per_room_night"),
-    ("ACC-02A", "accommodation", "Double room *** (with breakfast)", 65, "per_room_night"),
-    ("ACC-02B", "accommodation", "Double room *** (without breakfast)", 50, "per_room_night"),
-    ("ACC-03A", "accommodation", "Single room **** (with breakfast)", 85, "per_room_night"),
-    ("ACC-03B", "accommodation", "Single room **** (without breakfast)", 60, "per_room_night"),
-    ("ACC-04A", "accommodation", "Double room **** (with breakfast)", 85, "per_room_night"),
-    ("ACC-04B", "accommodation", "Double room **** (without breakfast)", 60, "per_room_night"),
+    ("ACC-01A", "accommodation", "Single room *** (with breakfast)", 65, "per_room_night", 1),
+    ("ACC-01B", "accommodation", "Single room *** (without breakfast)", 50, "per_room_night", 1),
+    ("ACC-02A", "accommodation", "Double room *** (with breakfast)", 65, "per_room_night", 2),
+    ("ACC-02B", "accommodation", "Double room *** (without breakfast)", 50, "per_room_night", 2),
+    ("ACC-03A", "accommodation", "Single room **** (with breakfast)", 85, "per_room_night", 1),
+    ("ACC-03B", "accommodation", "Single room **** (without breakfast)", 60, "per_room_night", 1),
+    ("ACC-04A", "accommodation", "Double room **** (with breakfast)", 85, "per_room_night", 2),
+    ("ACC-04B", "accommodation", "Double room **** (without breakfast)", 60, "per_room_night", 2),
     ("FOD-01", "meals", "2 additional meals (lunch & dinner) — non-buffet, refillable, under 20 pax",
-     50, "per_person_day"),
+     50, "per_person_day", None),
     ("FOD-02", "meals", "2 additional meals (lunch & dinner) — buffet, refillable, min 20 pax",
-     65, "per_person_day"),
+     65, "per_person_day", None),
     ("TRS-01", "transportation", "Transportation (airport / hotel / pool) — fuel & tolls included",
-     100, "per_vehicle_day"),
-    ("FCI-01A", "facility", "Pool, diving — Assumption University, Suvarnabhumi campus", 180, "per_day"),
-    ("FCI-01B", "facility", "Pool, swimming — Assumption University, Suvarnabhumi campus", 330, "per_day"),
-    ("FCI-02C", "facility", "Gym & fitness facility", 10, "per_person_day"),
-    ("FCI-02A", "facility", "Pool, diving — Thammasat University, Rangsit campus", 20, "per_person_day"),
-    ("FCI-02B", "facility", "Pool, swimming — Thammasat University, Rangsit campus", 20, "per_person_day"),
+     100, "per_vehicle_day", 10),
+    ("FCI-01A", "facility", "Pool, diving — Assumption University, Suvarnabhumi campus", 180, "per_day", None),
+    ("FCI-01B", "facility", "Pool, swimming — Assumption University, Suvarnabhumi campus", 330, "per_day", None),
+    ("FCI-02C", "facility", "Gym & fitness facility", 10, "per_person_day", None),
+    ("FCI-02A", "facility", "Pool, diving — Thammasat University, Rangsit campus", 20, "per_person_day", None),
+    ("FCI-02B", "facility", "Pool, swimming — Thammasat University, Rangsit campus", 20, "per_person_day", None),
 ]
 
 MAX_QUANTITY = 10_000
@@ -592,13 +632,14 @@ MAX_QUANTITY = 10_000
 def sync_catalogue(conn):
     """Insert price-list codes the database doesn't have yet."""
     have = {r["code"] for r in conn.execute("SELECT code FROM catalogue_items")}
-    for index, (code, category, description, price, unit) in enumerate(CATALOGUE_SEED):
+    for index, (code, category, description, price, unit, capacity) in enumerate(CATALOGUE_SEED):
         if code in have:
             continue
         conn.execute(
-            """INSERT INTO catalogue_items (code, category, description, unit_price, currency, pricing_unit, sort_order)
-               VALUES (?,?,?,?,?,?,?)""",
-            (code, category, description, price, CATALOGUE_CURRENCY, unit, index))
+            """INSERT INTO catalogue_items (code, category, description, unit_price, currency, pricing_unit,
+                                            unit_capacity, sort_order)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (code, category, description, price, CATALOGUE_CURRENCY, unit, capacity, index))
 
 
 def pricing_unit_label(unit):
@@ -662,6 +703,22 @@ def clean_line_details(pricing_unit, details):
     if start and end and end < start:
         raise ApiError("The end date can't be before the start date")
     return cleaned
+
+
+# Which dimension of a line is the thing a person occupies.
+UNIT_DIMENSIONS = {"per_room_night": "rooms", "per_vehicle_day": "vehicles"}
+UNIT_NOUNS = {"per_room_night": "Room", "per_vehicle_day": "Vehicle", "per_person_day": "Group", "per_day": "Session"}
+
+
+def unit_count(pricing_unit, quantities):
+    """How many rooms / vehicles a line covers. Lines sold per person or per
+    day have a single notional unit that people are simply listed against."""
+    key = UNIT_DIMENSIONS.get(pricing_unit)
+    return int(quantities.get(key, 1)) if key else 1
+
+
+def is_assignable(pricing_unit):
+    return pricing_unit in ("per_room_night", "per_vehicle_day", "per_person_day", "per_day")
 
 
 def compute_line_total(unit_price, pricing_unit, quantities):
@@ -1061,8 +1118,10 @@ def verify_ledger(conn, order_id=None):
             broken.append(row["id"])
         previous = row["chain_hash"]
     if order_id is not None:
+        # The chain is global, but the answer should be about this order only.
         ours = {r["id"] for r in conn.execute("SELECT id FROM payments WHERE order_id = ?", (order_id,))}
         broken = [pid for pid in broken if pid in ours]
+        return {"checked": len(ours), "intact": not broken, "broken": broken}
     return {"checked": len(rows), "intact": not broken, "broken": broken}
 
 
@@ -1448,10 +1507,44 @@ def seed_demo_data(conn, quiet=False):
         status="quoted", assigned_staff_id=staff2_id, days_ago=2,
         attributes={"group_name": "Globex dive team", "reference": "GLX-TRAIN-11"})
 
+    # A roster for the training group, with flights and who shares with whom.
+    line_ids = {r["code"]: r["id"] for r in conn.execute(
+        "SELECT id, code FROM order_items WHERE order_id = ?", (o8,))}
+    roster = [
+        ("Anucha Siriwan", "AA1234567", "Thailand", "TG403", f"{day(21)} 09:35", "BKK", "TG404", f"{day(23)} 18:10", 1),
+        ("Kanya Phetcharat", "AA7654321", "Thailand", "TG403", f"{day(21)} 09:35", "BKK", "TG404", f"{day(23)} 18:10", 1),
+        ("James Whitfield", "GB9081726", "United Kingdom", "EK384", f"{day(21)} 07:55", "BKK", "EK385", f"{day(23)} 21:40", 2),
+        ("Marie Dupont", "FR5512348", "France", "EK384", f"{day(21)} 07:55", "BKK", "EK385", f"{day(23)} 21:40", 2),
+        ("Somsak Thongchai", "AA1122334", "Thailand", None, None, None, None, None, 3),
+        ("Elena Rossi", "IT7788991", "Italy", "QR834", f"{day(21)} 13:20", "BKK", "QR835", f"{day(23)} 20:05", 3),
+    ]
+    for name, passport, nationality, arr_flight, arr_at, airport, dep_flight, dep_at, room in roster:
+        person_id = conn.execute(
+            """INSERT INTO participants (order_id, full_name, passport_no, nationality, arrival_flight,
+                                         arrival_at, arrival_airport, departure_flight, departure_at,
+                                         departure_airport, dietary)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (o8, name, passport, nationality, arr_flight, arr_at, airport, dep_flight, dep_at, airport,
+             "Vegetarian" if name.startswith("Marie") else None)).lastrowid
+        if "ACC-02A" in line_ids:
+            conn.execute(
+                "INSERT INTO participant_assignments (participant_id, order_item_id, unit_index) VALUES (?,?,?)",
+                (person_id, line_ids["ACC-02A"], room))
+        if "TRS-01" in line_ids:
+            conn.execute(
+                "INSERT INTO participant_assignments (participant_id, order_item_id, unit_index) VALUES (?,?,?)",
+                (person_id, line_ids["TRS-01"], 1 if room < 3 else 2))
+        if "FOD-02" in line_ids:
+            conn.execute(
+                "INSERT INTO participant_assignments (participant_id, order_item_id, unit_index) VALUES (?,?,?)",
+                (person_id, line_ids["FOD-02"], 1))
+
     conn.execute(
-        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference)
-           VALUES (?, 1600, 'THB', 'card', 'succeeded', ?, 'demo-card-0001')""",
-        (o2, staff1_id),
+        """INSERT INTO payments (order_id, amount, currency, method, status, source, recorded_by, reference,
+                                 receipt_no, verified_by, verified_at)
+           VALUES (?, 1600, 'THB', 'card', 'succeeded', 'staff', ?, 'demo-card-0001', 'RCT-DEMO-0001', ?,
+                   datetime('now', '-4 days'))""",
+        (o2, staff1_id, staff1_id),
     )
 
     # One already-issued invoice for Globex covering last month's closed work,
@@ -1470,6 +1563,9 @@ def seed_demo_data(conn, quiet=False):
     add_message(o2, staff1_id, "Customer's visa appointment is the 20th, do not slip the deadline.", internal=1, days_ago=4)
     add_message(o3, biz_user_id, "Please make sure both rooms are on the same floor if possible.", days_ago=2)
     add_message(o8, biz_admin_id, "Can we add a second van on the arrival day?", days_ago=1)
+
+    for payment in conn.execute("SELECT id FROM payments ORDER BY id").fetchall():
+        seal_payment(conn, payment["id"])
 
     conn.execute(
         """INSERT INTO notifications (user_id, order_id, kind, body, created_at)
@@ -1598,11 +1694,18 @@ def serialize_item(row):
         "line_total": row["line_total"], "catalogue_item_id": row["catalogue_item_id"],
     }
     item["calculation"] = line_calculation(item)
+    item["units"] = unit_count(row["pricing_unit"], quantities)
+    item["unit_noun"] = UNIT_NOUNS.get(row["pricing_unit"], "Unit")
+    item["assignable"] = is_assignable(row["pricing_unit"])
+    item["unit_capacity"] = row["unit_capacity"] if "unit_capacity" in row.keys() else None
     return item
 
 
 def load_order_items(conn, order_id):
-    rows = conn.execute("SELECT * FROM order_items WHERE order_id = ? ORDER BY id", (order_id,)).fetchall()
+    rows = conn.execute(
+        """SELECT oi.*, ci.unit_capacity FROM order_items oi
+           LEFT JOIN catalogue_items ci ON ci.id = oi.catalogue_item_id
+           WHERE oi.order_id = ? ORDER BY oi.id""", (order_id,)).fetchall()
     return [serialize_item(r) for r in rows]
 
 
@@ -1698,6 +1801,129 @@ def insert_line(conn, order_id, line):
          line["unit_price"], line["currency"], json.dumps(line["quantities"]), json.dumps(line["details"]),
          line["line_total"]))
     return cur.lastrowid
+
+
+# --------------------------------------------------------------------------
+# People on an order — the roster, who sleeps where, who is on which van, and
+# when everybody's flight lands.
+# --------------------------------------------------------------------------
+
+PARTICIPANT_FIELDS = [
+    ("full_name", "Name", 120),
+    ("passport_no", "Passport / ID", 40),
+    ("nationality", "Nationality", 60),
+    ("date_of_birth", "Date of birth", 10),
+    ("phone", "Phone", 40),
+    ("email", "Email", 160),
+    ("dietary", "Dietary needs", 200),
+    ("medical", "Medical notes", 300),
+    ("emergency_contact", "Emergency contact", 200),
+    ("arrival_flight", "Arrival flight", 20),
+    ("arrival_at", "Arrival (local time)", 20),
+    ("arrival_airport", "Arrival airport", 40),
+    ("departure_flight", "Departure flight", 20),
+    ("departure_at", "Departure (local time)", 20),
+    ("departure_airport", "Departure airport", 40),
+    ("notes", "Notes", 500),
+]
+
+
+def participant_to_json(row, assignments):
+    data = {key: row[key] for key, _label, _max in PARTICIPANT_FIELDS}
+    data["id"] = row["id"]
+    data["order_id"] = row["order_id"]
+    data["assignments"] = assignments
+    return data
+
+
+def load_participants(conn, order_id):
+    rows = conn.execute(
+        "SELECT * FROM participants WHERE order_id = ? ORDER BY full_name COLLATE NOCASE, id", (order_id,)).fetchall()
+    grouped = {}
+    for row in conn.execute(
+            """SELECT a.*, oi.code, oi.description, oi.pricing_unit FROM participant_assignments a
+               JOIN order_items oi ON oi.id = a.order_item_id WHERE oi.order_id = ?""", (order_id,)):
+        grouped.setdefault(row["participant_id"], []).append({
+            "order_item_id": row["order_item_id"], "unit_index": row["unit_index"],
+            "code": row["code"], "description": row["description"],
+            "unit_noun": UNIT_NOUNS.get(row["pricing_unit"], "Unit"), "note": row["note"]})
+    return [participant_to_json(r, grouped.get(r["id"], [])) for r in rows]
+
+
+def rooming_plan(conn, order_id, items=None, participants=None):
+    """Every assignable line broken into its units, with who is in each — the
+    rooming list you send the hotel and the manifest you hand the driver."""
+    items = items if items is not None else load_order_items(conn, order_id)
+    participants = participants if participants is not None else load_participants(conn, order_id)
+    by_id = {p["id"]: p for p in participants}
+    placed = {}
+    for row in conn.execute(
+            """SELECT a.* FROM participant_assignments a JOIN order_items oi ON oi.id = a.order_item_id
+               WHERE oi.order_id = ?""", (order_id,)):
+        placed.setdefault(row["order_item_id"], {}).setdefault(row["unit_index"], []).append(row["participant_id"])
+
+    plan = []
+    for item in items:
+        if not item["assignable"]:
+            continue
+        here = placed.get(item["id"], {})
+        units = []
+        for index in range(1, item["units"] + 1):
+            people = [by_id[pid] for pid in here.get(index, []) if pid in by_id]
+            units.append({
+                "index": index,
+                "label": f"{item['unit_noun']} {index}" if item["units"] > 1 else item["unit_noun"],
+                "capacity": item["unit_capacity"],
+                "people": [{"id": p["id"], "full_name": p["full_name"], "passport_no": p["passport_no"],
+                            "nationality": p["nationality"], "dietary": p["dietary"]} for p in people],
+                "over_capacity": bool(item["unit_capacity"] and len(people) > item["unit_capacity"]),
+            })
+        assigned = sum(len(u["people"]) for u in units)
+        warnings = []
+        if item["unit_capacity"]:
+            beds = item["unit_capacity"] * item["units"]
+            if assigned > beds:
+                warnings.append(f"{assigned} people against {beds} place(s) — add another {item['unit_noun'].lower()}")
+            elif assigned < beds and assigned:
+                warnings.append(f"{beds - assigned} place(s) still free")
+        if item["pricing_unit"] == "per_person_day":
+            booked = item["quantities"].get("people", 0)
+            if assigned and assigned != booked:
+                warnings.append(f"{assigned} named, {booked} booked and priced")
+        plan.append({"item_id": item["id"], "code": item["code"], "description": item["description"],
+                     "unit_noun": item["unit_noun"], "capacity": item["unit_capacity"],
+                     "units": units, "assigned": assigned, "warnings": warnings,
+                     "details": item["details"]})
+    return plan
+
+
+def movements(participants):
+    """Arrivals and departures in time order — who to meet, and when."""
+    legs = []
+    for person in participants:
+        for direction, flight, when, airport in (
+                ("arrival", person["arrival_flight"], person["arrival_at"], person["arrival_airport"]),
+                ("departure", person["departure_flight"], person["departure_at"], person["departure_airport"])):
+            if not (flight or when):
+                continue
+            legs.append({"direction": direction, "participant_id": person["id"],
+                         "full_name": person["full_name"], "flight": flight, "when": when,
+                         "airport": airport, "phone": person["phone"]})
+    return sorted(legs, key=lambda leg: (leg["when"] or "9999", leg["full_name"]))
+
+
+def assert_can_edit_participants(user, order_row):
+    """Rosters change up to the morning of travel, so customers keep control of
+    theirs for longer than they keep control of the priced lines."""
+    if is_staff(user):
+        return
+    if not can_view_order(user, order_row):
+        raise Forbidden("You don't have permission to change this order")
+    if order_row["customer_id"] != user["sub"] and not (
+            user["role"] == "business_admin" and order_row["org_id"] == user["org_id"]):
+        raise Forbidden("Only the customer who raised this order can change it")
+    if order_row["status"] in TERMINAL_STATUSES:
+        raise ApiError(f"This order is {order_row['status']} — its roster is fixed")
 
 
 def order_items_editable(user, order_row):
@@ -2256,6 +2482,202 @@ def delete_order_item(order_id, item_id):
 
 
 # --------------------------------------------------------------------------
+# People on an order
+# --------------------------------------------------------------------------
+
+def clean_participant(data, existing=None):
+    values = {}
+    for key, label, max_length in PARTICIPANT_FIELDS:
+        if key in data or existing is None:
+            values[key] = clean_text(data.get(key, existing[key] if existing else None),
+                                     label, required=(key == "full_name"), max_length=max_length) or None
+        else:
+            values[key] = existing[key]
+    return values
+
+
+@app.get("/api/orders/<int:order_id>/participants")
+@require_auth
+def list_participants(order_id):
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    people = load_participants(conn, order_id)
+    items = load_order_items(conn, order_id)
+    return jsonify({
+        "items": people,
+        "fields": [{"key": k, "label": label} for k, label, _m in PARTICIPANT_FIELDS],
+        "rooming": rooming_plan(conn, order_id, items, people),
+        "movements": movements(people),
+        "can_edit": is_staff(g.current_user) or row["status"] not in TERMINAL_STATUSES,
+    })
+
+
+@app.post("/api/orders/<int:order_id>/participants")
+@require_auth
+def add_participants(order_id):
+    """One person, or a whole group pasted in at once — a 20-name roster
+    shouldn't take twenty form submissions."""
+    data = body()
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    assert_can_edit_participants(g.current_user, row)
+
+    names = data.get("names")
+    if isinstance(names, str):
+        names = [line for line in re.split(r"[\n,;]+", names)]
+    created = []
+    if names:
+        for name in names:
+            name = clean_text(name, max_length=120)
+            if not name:
+                continue
+            cur = conn.execute("INSERT INTO participants (order_id, full_name) VALUES (?, ?)", (order_id, name))
+            created.append(cur.lastrowid)
+        if not created:
+            raise ApiError("No names in that list")
+    else:
+        values = clean_participant(data)
+        columns = ", ".join(["order_id"] + list(values))
+        marks = ", ".join(["?"] * (len(values) + 1))
+        cur = conn.execute(f"INSERT INTO participants ({columns}) VALUES ({marks})",
+                           [order_id] + list(values.values()))
+        created.append(cur.lastrowid)
+
+    log_event(conn, order_id, row["status"], g.current_user["sub"],
+              f"Added {len(created)} person(s) to the roster", event="note")
+    conn.commit()
+    return jsonify({"created": created, "items": load_participants(conn, order_id)}), 201
+
+
+@app.patch("/api/participants/<int:participant_id>")
+@require_auth
+def update_participant(participant_id):
+    data = body()
+    conn = db()
+    person = conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
+    if not person:
+        raise NotFound("That person isn't on this order")
+    order = load_visible_order(conn, person["order_id"], g.current_user)
+    assert_can_edit_participants(g.current_user, order)
+    values = clean_participant(data, person)
+    conn.execute(f"UPDATE participants SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
+                 list(values.values()) + [participant_id])
+    conn.commit()
+    return jsonify(load_participants(conn, person["order_id"]))
+
+
+@app.delete("/api/participants/<int:participant_id>")
+@require_auth
+def delete_participant(participant_id):
+    conn = db()
+    person = conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
+    if not person:
+        raise NotFound("That person isn't on this order")
+    order = load_visible_order(conn, person["order_id"], g.current_user)
+    assert_can_edit_participants(g.current_user, order)
+    conn.execute("DELETE FROM participant_assignments WHERE participant_id = ?", (participant_id,))
+    conn.execute("DELETE FROM participants WHERE id = ?", (participant_id,))
+    log_event(conn, person["order_id"], order["status"], g.current_user["sub"],
+              f"Removed {person['full_name']} from the roster", event="note")
+    conn.commit()
+    return jsonify({"ok": True, "items": load_participants(conn, person["order_id"])})
+
+
+@app.post("/api/participants/<int:participant_id>/assign")
+@require_auth
+def assign_participant(participant_id):
+    """Put someone in a room, or on a vehicle."""
+    data = body()
+    conn = db()
+    person = conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
+    if not person:
+        raise NotFound("That person isn't on this order")
+    order = load_visible_order(conn, person["order_id"], g.current_user)
+    assert_can_edit_participants(g.current_user, order)
+
+    item_id = data.get("order_item_id")
+    item = conn.execute("SELECT * FROM order_items WHERE id = ? AND order_id = ?",
+                        (item_id, person["order_id"])).fetchone() if item_id else None
+    if not item:
+        raise ApiError("Pick a service on this order")
+    if not is_assignable(item["pricing_unit"]):
+        raise ApiError("People aren't assigned to that kind of service")
+    units = unit_count(item["pricing_unit"], json.loads(item["quantities"] or "{}"))
+    try:
+        unit_index = int(data.get("unit_index") or 1)
+    except (TypeError, ValueError):
+        raise ApiError("unit_index must be a number")
+    if not 1 <= unit_index <= units:
+        noun = UNIT_NOUNS.get(item["pricing_unit"], "unit").lower()
+        raise ApiError(f"This line only covers {units} {noun}(s)")
+
+    conn.execute(
+        """INSERT INTO participant_assignments (participant_id, order_item_id, unit_index, note)
+           VALUES (?,?,?,?)
+           ON CONFLICT (participant_id, order_item_id)
+           DO UPDATE SET unit_index = excluded.unit_index, note = excluded.note""",
+        (participant_id, item["id"], unit_index, clean_text(data.get("note"), max_length=200) or None))
+    conn.commit()
+    return jsonify({"rooming": rooming_plan(conn, person["order_id"]),
+                    "items": load_participants(conn, person["order_id"])})
+
+
+@app.delete("/api/participants/<int:participant_id>/assign/<int:item_id>")
+@require_auth
+def unassign_participant(participant_id, item_id):
+    conn = db()
+    person = conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
+    if not person:
+        raise NotFound("That person isn't on this order")
+    order = load_visible_order(conn, person["order_id"], g.current_user)
+    assert_can_edit_participants(g.current_user, order)
+    conn.execute("DELETE FROM participant_assignments WHERE participant_id = ? AND order_item_id = ?",
+                 (participant_id, item_id))
+    conn.commit()
+    return jsonify({"rooming": rooming_plan(conn, person["order_id"]),
+                    "items": load_participants(conn, person["order_id"])})
+
+
+def csv_response(rows, headers, filename):
+    def escape(value):
+        text = "" if value is None else str(value)
+        return '"' + text.replace('"', '""') + '"' if any(c in text for c in ',"\n') else text
+    lines = [",".join(escape(h) for h in headers)]
+    lines += [",".join(escape(cell) for cell in row) for row in rows]
+    return Response("\r\n".join(lines) + "\r\n", mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/orders/<int:order_id>/rooming.csv")
+@require_auth
+def rooming_csv(order_id):
+    """The list the hotel actually wants: one line per person, per room."""
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    rows = []
+    for line in rooming_plan(conn, order_id):
+        for unit in line["units"]:
+            for person in unit["people"]:
+                rows.append([line["code"] or "", line["description"], unit["label"], person["full_name"],
+                             person["passport_no"] or "", person["nationality"] or "", person["dietary"] or ""])
+            if not unit["people"]:
+                rows.append([line["code"] or "", line["description"], unit["label"], "(unassigned)", "", "", ""])
+    return csv_response(rows, ["Code", "Service", "Unit", "Name", "Passport", "Nationality", "Dietary"],
+                        f"order-{order_id}-rooming.csv")
+
+
+@app.get("/api/orders/<int:order_id>/movements.csv")
+@require_auth
+def movements_csv(order_id):
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    rows = [[leg["direction"], leg["when"] or "", leg["flight"] or "", leg["airport"] or "",
+             leg["full_name"], leg["phone"] or ""] for leg in movements(load_participants(conn, order_id))]
+    return csv_response(rows, ["Direction", "When", "Flight", "Airport", "Name", "Phone"],
+                        f"order-{order_id}-movements.csv")
+
+
+# --------------------------------------------------------------------------
 # Service catalogue — the published price list
 # --------------------------------------------------------------------------
 
@@ -2265,6 +2687,7 @@ def catalogue_to_json(row, fx=None):
             "description": row["description"], "unit_price": row["unit_price"], "currency": row["currency"],
             "pricing_unit": row["pricing_unit"], "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
             "notes": row["notes"], "is_active": bool(row["is_active"]),
+            "unit_capacity": row["unit_capacity"],
             "approx_thb": approx_thb(row["unit_price"], row["currency"], fx)}
 
 
@@ -3808,6 +4231,14 @@ table.data th { color: var(--muted); font-weight: 600; font-size: 13px; }
 table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .subcard { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-top: 12px; background: #FCFCFA; }
+@media print {
+  .topbar, .tabs, button, .btn, .actions, #people-exports { display: none !important; }
+  body { background: #fff; font-size: 12px; }
+  .page { max-width: none; padding: 0; }
+  .card, .subcard { border: 1px solid #ccc; box-shadow: none; break-inside: avoid; margin-bottom: 10px; }
+  a { color: inherit; text-decoration: none; }
+  table.data th, table.data td { padding: 4px 6px; }
+}
 @media (max-width: 760px) {
   .page { padding: 20px 16px 64px; }
   .topbar { padding: 12px 16px; }
@@ -4799,6 +5230,56 @@ ORDER_TEMPLATE = r'''<!doctype html>
       </div>
     </div>
 
+    <div class="card section-title" id="people-card" style="display:none;">
+      <div class="card-head"><h2>People &amp; logistics</h2><span class="muted" id="people-summary"></span></div>
+      <div class="tabs" id="people-tabs">
+        <button data-pane="roster" class="active">Roster</button>
+        <button data-pane="rooming">Rooming &amp; vehicles</button>
+        <button data-pane="movements">Arrivals &amp; departures</button>
+      </div>
+
+      <div id="pane-roster">
+        <div id="roster-table"></div>
+        <div class="subcard" id="person-editor" style="display:none;">
+          <h3 id="person-editor-title">Add someone</h3>
+          <div id="person-fields"></div>
+          <div class="actions">
+            <button class="small primary" id="save-person-btn">Save</button>
+            <button class="small" id="cancel-person-btn">Cancel</button>
+          </div>
+          <div id="person-error" class="field-error" style="display:none"></div>
+        </div>
+        <div class="subcard" id="bulk-editor" style="display:none;">
+          <h3>Paste a list of names</h3>
+          <textarea id="bulk-names" placeholder="One name per line — passports and flights can follow later"></textarea>
+          <div class="actions">
+            <button class="small primary" id="save-bulk-btn">Add them</button>
+            <button class="small" id="cancel-bulk-btn">Cancel</button>
+          </div>
+          <div id="bulk-error" class="field-error" style="display:none"></div>
+        </div>
+        <div class="actions" id="roster-actions">
+          <button class="small" id="add-person-btn">Add someone</button>
+          <button class="small" id="add-bulk-btn">Paste a list</button>
+        </div>
+      </div>
+
+      <div id="pane-rooming" style="display:none;">
+        <div id="rooming-list"></div>
+        <div id="assign-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div id="pane-movements" style="display:none;">
+        <div id="movements-list"></div>
+      </div>
+
+      <div class="actions" id="people-exports" style="display:none;">
+        <a class="btn small" id="rooming-csv" href="#">Rooming list (CSV)</a>
+        <a class="btn small" id="movements-csv" href="#">Movements (CSV)</a>
+        <a class="btn small" id="sheet-link" href="#" target="_blank" rel="noopener">Printable sheet</a>
+      </div>
+    </div>
+
     <div class="card section-title" id="customer-actions" style="display:none;">
       <h2 id="customer-actions-title">Your turn</h2>
       <div id="customer-actions-body"></div>
@@ -5132,8 +5613,190 @@ ORDER_TEMPLATE = r'''<!doctype html>
       }
       editingLine = null;
       renderOrder(updated);
-      await Promise.all([loadItems(), loadHistory()]);
+      await Promise.all([loadItems(), loadPeople(), loadHistory()]);
     }));
+
+    /* ---------- people, rooms, flights ---------- */
+    let people = { items: [], rooming: [], movements: [], fields: [], can_edit: false };
+    let editingPerson = null;
+
+    function personFieldsHtml(person) {
+      return `<div class="grid-3">` + people.fields.map(({ key, label }) => {
+        const value = person ? (person[key] || "") : "";
+        const type = key === "date_of_birth" ? "date" : (key === "email" ? "email" : "text");
+        const hint = key.endsWith("_at") ? " (e.g. 2026-11-02 09:35)" : "";
+        return `<div><label for="p-${key}">${esc(label)}${hint}</label>
+          <input id="p-${key}" data-person="${key}" type="${type}" value="${esc(value)}" /></div>`;
+      }).join("") + `</div>`;
+    }
+
+    function openPersonEditor(person) {
+      editingPerson = person || null;
+      $("person-editor-title").textContent = person ? `Edit ${person.full_name}` : "Add someone";
+      $("person-fields").innerHTML = personFieldsHtml(person);
+      show("person-editor", true); show("bulk-editor", false); show("roster-actions", false);
+      hideError("person-error");
+      $("p-full_name").focus();
+    }
+
+    function readPerson() {
+      const values = {};
+      $("person-fields").querySelectorAll("[data-person]").forEach((el) => { values[el.dataset.person] = el.value; });
+      return values;
+    }
+
+    function renderRoster() {
+      const editable = people.can_edit;
+      $("people-summary").textContent = people.items.length
+        ? `${people.items.length} person(s) on this order`
+        : "Nobody added yet";
+      $("roster-table").innerHTML = people.items.length === 0
+        ? `<div class="muted">No one on the roster yet. Add the travellers and the rooming list and the airport
+             runs build themselves from it.</div>`
+        : `<table class="data"><thead><tr><th>Name</th><th>Passport</th><th>Arrives</th><th>Departs</th>
+             <th>Where they are</th>${editable ? "<th></th>" : ""}</tr></thead><tbody>` +
+          people.items.map((person) => `<tr>
+            <td><strong>${esc(person.full_name)}</strong>
+              ${person.nationality ? `<div class="muted">${esc(person.nationality)}</div>` : ""}
+              ${person.dietary ? `<div class="muted">${esc(person.dietary)}</div>` : ""}</td>
+            <td class="muted">${esc(person.passport_no || "")}${person.phone ? `<div>${esc(person.phone)}</div>` : ""}</td>
+            <td class="muted">${person.arrival_flight ? `<strong>${esc(person.arrival_flight)}</strong> ` : ""}${esc(person.arrival_at || "")}
+              ${person.arrival_airport ? `<div>${esc(person.arrival_airport)}</div>` : ""}</td>
+            <td class="muted">${person.departure_flight ? `<strong>${esc(person.departure_flight)}</strong> ` : ""}${esc(person.departure_at || "")}</td>
+            <td class="muted">${person.assignments.length
+              ? person.assignments.map((a) => `${esc(a.code || a.description)} · ${esc(a.unit_noun)} ${a.unit_index}`).join("<br />")
+              : "&mdash;"}</td>
+            ${editable ? `<td class="num nowrap"><button class="small" onclick="editPerson(${person.id})">Edit</button>
+              <button class="small danger" onclick="removePerson(${person.id})">Remove</button></td>` : ""}
+          </tr>`).join("") + `</tbody></table>`;
+      show("roster-actions", editable);
+    }
+
+    function renderRooming() {
+      const editable = people.can_edit;
+      if (people.rooming.length === 0) {
+        $("rooming-list").innerHTML = `<div class="muted">Rooms and vehicles appear here once the order has
+          accommodation or transport on it.</div>`;
+        return;
+      }
+      $("rooming-list").innerHTML = people.rooming.map((line) => {
+        const dates = Object.entries(line.details || {}).map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
+        return `<div class="subcard">
+          <div class="card-head"><h3>${esc(line.code || "")} ${esc(line.description)}</h3>
+            <span class="muted">${line.assigned} assigned${line.capacity ? ` · ${line.capacity} per ${line.unit_noun.toLowerCase()}` : ""}</span></div>
+          ${dates ? `<div class="muted" style="font-size:13px;">${dates}</div>` : ""}
+          ${line.warnings.map((w) => `<div class="muted" style="font-size:13px;">${esc(w)}</div>`).join("")}
+          <div class="grid-3" style="margin-top:10px;">
+            ${line.units.map((unit) => `
+              <div class="card" style="padding:12px;${unit.over_capacity ? "border-color:var(--danger);" : ""}">
+                <strong>${esc(unit.label)}</strong>
+                ${unit.capacity ? `<span class="muted"> (${unit.people.length}/${unit.capacity})</span>` : ""}
+                ${unit.over_capacity ? `<div style="color:var(--danger);font-size:12.5px;">over capacity</div>` : ""}
+                <div style="margin-top:6px;">${unit.people.length
+                  ? unit.people.map((p) => `<div>${esc(p.full_name)}
+                      ${editable ? `<button class="link" style="font-size:12px;" onclick="unassign(${p.id}, ${line.item_id})">remove</button>` : ""}</div>`).join("")
+                  : `<div class="muted">empty</div>`}</div>
+                ${editable ? `<select class="small" style="margin-top:8px;"
+                   onchange="assignPerson(this.value, ${line.item_id}, ${unit.index}); this.value='';">
+                   <option value="">Add someone&hellip;</option>
+                   ${people.items.map((p) => `<option value="${p.id}">${esc(p.full_name)}</option>`).join("")}
+                 </select>` : ""}
+              </div>`).join("")}
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    function renderMovements() {
+      if (people.movements.length === 0) {
+        $("movements-list").innerHTML = `<div class="muted">No flights recorded yet. Put arrival and departure
+          flights on the roster and the airport runs plan themselves.</div>`;
+        return;
+      }
+      const groups = { arrival: "Arrivals", departure: "Departures" };
+      $("movements-list").innerHTML = Object.entries(groups).map(([direction, label]) => {
+        const legs = people.movements.filter((m) => m.direction === direction);
+        if (!legs.length) return "";
+        return `<h3 class="section-title">${label}</h3>
+          <table class="data"><thead><tr><th>When</th><th>Flight</th><th>Airport</th><th>Who</th><th>Phone</th></tr></thead>
+          <tbody>${legs.map((leg) => `<tr>
+            <td class="nowrap">${esc(leg.when || "—")}</td>
+            <td><strong>${esc(leg.flight || "—")}</strong></td>
+            <td class="muted">${esc(leg.airport || "")}</td>
+            <td>${esc(leg.full_name)}</td>
+            <td class="muted">${esc(leg.phone || "")}</td></tr>`).join("")}</tbody></table>`;
+      }).join("");
+    }
+
+    async function loadPeople() {
+      const data = await api(`/api/orders/${orderId}/participants`);
+      if (!data) return;
+      people = data;
+      const relevant = people.items.length > 0 || people.rooming.length > 0;
+      show("people-card", relevant);
+      if (!relevant) return;
+      renderRoster(); renderRooming(); renderMovements();
+      show("people-exports", isStaff(currentUser));
+      $("rooming-csv").href = `/api/orders/${orderId}/rooming.csv`;
+      $("movements-csv").href = `/api/orders/${orderId}/movements.csv`;
+      $("sheet-link").href = `/sheet.html?id=${orderId}`;
+    }
+
+    function editPerson(id) { openPersonEditor(people.items.find((p) => p.id === id)); }
+
+    async function removePerson(id) {
+      const person = people.items.find((p) => p.id === id);
+      if (!window.confirm(`Remove ${person ? person.full_name : "this person"} from the order?`)) return;
+      await api(`/api/participants/${id}`, { method: "DELETE" });
+      await loadPeople();
+    }
+
+    async function assignPerson(personId, itemId, unitIndex) {
+      if (!personId) return;
+      hideError("assign-error");
+      try {
+        await api(`/api/participants/${personId}/assign`, { method: "POST",
+          body: JSON.stringify({ order_item_id: itemId, unit_index: unitIndex }) });
+        await loadPeople();
+      } catch (e) { showError("assign-error", e.message); }
+    }
+
+    async function unassign(personId, itemId) {
+      await api(`/api/participants/${personId}/assign/${itemId}`, { method: "DELETE" });
+      await loadPeople();
+    }
+
+    $("add-person-btn").addEventListener("click", () => openPersonEditor(null));
+    $("cancel-person-btn").addEventListener("click", () => { show("person-editor", false); show("roster-actions", true); });
+    $("add-bulk-btn").addEventListener("click", () => {
+      show("bulk-editor", true); show("person-editor", false); show("roster-actions", false); hideError("bulk-error");
+    });
+    $("cancel-bulk-btn").addEventListener("click", () => { show("bulk-editor", false); show("roster-actions", true); });
+
+    $("save-person-btn").addEventListener("click", () => guard("person-error", async () => {
+      const values = readPerson();
+      if (editingPerson) await api(`/api/participants/${editingPerson.id}`, { method: "PATCH", body: JSON.stringify(values) });
+      else await api(`/api/orders/${orderId}/participants`, { method: "POST", body: JSON.stringify(values) });
+      show("person-editor", false); show("roster-actions", true);
+      editingPerson = null;
+      await Promise.all([loadPeople(), loadHistory()]);
+    }));
+
+    $("save-bulk-btn").addEventListener("click", () => guard("bulk-error", async () => {
+      await api(`/api/orders/${orderId}/participants`, { method: "POST",
+        body: JSON.stringify({ names: $("bulk-names").value }) });
+      $("bulk-names").value = "";
+      show("bulk-editor", false); show("roster-actions", true);
+      await Promise.all([loadPeople(), loadHistory()]);
+    }));
+
+    document.querySelectorAll("#people-tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#people-tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        ["roster", "rooming", "movements"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+      });
+    });
 
     async function loadMessages() {
       const messages = await api(`/api/orders/${orderId}/messages`);
@@ -5154,7 +5817,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       if (!data) return;
       const staffView = isStaff(currentUser);
       const ledger = data.ledger || {};
-      const ledgerNote = ledger.checked
+      const ledgerNote = ledger.checked && data.items.length
         ? (ledger.intact
             ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ledger intact</span>
                <span class="muted" style="font-size:12.5px;"> ${ledger.checked} payment(s) hash-chained; nothing has been altered after the fact.</span>`
@@ -5280,7 +5943,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
         if (!order) return;
         renderOrder(order);
         if (isStaff(currentUser)) await Promise.all([loadStaffList(), loadVendors()]);
-        await Promise.all([loadItems(), loadMessages(), loadPayments(), loadHistory()]);
+        await Promise.all([loadItems(), loadPeople(), loadMessages(), loadPayments(), loadHistory()]);
       } catch (e) {
         $("order-title").textContent = "Order not available";
         $("details-card").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
@@ -5813,6 +6476,88 @@ TEAM_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+SHEET_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Operations sheet — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head">
+      <div><h1 id="title">Operations sheet</h1><div class="muted" id="subtitle"></div></div>
+      <button class="primary" onclick="window.print()">Print</button>
+    </div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="card" id="summary"></div>
+    <div class="card section-title"><h2>Services booked</h2><div id="services"></div></div>
+    <div class="card section-title"><h2>Rooming list</h2><div id="rooming"></div></div>
+    <div class="card section-title"><h2>Arrivals &amp; departures</h2><div id="movements"></div></div>
+    <div class="card section-title"><h2>Everyone on this order</h2><div id="roster"></div></div>
+    <p class="muted" style="font-size:12px;">Generated <span id="generated"></span> · TransCOM Language Service</p>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const orderId = new URLSearchParams(window.location.search).get("id");
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "");
+      $("generated").textContent = new Date().toLocaleString();
+      try {
+        await Catalogue.load();
+        const [order, people] = await Promise.all([
+          api(`/api/orders/${orderId}`), api(`/api/orders/${orderId}/participants`)]);
+        if (!order) return;
+        $("title").textContent = `Order #${order.id} — ${order.service_label}`;
+        $("subtitle").textContent = `${order.customer.name}${order.organization ? " · " + order.organization.name : ""}`;
+        const attrs = Object.entries(order.attributes).map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
+        $("summary").innerHTML = `<div class="grid-2">
+            <div><h3>Customer</h3><div>${esc(order.customer.name)}</div>
+              <div class="muted">${esc(order.customer.email)}</div>
+              ${order.organization ? `<div class="muted">${esc(order.organization.name)}</div>` : ""}</div>
+            <div><h3>Order</h3><div>Status: ${STATUS_LABELS[order.status] || order.status}</div>
+              <div>Total: ${formatMoney(order.total_amount, order.currency)}</div>
+              <div>Assigned to: ${order.assigned_staff ? esc(order.assigned_staff.name) : "Unassigned"}</div>
+              ${order.due_at ? `<div>Due: ${formatDate(order.due_at)}</div>` : ""}</div>
+          </div>${attrs ? `<div class="muted" style="margin-top:8px;">${attrs}</div>` : ""}`;
+
+        $("services").innerHTML = itemsTableHtml(order.items, { fx: Catalogue.fx() });
+
+        $("rooming").innerHTML = people.rooming.length === 0
+          ? `<div class="muted">Nothing to room.</div>`
+          : people.rooming.map((line) => `
+            <h3 class="section-title">${esc(line.code || "")} ${esc(line.description)}</h3>
+            ${line.warnings.length ? `<div class="muted">${line.warnings.map(esc).join(" · ")}</div>` : ""}
+            <table class="data"><thead><tr><th>${esc(line.unit_noun)}</th><th>Who</th><th>Passport</th><th>Notes</th></tr></thead>
+            <tbody>${line.units.map((unit) => `<tr>
+              <td><strong>${esc(unit.label)}</strong>${unit.capacity ? `<div class="muted">${unit.people.length}/${unit.capacity}</div>` : ""}</td>
+              <td>${unit.people.map((p) => esc(p.full_name)).join("<br />") || "<span class='muted'>empty</span>"}</td>
+              <td class="muted">${unit.people.map((p) => esc(p.passport_no || "—")).join("<br />")}</td>
+              <td class="muted">${unit.people.map((p) => esc(p.dietary || "")).join("<br />")}</td>
+            </tr>`).join("")}</tbody></table>`).join("");
+
+        $("movements").innerHTML = people.movements.length === 0
+          ? `<div class="muted">No flights recorded.</div>`
+          : `<table class="data"><thead><tr><th>Direction</th><th>When</th><th>Flight</th><th>Airport</th><th>Who</th><th>Phone</th></tr></thead>
+             <tbody>${people.movements.map((m) => `<tr>
+               <td>${esc(fieldLabel(m.direction))}</td><td class="nowrap">${esc(m.when || "—")}</td>
+               <td><strong>${esc(m.flight || "—")}</strong></td><td class="muted">${esc(m.airport || "")}</td>
+               <td>${esc(m.full_name)}</td><td class="muted">${esc(m.phone || "")}</td></tr>`).join("")}</tbody></table>`;
+
+        $("roster").innerHTML = people.items.length === 0
+          ? `<div class="muted">No one on the roster.</div>`
+          : `<table class="data"><thead><tr><th>Name</th><th>Passport</th><th>Nationality</th><th>Phone</th>
+               <th>Dietary</th><th>Medical</th><th>Emergency contact</th></tr></thead>
+             <tbody>${people.items.map((p) => `<tr>
+               <td>${esc(p.full_name)}</td><td class="muted">${esc(p.passport_no || "")}</td>
+               <td class="muted">${esc(p.nationality || "")}</td><td class="muted">${esc(p.phone || "")}</td>
+               <td class="muted">${esc(p.dietary || "")}</td><td class="muted">${esc(p.medical || "")}</td>
+               <td class="muted">${esc(p.emergency_contact || "")}</td></tr>`).join("")}</tbody></table>`;
+      } catch (e) { showError("error", e.message); }
+    })();
+  </script>
+</body></html>'''
+
+
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -5945,6 +6690,7 @@ PAGES = {
     "/catalogue.html": render_page(CATALOGUE_TEMPLATE),
     "/team.html": render_page(TEAM_TEMPLATE),
     "/verify.html": render_page(VERIFY_TEMPLATE),
+    "/sheet.html": render_page(SHEET_TEMPLATE),
 }
 
 
@@ -6537,6 +7283,71 @@ def run_selftest():
         check("the invoice carries the line-by-line arithmetic",
               usd_invoice["orders"][0]["items"][0]["calculation"].startswith("USD 85.00 x 2 rooms"),
               usd_invoice["orders"][0]["items"])
+
+        # --- people, rooms and flights ---------------------------------------------
+        status, roster = call("GET", "/api/orders/8/participants", staff_token)
+        check("the seeded group has a roster", status == 200 and len(roster["items"]) == 6, len(roster["items"]))
+        rooms = [line for line in roster["rooming"] if line["code"] == "ACC-02A"][0]
+        check("people are in specific rooms",
+              rooms["units"][0]["people"][0]["full_name"] == "Anucha Siriwan" and len(rooms["units"]) == 5, rooms)
+        check("a double room knows it holds two", rooms["capacity"] == 2, rooms["capacity"])
+        check("free places are pointed out", any("free" in w for w in rooms["warnings"]), rooms["warnings"])
+        vans = [line for line in roster["rooming"] if line["code"] == "TRS-01"][0]
+        check("the vans have a manifest too",
+              len(vans["units"]) == 2 and len(vans["units"][0]["people"]) == 4, vans["units"])
+        meals = [line for line in roster["rooming"] if line["code"] == "FOD-02"][0]
+        check("a headcount that doesn't match what was priced is flagged",
+              any("booked and priced" in w for w in meals["warnings"]), meals["warnings"])
+        check("arrivals are in time order",
+              [m["flight"] for m in roster["movements"] if m["direction"] == "arrival"][:2] == ["EK384", "EK384"],
+              roster["movements"][:2])
+
+        # a customer building their own roster
+        status, added = call("POST", "/api/orders/8/participants", biz_admin_token, {
+            "full_name": "Pichaya Wong", "passport_no": "AA5559991", "nationality": "Thailand",
+            "arrival_flight": "TG921", "arrival_at": "2026-10-02 06:10", "arrival_airport": "BKK",
+            "dietary": "No pork"})
+        check("a customer can add someone to their own order", status == 201 and len(added["items"]) == 7, status)
+        new_person = [p for p in added["items"] if p["full_name"] == "Pichaya Wong"][0]
+
+        status, bulk = call("POST", "/api/orders/8/participants", biz_admin_token,
+                            {"names": "Chai Boonmee\nLek Sommai\n\nPim Jaidee"})
+        check("a whole list can be pasted in at once", status == 201 and len(bulk["items"]) == 10, len(bulk["items"]))
+        status, data = call("POST", "/api/orders/8/participants", biz_admin_token, {"names": "   "})
+        check("an empty list is refused", status == 400, status)
+        status, data = call("POST", "/api/orders/8/participants", customer_token, {"full_name": "Gatecrasher"})
+        check("someone else's order stays shut", status == 403, status)
+
+        room_line = rooms["item_id"]
+        status, data = call("POST", f"/api/participants/{new_person['id']}/assign", biz_admin_token,
+                            {"order_item_id": room_line, "unit_index": 4})
+        check("a customer can say who sleeps where",
+              status == 200 and data["rooming"][0]["units"][3]["people"][0]["full_name"] == "Pichaya Wong", data)
+        status, data = call("POST", f"/api/participants/{new_person['id']}/assign", biz_admin_token,
+                            {"order_item_id": room_line, "unit_index": 9})
+        check("a room that isn't booked can't be filled", status == 400, data)
+        status, data = call("POST", f"/api/participants/{new_person['id']}/assign", biz_admin_token,
+                            {"order_item_id": room_line, "unit_index": 1})
+        moved = [u for u in data["rooming"][0]["units"] if any(p["full_name"] == "Pichaya Wong" for p in u["people"])]
+        check("moving someone leaves them in one room only", len(moved) == 1 and moved[0]["index"] == 1, moved)
+        check("and an over-full room says so", moved[0]["over_capacity"] is True, moved[0])
+
+        status, data = call("DELETE", f"/api/participants/{new_person['id']}/assign/{room_line}", biz_admin_token)
+        check("someone can be taken back out of a room",
+              all(not any(p["full_name"] == "Pichaya Wong" for p in u["people"]) for u in data["rooming"][0]["units"]),
+              data["rooming"][0]["units"])
+
+        response = client.get("/api/orders/8/rooming.csv", headers={"Authorization": f"Bearer {staff_token}"})
+        body_text = response.get_data(as_text=True)
+        check("the rooming list exports as CSV the hotel can read",
+              response.status_code == 200 and "Anucha Siriwan" in body_text and body_text.startswith("Code,Service"),
+              body_text[:60])
+        response = client.get("/api/orders/8/movements.csv", headers={"Authorization": f"Bearer {staff_token}"})
+        check("so do the airport runs",
+              response.status_code == 200 and "EK384" in response.get_data(as_text=True), response.status_code)
+
+        status, data = call("DELETE", f"/api/participants/{new_person['id']}", biz_admin_token)
+        check("and someone can drop out", status == 200 and len(data["items"]) == 9, len(data.get("items", [])))
 
         # --- exchange rates -------------------------------------------------------
         # The real HTTP path, against a local stand-in for the rate source, so

@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (167 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (215 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -85,6 +85,23 @@ monthly invoicing (and sets the payment terms) once it's approved.
   invoice it was billed on.
 - **Vendors.** Hotel/venue/transport orders carry a supplier and a cost, which
   gives staff a per-order margin and a revenue dashboard that nets it off.
+- **A roster per order.** Who is travelling, with passport, nationality,
+  dietary and medical notes, emergency contact, and their arrival and
+  departure flights. Paste twenty names in at once, then fill in the details.
+- **Rooming lists and vehicle manifests.** Each room or van on the order is a
+  unit people are placed into, with the capacity from the price list (a double
+  sleeps two, a van seats ten). Over-filled rooms, free beds and a headcount
+  that doesn't match what was priced are all called out. `/sheet.html?id=N`
+  prints the lot — rooming list, airport runs, roster with passports — to hand
+  to a hotel or a driver, and both lists export as CSV.
+- **Arrivals and departures in time order**, built from the flights on the
+  roster, so meeting people at the airport is a list rather than a search
+  through an email thread.
+- **Payments you can check.** A customer declaring a payment creates a pending
+  record with their transfer slip; it counts only once staff match it against
+  the bank. Every confirmed payment gets a receipt number and a code anyone
+  can check at `/verify.html` without an account. Payments are hash-chained,
+  so a row edited behind the app's back is detected and named.
 - **Messages per order,** with staff-only internal notes, replacing the
   email thread that usually lives outside the system.
 - **In-app notifications** on new orders, quotes, status changes, messages,
@@ -108,6 +125,8 @@ frontend and test suite in one file, in that order. The sections are:
 | Seed data | the price list, one org, six users, three vendors, an order per lifecycle stage plus a worked price-list order |
 | Catalogue | pricing units, the published price list, line-total maths |
 | Exchange rates | fetching, caching, the daily updater, conversion |
+| Money you can check | receipts, the payment hash chain, the audit trail, login throttling |
+| People on an order | the roster, rooming and vehicle plans, flight movements |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
 | Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
@@ -117,7 +136,8 @@ existing `portal.db` in place, so upgrading doesn't mean `--reset`.
 
 Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
-`/catalogue.html` (price list), `/team.html` (accounts), `/account.html`.
+`/catalogue.html` (price list), `/team.html` (accounts), `/account.html`,
+`/verify.html` (public receipt check), `/sheet.html` (printable operations sheet).
 
 ### Currency and exchange rates
 
@@ -163,7 +183,7 @@ current one.
 
 ## Not yet built
 
-- File attachments on orders (source documents, signed quotes).
+- General file attachments on orders (only payment slips upload today).
 - Translation and interpreting rates: they aren't on the published price list,
   so staff add them as a custom priced line on the order.
 - A bank feed: the fetched rate is a mid-market reference rate, which is never
@@ -179,12 +199,15 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 167 checks: signup for both account types (and that signup
+database and runs 215 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
 notes, vendors, invoice generation and settlement, notifications, stats, every
-page rendering, exchange rates (including the HTTP fetch itself, against a
-local stand-in source, and what happens when that source is unreachable), and
+page rendering, rosters and rooming, payment verification and receipts,
+tamper detection on the payment ledger, the signed gateway webhook, upload
+type rejection, login throttling, exchange rates (including the HTTP fetch
+itself, against a local stand-in source, and what happens when that source is
+unreachable), and
 the schema upgrade path — including rebuilding an older `orders` table in
 place. It makes no network calls. Run it after any change in here.
