@@ -47,12 +47,14 @@ import json
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from email.message import EmailMessage
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -140,6 +142,7 @@ CREATE TABLE IF NOT EXISTS users (
     country        TEXT,
     address        TEXT,
     is_active      INTEGER NOT NULL DEFAULT 1,
+    email_notifications INTEGER NOT NULL DEFAULT 1,
     last_login_at  TEXT,
     created_by     INTEGER REFERENCES users(id),
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
@@ -353,6 +356,21 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS email_outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    to_email    TEXT NOT NULL,
+    to_name     TEXT,
+    subject     TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    order_id    INTEGER REFERENCES orders(id),
+    kind        TEXT,
+    status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','sent','failed')),
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    sent_at     TEXT
+);
+
 CREATE TABLE IF NOT EXISTS login_attempts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     email       TEXT NOT NULL,
@@ -385,6 +403,7 @@ CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(email, created_a
 # ensure_schema(). SQLite only allows ADD COLUMN with a constant default.
 COLUMN_ADDITIONS = {
     "users": [
+        ("email_notifications", "INTEGER NOT NULL DEFAULT 1"),
         ("is_active", "INTEGER NOT NULL DEFAULT 1"),
         ("last_login_at", "TEXT"),
         ("phone", "TEXT"),
@@ -524,6 +543,19 @@ ALLOWED_UPLOAD_TYPES = {
 LOGIN_ATTEMPT_LIMIT = int(os.environ.get("PORTAL_LOGIN_ATTEMPTS") or 8)
 LOGIN_ATTEMPT_WINDOW_MINUTES = int(os.environ.get("PORTAL_LOGIN_WINDOW") or 15)
 PAYMENT_WEBHOOK_SECRET = os.environ.get("PORTAL_PAYMENT_WEBHOOK_SECRET") or ""
+
+# Outgoing email. Without a host nothing is queued and the portal stays
+# in-app only; notifications never depend on mail getting through.
+SMTP_HOST = os.environ.get("PORTAL_SMTP_HOST") or ""
+SMTP_PORT = int(os.environ.get("PORTAL_SMTP_PORT") or 587)
+SMTP_USER = os.environ.get("PORTAL_SMTP_USER") or ""
+SMTP_PASSWORD = os.environ.get("PORTAL_SMTP_PASSWORD") or ""
+SMTP_FROM = os.environ.get("PORTAL_SMTP_FROM") or "no-reply@localhost"
+SMTP_STARTTLS = (os.environ.get("PORTAL_SMTP_TLS") or "1") not in ("0", "false", "no")
+SMTP_TIMEOUT = float(os.environ.get("PORTAL_SMTP_TIMEOUT") or 10)
+EMAIL_MAX_ATTEMPTS = int(os.environ.get("PORTAL_EMAIL_ATTEMPTS") or 5)
+EMAIL_INTERVAL_SECONDS = float(os.environ.get("PORTAL_EMAIL_INTERVAL") or 60)
+BASE_URL = (os.environ.get("PORTAL_BASE_URL") or "").rstrip("/")
 
 # Letterhead for quotes, invoices and receipts. Defaults come from the
 # published price list; override any of them with the environment.
@@ -2005,11 +2037,125 @@ def require_org_access(user, org_id):
 # In a deployment this is where an email/SMS provider would also get called.
 # --------------------------------------------------------------------------
 
-def notify(conn, user_ids, kind, body, order_id=None, exclude=None):
+# Which notifications are worth an email as well as a bell.
+EMAILED_KINDS = ("quote", "status", "payment", "invoice", "message", "account", "document")
+
+
+def notify(conn, user_ids, kind, body, order_id=None, exclude=None, email=None):
     targets = {uid for uid in user_ids if uid and uid != exclude}
     for uid in sorted(targets):
         conn.execute("INSERT INTO notifications (user_id, order_id, kind, body) VALUES (?,?,?,?)",
                      (uid, order_id, kind, body))
+    if email is None:
+        email = kind in EMAILED_KINDS
+    if email and targets:
+        subject = f"{COMPANY['name']}: {body[:80]}"
+        link = portal_link(f"/order.html?id={order_id}") if order_id else portal_link("/orders.html")
+        message = f"{body}\n\n{link}\n\n— {COMPANY['name']}\n{COMPANY['email']} · {COMPANY['phone']}"
+        notify_email(conn, targets, subject, message, order_id=order_id, kind=kind)
+
+
+# --------------------------------------------------------------------------
+# Email — queued, never sent from inside a request
+#
+# A customer who doesn't log in for a week should still hear that their quote
+# is ready. Messages go to an outbox table and a background worker drains it,
+# so a slow or broken mail server never slows a page down or loses a message.
+# --------------------------------------------------------------------------
+
+def email_enabled():
+    return bool(SMTP_HOST)
+
+
+def queue_email(conn, to_email, subject, body, to_name=None, order_id=None, kind=None):
+    if not email_enabled() or not to_email:
+        return None
+    cur = conn.execute(
+        """INSERT INTO email_outbox (to_email, to_name, subject, body, order_id, kind)
+           VALUES (?,?,?,?,?,?)""",
+        (to_email, to_name, subject[:200], body, order_id, kind))
+    return cur.lastrowid
+
+
+def portal_link(path):
+    return f"{BASE_URL}{path}" if BASE_URL else path
+
+
+def send_email(message_row):
+    """Hand one message to the mail server. Raises on failure so the worker
+    can count the attempt and try again later."""
+    message = EmailMessage()
+    message["Subject"] = message_row["subject"]
+    message["From"] = SMTP_FROM
+    message["To"] = f"{message_row['to_name']} <{message_row['to_email']}>" if message_row["to_name"] \
+        else message_row["to_email"]
+    message.set_content(message_row["body"])
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
+        if SMTP_STARTTLS:
+            server.starttls()
+        if SMTP_USER:
+            server.login(SMTP_USER, SMTP_PASSWORD)
+        server.send_message(message)
+
+
+def drain_outbox(conn, limit=20):
+    """Try the queued messages. Returns (sent, failed)."""
+    if not email_enabled():
+        return 0, 0
+    rows = conn.execute(
+        "SELECT * FROM email_outbox WHERE status = 'queued' ORDER BY id LIMIT ?", (limit,)).fetchall()
+    sent = failed = 0
+    for row in rows:
+        try:
+            send_email(row)
+            conn.execute("UPDATE email_outbox SET status = 'sent', sent_at = datetime('now'), attempts = attempts + 1 "
+                         "WHERE id = ?", (row["id"],))
+            sent += 1
+        except Exception as error:  # a mail server being down is not an app error
+            attempts = row["attempts"] + 1
+            status = "failed" if attempts >= EMAIL_MAX_ATTEMPTS else "queued"
+            conn.execute("UPDATE email_outbox SET attempts = ?, status = ?, last_error = ? WHERE id = ?",
+                         (attempts, status, str(error)[:300], row["id"]))
+            failed += 1
+    conn.commit()
+    return sent, failed
+
+
+def start_email_worker(interval_seconds=None, once=False):
+    if not email_enabled():
+        return None
+    interval = float(interval_seconds or EMAIL_INTERVAL_SECONDS)
+
+    def loop():
+        while True:
+            conn = None
+            try:
+                conn = connect_db()
+                drain_outbox(conn)
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    conn.close()
+            if once:
+                return
+            time.sleep(interval)
+
+    thread = threading.Thread(target=loop, name="email-worker", daemon=True)
+    thread.start()
+    return thread
+
+
+def notify_email(conn, user_ids, subject, body, order_id=None, kind=None, exclude=None):
+    """The email side of notify(): one message per person who wants them."""
+    targets = [uid for uid in {u for u in user_ids if u and u != exclude}]
+    if not targets or not email_enabled():
+        return
+    marks = ",".join("?" * len(targets))
+    for row in conn.execute(
+            f"""SELECT id, name, email FROM users
+                WHERE id IN ({marks}) AND is_active = 1 AND email_notifications = 1""", targets):
+        queue_email(conn, row["email"], subject, body, to_name=row["name"], order_id=order_id, kind=kind)
 
 
 def staff_user_ids(conn):
@@ -2178,8 +2324,8 @@ def register():
 def me():
     conn = db()
     user = conn.execute(
-        "SELECT id, name, email, role, org_id, created_at, last_login_at FROM users WHERE id = ?",
-        (g.current_user["sub"],)).fetchone()
+        """SELECT id, name, email, role, org_id, created_at, last_login_at, email_notifications
+           FROM users WHERE id = ?""", (g.current_user["sub"],)).fetchone()
     if not user:
         raise ApiError("Account no longer exists", 401)
     org = None
@@ -2190,7 +2336,54 @@ def me():
                           (user["id"],)).fetchone()["n"]
     return jsonify({"id": user["id"], "name": user["name"], "email": user["email"], "role": user["role"],
                     "created_at": user["created_at"], "last_login_at": user["last_login_at"],
-                    "org": dict(org) if org else None, "unread_notifications": unread})
+                    "org": dict(org) if org else None, "unread_notifications": unread,
+                    "email_notifications": bool(user["email_notifications"]),
+                    "email_configured": email_enabled()})
+
+
+@app.patch("/api/auth/preferences")
+@require_auth
+def update_preferences():
+    """What lands in your inbox is your choice."""
+    data = body()
+    conn = db()
+    if "email_notifications" in data:
+        conn.execute("UPDATE users SET email_notifications = ? WHERE id = ?",
+                     (1 if data.get("email_notifications") else 0, g.current_user["sub"]))
+    conn.commit()
+    row = conn.execute("SELECT email_notifications FROM users WHERE id = ?", (g.current_user["sub"],)).fetchone()
+    return jsonify({"email_notifications": bool(row["email_notifications"]),
+                    "email_configured": email_enabled()})
+
+
+@app.get("/api/email/outbox")
+@require_auth
+@require_role("admin")
+def email_outbox():
+    conn = db()
+    limit, offset = paging()
+    status = request.args.get("status")
+    clauses, params = [], []
+    if status in ("queued", "sent", "failed"):
+        clauses.append("status = ?"); params.append(status)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT * FROM email_outbox {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                        params + [limit, offset]).fetchall()
+    counts = {r["status"]: r["n"] for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM email_outbox GROUP BY status")}
+    return jsonify({"items": [dict(r) for r in rows], "counts": counts, "configured": email_enabled(),
+                    "host": SMTP_HOST, "from": SMTP_FROM})
+
+
+@app.post("/api/email/outbox/retry")
+@require_auth
+@require_role("admin")
+def retry_outbox():
+    conn = db()
+    conn.execute("UPDATE email_outbox SET status = 'queued', attempts = 0 WHERE status = 'failed'")
+    conn.commit()
+    sent, failed = drain_outbox(conn)
+    return jsonify({"sent": sent, "failed": failed})
 
 
 @app.post("/api/auth/password")
@@ -4010,6 +4203,104 @@ def mark_notifications_read():
 
 
 # --------------------------------------------------------------------------
+# Operations — what is actually happening today, across every order
+# --------------------------------------------------------------------------
+
+EVENT_LABELS = {
+    "per_room_night": ("Check in", "Check out"),
+    "per_vehicle_day": ("Transport starts", "Transport ends"),
+    "per_person_day": ("Starts", "Ends"),
+    "per_day": ("Starts", "Ends"),
+    "per_unit": ("Due", None),
+}
+
+
+def order_events(conn, order_row, customer_name, org_name=None):
+    """Everything on one order that happens on a date somebody has to act on."""
+    events = []
+    items = load_order_items(conn, order_row["id"])
+    people = load_participants(conn, order_row["id"])
+    assigned = {}
+    for line in rooming_plan(conn, order_row["id"], items, people):
+        assigned[line["item_id"]] = line["assigned"]
+
+    def add(when, kind, title, detail=""):
+        stamp = str(when or "")
+        if not re.match(r"^\d{4}-\d{2}-\d{2}", stamp):
+            return
+        events.append({"date": stamp[:10], "time": stamp[11:16], "kind": kind, "title": title,
+                       "detail": detail, "order_id": order_row["id"], "customer": customer_name,
+                       "organization": org_name, "status": order_row["status"]})
+
+    for item in items:
+        starts, ends = EVENT_LABELS.get(item["pricing_unit"], ("Starts", "Ends"))
+        details = item["details"]
+        count = assigned.get(item["id"], 0)
+        who = f"{count} person(s)" if count else "nobody assigned yet"
+        if item["pricing_unit"] == "per_room_night":
+            add(details.get("check_in"), "accommodation", f"{starts}: {item['units']} room(s)",
+                f"{item['description']} · {who}")
+            add(details.get("check_out"), "accommodation", f"{ends}: {item['units']} room(s)", item["description"])
+        elif item["pricing_unit"] == "per_vehicle_day":
+            route = " → ".join(x for x in (details.get("pickup"), details.get("dropoff")) if x)
+            add(details.get("start_date"), "transport", f"{starts}: {item['units']} vehicle(s)",
+                f"{route or item['description']} · {who}")
+            if details.get("end_date") and details.get("end_date") != details.get("start_date"):
+                add(details.get("end_date"), "transport", ends, route or item["description"])
+        else:
+            add(details.get("start_date"), item.get("code", "service") and "service",
+                f"{starts}: {item['code'] or item['description']}", f"{item['description']} · {who}")
+            if details.get("end_date") and details.get("end_date") != details.get("start_date"):
+                add(details.get("end_date"), "service", f"{ends}: {item['code'] or item['description']}",
+                    item["description"])
+
+    for leg in movements(people):
+        add(leg["when"], leg["direction"],
+            f"{'Arrives' if leg['direction'] == 'arrival' else 'Departs'}: {leg['full_name']}",
+            " · ".join(x for x in (leg["flight"], leg["airport"], leg["phone"]) if x))
+
+    if order_row["due_at"] and not items:
+        add(order_row["due_at"], "deadline", f"Due: {service_label(order_row['service_type'])}",
+            order_row["po_number"] or "")
+    return events
+
+
+@app.get("/api/operations")
+@require_auth
+@require_role(*STAFF_ROLES)
+def operations():
+    """The day sheet: check-ins, airport runs, sessions and deadlines across
+    every live order, in the order they happen."""
+    conn = db()
+    start = clean_text(request.args.get("from"), max_length=10) or date.today().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", start):
+        raise ApiError("from must be a date like 2026-09-11")
+    try:
+        days = min(max(int(request.args.get("days") or 7), 1), 31)
+    except ValueError:
+        raise ApiError("days must be a number")
+    end = (date.fromisoformat(start) + timedelta(days=days - 1)).isoformat()
+
+    rows = conn.execute(
+        f"""SELECT o.*, u.name AS customer_name, org.name AS org_name FROM orders o
+            JOIN users u ON u.id = o.customer_id
+            LEFT JOIN organizations org ON org.id = o.org_id
+            WHERE o.status IN ({','.join('?' * len(OPEN_STATUSES))})""", OPEN_STATUSES).fetchall()
+    events = []
+    for row in rows:
+        for event in order_events(conn, row, row["customer_name"], row["org_name"]):
+            if start <= event["date"] <= end:
+                events.append(event)
+    events.sort(key=lambda e: (e["date"], e["time"] or "", e["title"]))
+
+    by_date = {}
+    for event in events:
+        by_date.setdefault(event["date"], []).append(event)
+    return jsonify({"from": start, "to": end, "days": days, "events": events,
+                    "dates": [{"date": d, "events": by_date[d]} for d in sorted(by_date)]})
+
+
+# --------------------------------------------------------------------------
 # Dashboard stats — one query, aggregated in Python so the shape of the
 # answer stays obvious. Fine at demo scale; push it into SQL when it isn't.
 # --------------------------------------------------------------------------
@@ -4461,7 +4752,7 @@ async function guard(id, fn) {
 /* ---------- topbar + notifications ---------- */
 function navLinksFor(user) {
   if (isStaff(user)) {
-    const links = [["/staff.html", "Queue"], ["/dashboard.html", "Dashboard"],
+    const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/dashboard.html", "Dashboard"],
                    ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"],
                    ["/catalogue.html", "Price list"]];
     if (user.role === "admin") links.push(["/team.html", "Accounts"]);
@@ -6841,6 +7132,80 @@ DOCUMENT_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+TODAY_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Today — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1 id="title">What's on</h1>
+      <button class="primary" onclick="window.print()">Print the day sheet</button></div>
+    <div class="toolbar">
+      <div><label for="from">From</label><input id="from" type="date" /></div>
+      <div><label for="days">For</label>
+        <select id="days"><option value="1">Just that day</option><option value="7" selected>7 days</option>
+          <option value="14">14 days</option><option value="31">31 days</option></select></div>
+    </div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div id="days-list">Loading&hellip;</div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const KIND_LABELS = { accommodation: "Hotel", transport: "Transport", service: "Service",
+                          arrival: "Arrival", departure: "Departure", deadline: "Deadline" };
+
+    function eventRow(event) {
+      return `<tr>
+        <td class="nowrap muted">${esc(event.time || "—")}</td>
+        <td><span class="badge plain">${esc(KIND_LABELS[event.kind] || event.kind)}</span></td>
+        <td><strong>${esc(event.title)}</strong>${event.detail ? `<div class="muted">${esc(event.detail)}</div>` : ""}</td>
+        <td><a href="/order.html?id=${event.order_id}">#${event.order_id}</a>
+          <div class="muted">${esc(event.organization || event.customer)}</div></td>
+        <td>${statusBadge(event.status)}</td>
+      </tr>`;
+    }
+
+    function dayHeading(iso) {
+      const today = new Date().toISOString().slice(0, 10);
+      const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+      if (iso === today) return "Today";
+      if (iso === tomorrow) return "Tomorrow";
+      const d = parseStamp(iso);
+      return d ? d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) : iso;
+    }
+
+    async function load() {
+      hideError("error");
+      try {
+        const params = new URLSearchParams({ from: $("from").value, days: $("days").value });
+        const data = await api(`/api/operations?${params.toString()}`);
+        if (!data) return;
+        $("title").textContent = data.days === 1 ? `What's on ${dayHeading(data.from)}` : "What's on";
+        $("days-list").innerHTML = data.dates.length === 0
+          ? `<div class="card"><div class="empty-state">Nothing booked in this period.</div></div>`
+          : data.dates.map((day) => `
+            <div class="card section-title">
+              <div class="card-head"><h2>${esc(dayHeading(day.date))}</h2>
+                <span class="muted">${formatDate(day.date)} · ${day.events.length} thing(s)</span></div>
+              <table class="data"><tbody>${day.events.map(eventRow).join("")}</tbody></table>
+            </div>`).join("");
+      } catch (e) { showError("error", e.message); }
+    }
+
+    $("from").addEventListener("change", load);
+    $("days").addEventListener("change", load);
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
+      renderTopbar(user, "/today.html");
+      $("from").value = new Date().toISOString().slice(0, 10);
+      await load();
+    })();
+  </script>
+</body></html>'''
+
+
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -6909,6 +7274,10 @@ ACCOUNT_TEMPLATE = r'''<!doctype html>
       <div id="pw-error" class="field-error" style="display:none"></div>
       <div id="pw-ok" class="field-ok" style="display:none">Password updated.</div>
     </div>
+    <div class="card section-title">
+      <h2>Email</h2>
+      <div id="email-pref" class="muted">Loading&hellip;</div>
+    </div>
     <div class="card section-title"><h2>Notifications</h2><div id="notifications">Loading&hellip;</div></div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
@@ -6930,6 +7299,22 @@ ACCOUNT_TEMPLATE = r'''<!doctype html>
         <div>${esc(user.email)}</div>
         <div>Role: ${esc(fieldLabel(user.role))}${user.org ? ` &middot; ${esc(user.org.name)} (${esc(user.org.billing_type)} billing)` : ""}</div>
         <div class="muted">Member since ${formatDate(user.created_at)}${user.last_login_at ? ` &middot; last signed in ${formatDateTime(user.last_login_at)}` : ""}</div>`;
+      function renderEmailPref(on, configured) {
+        $("email-pref").innerHTML = configured
+          ? `<label class="inline"><input type="checkbox" id="email-toggle" ${on ? "checked" : ""} />
+               Email me when something happens on my orders</label>
+             <p class="muted" style="font-size:13px;margin-top:8px;">Quotes, status changes, payments, invoices and
+               messages. You'll always see them in the portal either way.</p>`
+          : `<div class="muted">Email isn't switched on for this portal yet, so notifications only appear here.</div>`;
+        const toggle = $("email-toggle");
+        if (toggle) toggle.addEventListener("change", async () => {
+          const result = await api("/api/auth/preferences", { method: "PATCH",
+            body: JSON.stringify({ email_notifications: toggle.checked }) });
+          renderEmailPref(result.email_notifications, result.email_configured);
+        });
+      }
+      renderEmailPref(user.email_notifications, user.email_configured);
+
       const data = await api("/api/notifications?limit=25");
       if (!data) return;
       $("notifications").innerHTML = data.items.length === 0
@@ -6975,6 +7360,7 @@ PAGES = {
     "/verify.html": render_page(VERIFY_TEMPLATE),
     "/sheet.html": render_page(SHEET_TEMPLATE),
     "/document.html": render_page(DOCUMENT_TEMPLATE),
+    "/today.html": render_page(TODAY_TEMPLATE),
 }
 
 
@@ -7838,6 +8224,97 @@ def run_selftest():
         status, _ = call("GET", "/api/audit", customer_token)
         check("customers can't read the audit trail", status == 403, status)
 
+        # --- the day sheet -----------------------------------------------------------
+        status, ops = call("GET", "/api/operations?from=2026-10-01&days=7", staff_token)
+        titles = [e["title"] for e in ops["events"]]
+        check("the day sheet gathers what's happening", status == 200 and len(ops["events"]) > 0, len(ops.get("events", [])))
+        check("check-ins are on it", any("Check in" in t for t in titles), titles[:6])
+        check("airport runs are on it", any(t.startswith("Arrives") for t in titles), titles[:6])
+        check("it's grouped by day, in order",
+              [d["date"] for d in ops["dates"]] == sorted(d["date"] for d in ops["dates"]), ops["dates"][:2])
+        status, narrow = call("GET", "/api/operations?from=2026-10-02&days=1", staff_token)
+        check("a single day can be asked for",
+              all(e["date"] == "2026-10-02" for e in narrow["events"]), narrow["events"][:3])
+        status, _ = call("GET", "/api/operations", customer_token)
+        check("customers don't get the day sheet", status == 403, status)
+        status, _ = call("GET", "/api/operations?from=not-a-date", staff_token)
+        check("a bad date is refused", status == 400, status)
+
+        # --- email that actually leaves the building --------------------------------
+        globals()["SMTP_HOST"] = "smtp.test.invalid"
+        sent_messages = []
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None):
+                sent_messages.append({"host": host, "port": port})
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def starttls(self):
+                pass
+
+            def login(self, user, password):
+                pass
+
+            def send_message(self, message):
+                sent_messages[-1].update({"to": message["To"], "subject": message["Subject"],
+                                          "body": message.get_content()})
+
+        original_smtp = smtplib.SMTP
+        smtplib.SMTP = FakeSMTP
+        try:
+            status, _ = call("POST", f"/api/orders/{order_id}/messages", staff_token,
+                             {"body": "Your driver is confirmed for Friday."})
+            outbox = connect_db().execute(
+                "SELECT * FROM email_outbox WHERE status = 'queued' ORDER BY id DESC LIMIT 1").fetchone()
+            check("a notification queues an email", outbox is not None and "driver" in (outbox["body"] or ""), 
+                  dict(outbox) if outbox else None)
+            check("nothing is sent from inside the request", not sent_messages, sent_messages)
+
+            conn = connect_db()
+            queued_before = conn.execute("SELECT COUNT(*) AS n FROM email_outbox WHERE status = 'queued'").fetchone()["n"]
+            sent, failed = drain_outbox(conn)
+            check("the worker sends what's queued", sent == queued_before and failed == 0, (sent, failed))
+            check("and the mail server actually saw it",
+                  sent_messages and "somchai@example.com" in sent_messages[-1]["to"], sent_messages[-1:])
+            check("the message says where to go",
+                  "/order.html?id=" in sent_messages[-1]["body"], sent_messages[-1]["body"][:120])
+            conn.close()
+
+            status, prefs = call("PATCH", "/api/auth/preferences", customer_token, {"email_notifications": False})
+            check("a customer can turn email off", status == 200 and prefs["email_notifications"] is False, prefs)
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Second note."})
+            conn = connect_db()
+            queued = conn.execute(
+                "SELECT COUNT(*) AS n FROM email_outbox WHERE status = 'queued'").fetchone()["n"]
+            check("and then stops getting emails", queued == 0, queued)
+            conn.close()
+            call("PATCH", "/api/auth/preferences", customer_token, {"email_notifications": True})
+
+            # a mail server that refuses
+            def failing_smtp(*args, **kwargs):
+                raise OSError("connection refused")
+            smtplib.SMTP = failing_smtp
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Third note."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            row = conn.execute("SELECT * FROM email_outbox ORDER BY id DESC LIMIT 1").fetchone()
+            check("a refused send is kept and retried, not lost",
+                  failed == 1 and row["status"] == "queued" and "refused" in row["last_error"], dict(row))
+            conn.close()
+
+            status, outbox_view = call("GET", "/api/email/outbox", admin_token)
+            check("an administrator can see the outbox", status == 200 and outbox_view["configured"], outbox_view)
+            status, _ = call("GET", "/api/email/outbox", staff_token)
+            check("ordinary staff can't", status == 403, status)
+        finally:
+            smtplib.SMTP = original_smtp
+            globals()["SMTP_HOST"] = ""
+
         # --- paperwork ---------------------------------------------------------------
         voucher = io.BytesIO(b"%PDF-1.4 pretend hotel voucher")
         response = client.post("/api/orders/8/attachments",
@@ -7945,7 +8422,7 @@ def run_selftest():
 def parse_args(argv):
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
-               "fx_updater": "--no-fx" not in argv}
+               "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
     for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
         if flag in argv:
             index = argv.index(flag)
@@ -7970,5 +8447,10 @@ if __name__ == "__main__":
         else:
             print(f"Exchange rates: no source configured — falling back to {FX_FALLBACK_RATE:g} "
                   f"{LOCAL_CURRENCY}/{CATALOGUE_CURRENCY} until an administrator sets one.")
+    if opts["email"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+        if start_email_worker():
+            print(f"Email: queued and sent through {SMTP_HOST}:{SMTP_PORT} every {EMAIL_INTERVAL_SECONDS:g}s")
+        else:
+            print("Email: no SMTP host set — notifications stay inside the portal.")
     print(f"Order Portal on http://{opts['host']}:{opts['port']}  (database: {DB_PATH})")
     app.run(debug=opts["debug"], host=opts["host"], port=opts["port"])

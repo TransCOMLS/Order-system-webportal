@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (225 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (243 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -112,8 +112,17 @@ monthly invoicing (and sets the payment terms) once it's approved.
   nosniff so nothing uploaded can execute.
 - **Messages per order,** with staff-only internal notes, replacing the
   email thread that usually lives outside the system.
-- **In-app notifications** on new orders, quotes, status changes, messages,
-  payments and invoices, with a topbar bell.
+- **Notifications in the portal and by email.** The bell is always there;
+  when SMTP is configured, quotes, status changes, payments, invoices and
+  messages also go out by email. Messages are queued to an outbox and sent by
+  a background worker, so a slow mail server never slows a page down and a
+  refused send is retried rather than lost. Each person can switch email off
+  on their account page.
+- **A day sheet for staff.** `/today.html` gathers what is actually happening
+  across every live order — check-ins and check-outs with room counts,
+  transport runs with their route, sessions starting and ending, every
+  arrival and departure with flight number and time — grouped by day and
+  printable.
 - **Staff queue** with search, filters, sorting and pagination, plus a
   dashboard: open work, what's due, revenue, margin, outstanding money, team
   load and what needs attention.
@@ -145,7 +154,8 @@ existing `portal.db` in place, so upgrading doesn't mean `--reset`.
 Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
 `/catalogue.html` (price list), `/team.html` (accounts), `/account.html`,
-`/verify.html` (public receipt check), `/sheet.html` (printable operations sheet).
+`/verify.html` (public receipt check), `/sheet.html` (printable operations
+sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day sheet).
 
 ### Currency and exchange rates
 
@@ -179,6 +189,13 @@ says which rate produced it and when.
 | `PORTAL_FX_TIMEOUT` | `6` | Seconds to wait on the rate source |
 | `PORTAL_USD_THB` | `36.0` | Last-resort rate when there is no live or cached one |
 
+Email (all optional — without `PORTAL_SMTP_HOST` nothing is queued and the
+portal stays in-app only): `PORTAL_SMTP_HOST`, `PORTAL_SMTP_PORT` (587),
+`PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`, `PORTAL_SMTP_FROM`,
+`PORTAL_SMTP_TLS` (STARTTLS, on by default), `PORTAL_EMAIL_INTERVAL`,
+`PORTAL_EMAIL_ATTEMPTS`, and `PORTAL_BASE_URL` so links in emails point
+somewhere. `--no-email` starts the server without the sending worker.
+
 Letterhead for documents: `PORTAL_COMPANY_NAME`, `PORTAL_COMPANY_ADDRESS`,
 `PORTAL_COMPANY_EMAIL`, `PORTAL_COMPANY_PHONE`, `PORTAL_COMPANY_TAX_ID`,
 `PORTAL_COMPANY_BANK` (bank details printed on quotes and invoices), and
@@ -204,8 +221,8 @@ current one.
 - A bank feed: the fetched rate is a mid-market reference rate, which is never
   exactly what a bank gives. Point `PORTAL_FX_URL` at your bank if it publishes
   one, set `PORTAL_FX_SPREAD`, or have staff record the credited THB amount.
-- Email/SMS delivery — notifications are in-app only; `notify()` is the one
-  place a provider would hook in.
+- SMS delivery (email is in; `notify()` is still the one place another
+  channel would hook in).
 - A real payment gateway: `POST /api/orders/:id/pay` simulates a successful
   charge rather than redirecting and waiting on a webhook.
 - Emailing a customer their temporary password: an administrator reads it off
@@ -214,7 +231,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 225 checks: signup for both account types (and that signup
+database and runs 243 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
