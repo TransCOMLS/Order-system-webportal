@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (318 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (336 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -75,6 +75,15 @@ separately and carries what a sanctioned event needs:
   times normalised the way Lenex writes them. A live checklist shows both
   sides what is still outstanding, and submitting hands it to the organisers,
   who approve it or send it back with a reason.
+- **Accreditation cards.** Cards print at real stock sizes — CR100
+  (98.5 × 67 mm), A6 or credit-card — in portrait or landscape, with the
+  photo, the category band in its own colour, the access zones that category
+  opens, the entitlements it carries, a serial and a Code 128 barcode drawn
+  as inline SVG (no library, no image files). What a card opens is copied on
+  to it at issue, so editing a category later never silently changes a card
+  already round someone's neck. `/gate.html` checks a card by scanning or
+  typing its number, without signing in, and shows only who it is, what it
+  opens and whether it's still valid.
 - **The team's booking and their entries are one engagement.** Redeeming the
   code opens a booking order, so rooming, transport, invoicing and payment all
   work exactly as they do for a camp — and entry fees land on that order when
@@ -187,6 +196,7 @@ frontend and test suite in one file, in that order. The sections are:
 | Aquatic sport | the six disciplines, the standard programmes, accreditation categories and access zones |
 | Competitions | events, regulation, prices, invitation codes |
 | Delegations | a team's registration: people, entries, submission and review |
+| Accreditation | card stock sizes, Code 128, issuing and the gate check |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
 | Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
@@ -206,6 +216,7 @@ Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day
 sheet), `/competitions.html` and `/competition.html` (competition setup),
 `/join.html` and `/team.html` (a federation's own registration),
+`/cards.html` (accreditation design and printing), `/gate.html` (card check),
 `/accounts.html` (user accounts).
 
 ### Currency and exchange rates
@@ -282,7 +293,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 318 checks: signup for both account types (and that signup
+database and runs 336 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

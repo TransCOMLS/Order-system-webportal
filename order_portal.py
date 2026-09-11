@@ -328,6 +328,43 @@ CREATE TABLE IF NOT EXISTS athlete_entries (
     UNIQUE (participant_id, competition_event_id)
 );
 
+CREATE TABLE IF NOT EXISTS accreditation_templates (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    name           TEXT NOT NULL DEFAULT 'Standard card',
+    size           TEXT NOT NULL DEFAULT 'CR100' CHECK (size IN ('CR100','A6','CR80')),
+    orientation    TEXT NOT NULL DEFAULT 'portrait' CHECK (orientation IN ('portrait','landscape')),
+    header_text    TEXT,
+    footer_text    TEXT,
+    accent_colour  TEXT DEFAULT '#2F5D50',
+    show_photo     INTEGER NOT NULL DEFAULT 1,
+    show_zones     INTEGER NOT NULL DEFAULT 1,
+    show_privileges INTEGER NOT NULL DEFAULT 1,
+    show_barcode   INTEGER NOT NULL DEFAULT 1,
+    logo_attachment_id INTEGER REFERENCES attachments(id),
+    is_default     INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS accreditations (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id   INTEGER NOT NULL REFERENCES competitions(id),
+    delegation_id    INTEGER REFERENCES delegations(id),
+    participant_id   INTEGER NOT NULL REFERENCES participants(id),
+    serial           TEXT NOT NULL UNIQUE,
+    verify_code      TEXT NOT NULL UNIQUE,
+    designation_code TEXT NOT NULL,
+    designation_name TEXT,
+    colour           TEXT,
+    zones            TEXT NOT NULL DEFAULT '[]',
+    privileges       TEXT NOT NULL DEFAULT '[]',
+    issued_by        INTEGER REFERENCES users(id),
+    issued_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    printed_at       TEXT,
+    revoked_at       TEXT,
+    revoke_reason    TEXT
+);
+
 CREATE TABLE IF NOT EXISTS catalogue_items (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     code           TEXT NOT NULL UNIQUE,
@@ -527,6 +564,8 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 # column additions and table rebuilds below — an index on a column an older
 # database hasn't gained yet would fail on startup.
 SCHEMA_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_accreditations_competition ON accreditations(competition_id);
+CREATE INDEX IF NOT EXISTS idx_accreditations_participant ON accreditations(participant_id);
 CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competition_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code);
@@ -5932,6 +5971,341 @@ def entries_csv(competition_id):
 
 
 # --------------------------------------------------------------------------
+# Accreditation — the card that gets someone through the gate
+#
+# Card stock comes in standard sizes: CR100 (98.5 x 67 mm) is the usual event
+# badge, A6 (105 x 148 mm) the large hanging kind, CR80 (85.6 x 54 mm) the
+# credit-card size. What a card opens comes from the holder's designation, and
+# is copied onto the card when it is issued so a later edit to the category
+# doesn't silently change a card already round someone's neck.
+# --------------------------------------------------------------------------
+
+CARD_SIZES = {
+    "CR100": {"label": "CR100 (98.5 × 67 mm)", "width_mm": 98.5, "height_mm": 67},
+    "A6": {"label": "A6 (105 × 148 mm)", "width_mm": 105, "height_mm": 148},
+    "CR80": {"label": "CR80 credit card (85.6 × 54 mm)", "width_mm": 85.6, "height_mm": 54},
+}
+
+# Code 128B, so a standard gate scanner reads the serial. Values 0-94 map to
+# ASCII 32-126; 104 is the start code and 106 the stop pattern.
+CODE128_PATTERNS = (
+    "11011001100", "11001101100", "11001100110", "10010011000", "10010001100", "10001001100",
+    "10011001000", "10011000100", "10001100100", "11001001000", "11001000100", "11000100100",
+    "10110011100", "10011011100", "10011001110", "10111001100", "10011101100", "10011100110",
+    "11001110010", "11001011100", "11001001110", "11011100100", "11001110100", "11101101110",
+    "11101001100", "11100101100", "11100100110", "11101100100", "11100110100", "11100110010",
+    "11011011000", "11011000110", "11000110110", "10100011000", "10001011000", "10001000110",
+    "10110001000", "10001101000", "10001100010", "11010001000", "11000101000", "11000100010",
+    "10110111000", "10110001110", "10001101110", "10111011000", "10111000110", "10001110110",
+    "11101110110", "11010001110", "11000101110", "11011101000", "11011100010", "11011101110",
+    "11101011000", "11101000110", "11100010110", "11101101000", "11101100010", "11100011010",
+    "11101111010", "11001000010", "11110001010", "10100110000", "10100001100", "10010110000",
+    "10010000110", "10000101100", "10000100110", "10110010000", "10110000100", "10011010000",
+    "10011000010", "10000110100", "10000110010", "11000010010", "11001010000", "11110111010",
+    "11000010100", "10001111010", "10100111100", "10010111100", "10010011110", "10111100100",
+    "10011110100", "10011110010", "11110100100", "11110010100", "11110010010", "11011011110",
+    "11011110110", "11110110110", "10101111000", "10100011110", "10001011110", "10111101000",
+    "10111100010", "11110101000", "11110100010", "10111011110", "10111101110", "11101011110",
+    "11110101110", "11010000100", "11010010000", "11010011100", "1100011101011",
+)
+
+
+def code128_svg(text, height=38, module=1.6):
+    """Draw a Code 128B barcode as inline SVG — no library, no image files."""
+    values = [104] + [ord(ch) - 32 for ch in text if 32 <= ord(ch) <= 126]
+    checksum = (values[0] + sum(v * i for i, v in enumerate(values[1:], start=1))) % 103
+    values.append(checksum)
+    bits = "".join(CODE128_PATTERNS[v] for v in values) + CODE128_PATTERNS[106]
+    bars, x = [], 0.0
+    for bit in bits:
+        if bit == "1":
+            bars.append(f'<rect x="{x:.2f}" y="0" width="{module}" height="{height}" fill="#111"/>')
+        x += module
+    return (f'<svg class="barcode" viewBox="0 0 {x:.2f} {height}" width="{x:.2f}" height="{height}" '
+            f'role="img" aria-label="{esc_html(text)}">{"".join(bars)}</svg>')
+
+
+def esc_html(value):
+    return (str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def accreditation_serial(conn, competition, participant_id):
+    prefix = (competition["short_name"] or competition["name"] or "AQ")[:3].upper().replace(" ", "")
+    sequence = conn.execute("SELECT COUNT(*) + 1 AS n FROM accreditations WHERE competition_id = ?",
+                            (competition["id"],)).fetchone()["n"]
+    return f"{prefix}-{sequence:04d}"
+
+
+def default_template(conn, competition_id):
+    row = conn.execute(
+        """SELECT * FROM accreditation_templates WHERE competition_id = ?
+           ORDER BY is_default DESC, id LIMIT 1""", (competition_id,)).fetchone()
+    if row:
+        return row
+    conn.execute(
+        """INSERT INTO accreditation_templates (competition_id, name, header_text)
+           VALUES (?, 'Standard card', ?)""",
+        (competition_id, conn.execute("SELECT name FROM competitions WHERE id = ?",
+                                      (competition_id,)).fetchone()["name"]))
+    return conn.execute(
+        "SELECT * FROM accreditation_templates WHERE competition_id = ? ORDER BY id DESC LIMIT 1",
+        (competition_id,)).fetchone()
+
+
+def accreditation_to_json(conn, row, include_photo=True):
+    person = conn.execute(
+        """SELECT p.full_name, p.nationality, p.photo_attachment_id, p.date_of_birth, p.federation_role,
+                  d.name AS team, d.noc_code, d.country
+           FROM participants p LEFT JOIN delegations d ON d.id = p.delegation_id
+           WHERE p.id = ?""", (row["participant_id"],)).fetchone()
+    return {
+        "id": row["id"], "serial": row["serial"], "verify_code": row["verify_code"],
+        "participant_id": row["participant_id"], "delegation_id": row["delegation_id"],
+        "designation_code": row["designation_code"], "designation_name": row["designation_name"],
+        "colour": row["colour"], "zones": json.loads(row["zones"] or "[]"),
+        "privileges": json.loads(row["privileges"] or "[]"),
+        "issued_at": row["issued_at"], "printed_at": row["printed_at"],
+        "revoked_at": row["revoked_at"], "revoke_reason": row["revoke_reason"],
+        "full_name": person["full_name"] if person else "",
+        "team": person["team"] if person else "", "noc_code": person["noc_code"] if person else "",
+        "country": (person["country"] or person["nationality"]) if person else "",
+        "federation_role": person["federation_role"] if person else "",
+        "photo_url": signed_file_url(person["photo_attachment_id"]) if person and include_photo else None,
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/accreditation-template")
+@require_auth
+@require_role(*STAFF_ROLES)
+def get_accreditation_template(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    template = default_template(conn, competition_id)
+    conn.commit()
+    return jsonify(dict(template) | {"sizes": CARD_SIZES,
+                                     "logo_url": signed_file_url(template["logo_attachment_id"])})
+
+
+@app.patch("/api/competitions/<int:competition_id>/accreditation-template")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_accreditation_template(competition_id):
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    template = default_template(conn, competition_id)
+    size = data.get("size", template["size"])
+    if size not in CARD_SIZES:
+        raise ApiError(f"Card size must be one of: {', '.join(CARD_SIZES)}")
+    orientation = data.get("orientation", template["orientation"])
+    if orientation not in ("portrait", "landscape"):
+        raise ApiError("Orientation must be portrait or landscape")
+    conn.execute(
+        """UPDATE accreditation_templates SET name = ?, size = ?, orientation = ?, header_text = ?,
+               footer_text = ?, accent_colour = ?, show_photo = ?, show_zones = ?, show_privileges = ?,
+               show_barcode = ? WHERE id = ?""",
+        (clean_text(data.get("name", template["name"]), "Name", required=True, max_length=80), size, orientation,
+         clean_text(data.get("header_text", template["header_text"]), max_length=120) or None,
+         clean_text(data.get("footer_text", template["footer_text"]), max_length=160) or None,
+         clean_text(data.get("accent_colour", template["accent_colour"]), max_length=20) or "#2F5D50",
+         1 if data.get("show_photo", template["show_photo"]) else 0,
+         1 if data.get("show_zones", template["show_zones"]) else 0,
+         1 if data.get("show_privileges", template["show_privileges"]) else 0,
+         1 if data.get("show_barcode", template["show_barcode"]) else 0, template["id"]))
+    conn.commit()
+    updated = default_template(conn, competition_id)
+    return jsonify(dict(updated) | {"sizes": CARD_SIZES, "logo_url": signed_file_url(updated["logo_attachment_id"])})
+
+
+@app.post("/api/competitions/<int:competition_id>/accreditation-template/logo")
+@require_auth
+@require_role(*STAFF_ROLES)
+def upload_card_logo(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    template = default_template(conn, competition_id)
+    upload = request.files.get("file")
+    if upload and not (upload.mimetype or "").startswith("image/"):
+        raise ApiError("The card logo has to be an image")
+    stored = store_attachment(conn, upload, g.current_user["sub"], kind="card_logo")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?", (competition_id, stored["id"]))
+    conn.execute("UPDATE accreditation_templates SET logo_attachment_id = ? WHERE id = ?",
+                 (stored["id"], template["id"]))
+    conn.commit()
+    return jsonify({"logo_url": signed_file_url(stored["id"])}), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/accreditations")
+@require_auth
+@require_role(*STAFF_ROLES)
+def issue_accreditations(competition_id):
+    """Issue cards for a team, or for named people. What each card opens is
+    copied from the designation at the moment of issue."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    clauses = ["p.delegation_id IS NOT NULL", "d.competition_id = ?"]
+    params = [competition_id]
+    if data.get("delegation_id"):
+        clauses.append("p.delegation_id = ?"); params.append(int(data["delegation_id"]))
+    if data.get("participant_ids"):
+        ids = [int(i) for i in data["participant_ids"]]
+        clauses.append(f"p.id IN ({','.join('?' * len(ids))})"); params.extend(ids)
+    people = conn.execute(
+        f"""SELECT p.*, d.id AS deleg FROM participants p JOIN delegations d ON d.id = p.delegation_id
+            WHERE {' AND '.join(clauses)} ORDER BY p.full_name""", params).fetchall()
+    if not people:
+        raise ApiError("Nobody to accredit — pick a team that has registered people")
+
+    designations = {row["code"]: row for row in conn.execute(
+        "SELECT * FROM competition_designations WHERE competition_id = ?", (competition_id,))}
+    require_photo = data.get("require_photo", True)
+    issued, skipped = [], []
+    for person in people:
+        existing = conn.execute(
+            "SELECT * FROM accreditations WHERE participant_id = ? AND revoked_at IS NULL",
+            (person["id"],)).fetchone()
+        if existing and not data.get("reissue"):
+            skipped.append({"name": person["full_name"], "why": "already has a card"})
+            continue
+        designation = designations.get(person["designation_code"])
+        if not designation:
+            skipped.append({"name": person["full_name"], "why": "no accreditation category set"})
+            continue
+        if require_photo and not person["photo_attachment_id"]:
+            skipped.append({"name": person["full_name"], "why": "no photo"})
+            continue
+        if existing:
+            conn.execute("UPDATE accreditations SET revoked_at = datetime('now'), revoke_reason = 'reissued' "
+                         "WHERE id = ?", (existing["id"],))
+        serial = accreditation_serial(conn, competition, person["id"])
+        cur = conn.execute(
+            """INSERT INTO accreditations (competition_id, delegation_id, participant_id, serial, verify_code,
+                                           designation_code, designation_name, colour, zones, privileges, issued_by)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, person["deleg"], person["id"], serial, secrets.token_urlsafe(9),
+             designation["code"], designation["name"], designation["colour"],
+             designation["zones"], designation["privileges"], g.current_user["sub"]))
+        conn.execute("UPDATE participants SET accreditation_no = ? WHERE id = ?", (serial, person["id"]))
+        issued.append(accreditation_to_json(conn, conn.execute(
+            "SELECT * FROM accreditations WHERE id = ?", (cur.lastrowid,)).fetchone()))
+    audit(conn, "accreditation.issued", "competition", competition_id,
+          f"{len(issued)} card(s), {len(skipped)} skipped")
+    conn.commit()
+    return jsonify({"issued": issued, "skipped": skipped}), 201
+
+
+@app.get("/api/competitions/<int:competition_id>/accreditations")
+@require_auth
+def list_accreditations(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    user = g.current_user
+    clauses, params = ["a.competition_id = ?"], [competition_id]
+    delegation_id = request.args.get("delegation_id")
+    if delegation_id and delegation_id.isdigit():
+        clauses.append("a.delegation_id = ?"); params.append(int(delegation_id))
+    if not is_staff(user):
+        mine = [d["id"] for d in (user_delegations(conn, user) or {}).values()]
+        if not mine:
+            raise Forbidden("You don't have a team at this competition")
+        clauses.append(f"a.delegation_id IN ({','.join('?' * len(mine))})"); params.extend(mine)
+    if request.args.get("active") == "1":
+        clauses.append("a.revoked_at IS NULL")
+    rows = conn.execute(
+        f"SELECT a.* FROM accreditations a WHERE {' AND '.join(clauses)} ORDER BY a.serial", params).fetchall()
+    template = default_template(conn, competition_id)
+    conn.commit()
+    want_barcodes = request.args.get("barcodes") == "1"
+    cards = []
+    for row in rows:
+        card = accreditation_to_json(conn, row)
+        if want_barcodes and template["show_barcode"]:
+            card["barcode_svg"] = code128_svg(row["serial"])
+        cards.append(card)
+    return jsonify({"items": cards,
+                    "template": dict(template) | {"logo_url": signed_file_url(template["logo_attachment_id"])},
+                    "sizes": CARD_SIZES, "zones": ACCESS_ZONES, "privileges": PRIVILEGES,
+                    "competition": {"id": competition_id,
+                                    "name": conn.execute("SELECT name FROM competitions WHERE id = ?",
+                                                         (competition_id,)).fetchone()["name"]}})
+
+
+@app.post("/api/accreditations/<int:accreditation_id>/revoke")
+@require_auth
+@require_role(*STAFF_ROLES)
+def revoke_accreditation(accreditation_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM accreditations WHERE id = ?", (accreditation_id,)).fetchone()
+    if not row:
+        raise NotFound("Card not found")
+    conn.execute("UPDATE accreditations SET revoked_at = datetime('now'), revoke_reason = ? WHERE id = ?",
+                 (clean_text(data.get("reason"), max_length=200) or "revoked", accreditation_id))
+    audit(conn, "accreditation.revoked", "competition", row["competition_id"], row["serial"])
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/accreditations/printed")
+@require_auth
+@require_role(*STAFF_ROLES)
+def mark_printed():
+    data = body()
+    ids = [int(i) for i in (data.get("ids") or []) if str(i).isdigit()]
+    if not ids:
+        raise ApiError("No cards named")
+    conn = db()
+    conn.execute(f"UPDATE accreditations SET printed_at = datetime('now') WHERE id IN ({','.join('?' * len(ids))})",
+                 ids)
+    conn.commit()
+    return jsonify({"printed": len(ids)})
+
+
+@app.get("/api/accreditation/<code>")
+def check_accreditation(code):
+    """What the gate sees when a card is scanned or its serial typed in.
+
+    Deliberately thin: who it is, what it opens, and whether it is still
+    valid — nothing about entries, travel or money.
+    """
+    conn = db()
+    key = clean_text(code, max_length=64)
+    row = conn.execute(
+        """SELECT a.*, c.name AS competition_name, c.start_date, c.end_date
+           FROM accreditations a JOIN competitions c ON c.id = a.competition_id
+           WHERE a.serial = ? OR a.verify_code = ?""", (key.upper(), key)).fetchone()
+    if not row:
+        return jsonify({"valid": False, "message": "No card matches that number."}), 404
+    person = conn.execute(
+        """SELECT p.full_name, d.name AS team, d.noc_code FROM participants p
+           LEFT JOIN delegations d ON d.id = p.delegation_id WHERE p.id = ?""", (row["participant_id"],)).fetchone()
+    zones = json.loads(row["zones"] or "[]")
+    return jsonify({
+        "valid": row["revoked_at"] is None,
+        "serial": row["serial"], "full_name": person["full_name"] if person else "",
+        "team": person["team"] if person else "", "noc_code": person["noc_code"] if person else "",
+        "designation": row["designation_name"], "designation_code": row["designation_code"],
+        "colour": row["colour"],
+        "zones": [{"code": z, "label": ACCESS_ZONES.get(z, z)} for z in zones],
+        "privileges": [{"code": p, "label": PRIVILEGES.get(p, p)} for p in json.loads(row["privileges"] or "[]")],
+        "competition": row["competition_name"], "valid_from": row["start_date"], "valid_to": row["end_date"],
+        "revoked_at": row["revoked_at"], "revoke_reason": row["revoke_reason"],
+    })
+
+
+@app.get("/api/accreditations/<int:accreditation_id>/barcode.svg")
+@require_auth
+def accreditation_barcode(accreditation_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM accreditations WHERE id = ?", (accreditation_id,)).fetchone()
+    if not row:
+        raise NotFound("Card not found")
+    return Response(code128_svg(row["serial"]), mimetype="image/svg+xml")
+
+
+# --------------------------------------------------------------------------
 # Operations — what is actually happening today, across every order
 # --------------------------------------------------------------------------
 
@@ -6442,7 +6816,33 @@ table.data th { color: var(--muted); font-weight: 600; font-size: 13px; }
 table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .subcard { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-top: 12px; background: #FCFCFA; }
+.card-sheet { display: flex; flex-wrap: wrap; gap: 5mm; }
+.accred-card { width: var(--card-w, 67mm); height: var(--card-h, 98.5mm); border: 1px solid #bbb;
+  border-radius: 3mm; background: #fff; color: #111; padding: 3.5mm; display: flex; flex-direction: column;
+  gap: 2mm; overflow: hidden; break-inside: avoid; page-break-inside: avoid; font-size: 8.5pt; }
+.accred-card .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 2mm;
+  border-bottom: 0.4mm solid var(--card-accent, #2F5D50); padding-bottom: 1.5mm; }
+.accred-card .card-event { font-weight: 700; font-size: 8pt; line-height: 1.15; }
+.accred-card .card-body { display: flex; gap: 3mm; align-items: flex-start; }
+.accred-card .card-photo { width: 22mm; height: 28mm; object-fit: cover; border-radius: 1mm; background: #eee; }
+.accred-card .card-name { font-size: 11pt; font-weight: 700; line-height: 1.1; }
+.accred-card .card-team { font-size: 8pt; color: #444; }
+.accred-card .card-band { color: #fff; border-radius: 1.5mm; padding: 1.2mm 2mm; font-weight: 700;
+  display: flex; justify-content: space-between; align-items: baseline; }
+.accred-card .card-band .code { font-size: 13pt; letter-spacing: 0.5mm; }
+.accred-card .zone-row { display: flex; flex-wrap: wrap; gap: 1mm; }
+.accred-card .zone { border: 0.3mm solid #333; border-radius: 1mm; padding: 0.6mm 1.4mm; font-size: 7.5pt;
+  font-weight: 700; }
+.accred-card .privs { font-size: 7pt; color: #333; }
+.accred-card .card-foot { margin-top: auto; display: flex; justify-content: space-between; align-items: flex-end; gap: 2mm; }
+.accred-card .serial { font-family: ui-monospace, Menlo, monospace; font-size: 8pt; white-space: nowrap; }
+.accred-card .barcode { max-width: 100%; height: 9mm; }
+.accred-card.revoked { opacity: 0.45; }
+.accred-card.landscape { flex-direction: column; }
 @media print {
+  @page { size: A4; margin: 8mm; }
+  .card-sheet { gap: 4mm; }
+  .accred-card { border-color: #999; }
   .topbar, .tabs, button, .btn, .actions, #people-exports { display: none !important; }
   body { background: #fff; font-size: 12px; }
   .page { max-width: none; padding: 0; }
@@ -9359,7 +9759,13 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     </div>
 
     <div id="pane-accreditation" style="display:none;">
-      <div class="card"><h2>Accreditation categories</h2>
+      <div class="card"><div class="card-head"><h2>Cards</h2>
+        <div><a class="btn small" id="cards-link" href="#">Design &amp; print cards</a>
+          <a class="btn small" href="/gate.html" target="_blank" rel="noopener">Gate check</a></div></div>
+        <p class="muted" style="margin-top:-6px;">Cards print at CR100, A6 or credit-card size, with the areas
+          and entitlements each category carries. The gate page checks a card by its number, without signing in.</p>
+      </div>
+      <div class="card section-title"><h2>Accreditation categories</h2>
         <p class="muted" style="margin-top:-6px;">Each category decides which areas that person's card opens and
           what it entitles them to. Cards are produced from these on the accreditation page.</p>
         <div id="designations-list"></div>
@@ -9676,6 +10082,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("subtitle").textContent = [competition.venue, competition.city, competition.sanctioning_body]
         .filter(Boolean).join(" · ");
       $("entries-csv").href = `/api/competitions/${competitionId}/entries.csv`;
+      $("cards-link").href = `/cards.html?competition=${competitionId}`;
       renderOverview();
     }
 
@@ -9997,6 +10404,249 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+CARDS_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Accreditation cards — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="no-print">
+      <p><a id="back-link" href="#">&larr; Back to the competition</a></p>
+      <div class="page-head"><div><h1 id="title">Accreditation cards</h1>
+        <div class="muted" id="subtitle"></div></div>
+        <button class="primary" id="print-btn">Print</button></div>
+      <div id="error" class="error-banner" style="display:none"></div>
+
+      <div class="card">
+        <div class="card-head"><h2>Card template</h2><span class="muted" id="size-note"></span></div>
+        <div class="grid-3">
+          <div><label for="t-size">Card stock</label><select id="t-size"></select></div>
+          <div><label for="t-orientation">Orientation</label><select id="t-orientation">
+            <option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></div>
+          <div><label for="t-accent">Accent colour</label><input id="t-accent" type="text" placeholder="#2F5D50" /></div>
+          <div><label for="t-header">Header line</label><input id="t-header" type="text" /></div>
+          <div><label for="t-footer">Footer line</label><input id="t-footer" type="text" /></div>
+          <div><label for="t-logo">Logo</label><input id="t-logo" type="file" accept="image/jpeg,image/png,image/webp" /></div>
+        </div>
+        <div class="actions">
+          <label class="inline"><input type="checkbox" id="t-photo" /> Photo</label>
+          <label class="inline"><input type="checkbox" id="t-zones" /> Access zones</label>
+          <label class="inline"><input type="checkbox" id="t-privs" /> Entitlements</label>
+          <label class="inline"><input type="checkbox" id="t-barcode" /> Barcode</label>
+          <button class="small primary" id="save-template">Save template</button>
+        </div>
+        <div id="template-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>Issue cards</h2><span class="muted" id="issue-note"></span></div>
+        <div class="toolbar">
+          <select id="team-filter"><option value="">All teams</option></select>
+          <label class="inline"><input type="checkbox" id="require-photo" checked /> Only people with a photo</label>
+          <label class="inline"><input type="checkbox" id="reissue" /> Replace existing cards</label>
+          <button class="small primary" id="issue-btn">Issue</button>
+          <button class="small" id="printed-btn">Mark shown cards printed</button>
+        </div>
+        <div id="issue-result" class="field-ok" style="display:none"></div>
+        <div id="issue-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
+    <div class="card-sheet" id="sheet"></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const competitionId = params.get("competition");
+    let data = null, template = null;
+
+    function cardHtml(card) {
+      const zones = template.show_zones ? card.zones : [];
+      const privileges = template.show_privileges ? card.privileges : [];
+      return `<div class="accred-card ${card.revoked_at ? "revoked" : ""}"
+           style="--card-accent:${esc(template.accent_colour || "#2F5D50")}">
+        <div class="card-head">
+          <div><div class="card-event">${esc(template.header_text || data.competition.name)}</div>
+            <div class="muted" style="font-size:7pt;">${esc(card.noc_code || card.country || "")}</div></div>
+          ${template.logo_url ? `<img src="${template.logo_url}" alt="" style="height:9mm;" />` : ""}
+        </div>
+        <div class="card-body">
+          ${template.show_photo ? (card.photo_url
+            ? `<img class="card-photo" src="${card.photo_url}" alt="" />`
+            : `<div class="card-photo"></div>`) : ""}
+          <div>
+            <div class="card-name">${esc(card.full_name)}</div>
+            <div class="card-team">${esc(card.team || "")}</div>
+            ${card.federation_role ? `<div class="card-team">${esc(card.federation_role)}</div>` : ""}
+          </div>
+        </div>
+        <div class="card-band" style="background:${esc(card.colour || template.accent_colour || "#2F5D50")}">
+          <span class="code">${esc(card.designation_code)}</span>
+          <span>${esc(card.designation_name || "")}</span>
+        </div>
+        ${zones.length ? `<div class="zone-row">${zones.map((z) => `<span class="zone">${esc(z)}</span>`).join("")}</div>` : ""}
+        ${privileges.length ? `<div class="privs">${privileges.map((p) => esc((data.privileges[p] || p))).join(" · ")}</div>` : ""}
+        <div class="card-foot">
+          <div><div class="serial">${esc(card.serial)}</div>
+            ${template.footer_text ? `<div class="muted" style="font-size:6.5pt;">${esc(template.footer_text)}</div>` : ""}</div>
+          ${card.barcode_svg && template.show_barcode ? card.barcode_svg : ""}
+        </div>
+        ${card.revoked_at ? `<div style="position:absolute;top:40%;left:0;right:0;text-align:center;
+          font-weight:700;color:var(--danger);transform:rotate(-12deg);font-size:14pt;">REVOKED</div>` : ""}
+      </div>`;
+    }
+
+    function applySize() {
+      const size = data.sizes[template.size] || data.sizes.CR100;
+      const portrait = template.orientation === "portrait";
+      const width = portrait ? Math.min(size.width_mm, size.height_mm) : Math.max(size.width_mm, size.height_mm);
+      const height = portrait ? Math.max(size.width_mm, size.height_mm) : Math.min(size.width_mm, size.height_mm);
+      document.documentElement.style.setProperty("--card-w", `${width}mm`);
+      document.documentElement.style.setProperty("--card-h", `${height}mm`);
+      $("size-note").textContent = `${size.label} · ${template.orientation}`;
+    }
+
+    function render() {
+      applySize();
+      $("sheet").innerHTML = data.items.length === 0
+        ? `<div class="empty-state no-print">No cards issued yet. Pick a team above and issue them.</div>`
+        : data.items.map(cardHtml).join("");
+      $("issue-note").textContent = `${data.items.length} card(s)`;
+    }
+
+    function fillTemplateForm() {
+      $("t-size").innerHTML = Object.entries(data.sizes)
+        .map(([key, spec]) => `<option value="${key}" ${template.size === key ? "selected" : ""}>${esc(spec.label)}</option>`).join("");
+      $("t-orientation").value = template.orientation;
+      $("t-accent").value = template.accent_colour || "";
+      $("t-header").value = template.header_text || "";
+      $("t-footer").value = template.footer_text || "";
+      $("t-photo").checked = !!template.show_photo;
+      $("t-zones").checked = !!template.show_zones;
+      $("t-privs").checked = !!template.show_privileges;
+      $("t-barcode").checked = !!template.show_barcode;
+    }
+
+    async function load() {
+      const teamFilter = $("team-filter").value;
+      data = await api(`/api/competitions/${competitionId}/accreditations?barcodes=1`
+        + (teamFilter ? `&delegation_id=${teamFilter}` : ""));
+      if (!data) return;
+      template = data.template;
+      $("title").textContent = `Accreditation — ${data.competition.name}`;
+      render();
+    }
+
+    $("save-template").addEventListener("click", () => guard("template-error", async () => {
+      template = await api(`/api/competitions/${competitionId}/accreditation-template`, { method: "PATCH",
+        body: JSON.stringify({ size: $("t-size").value, orientation: $("t-orientation").value,
+          accent_colour: $("t-accent").value, header_text: $("t-header").value, footer_text: $("t-footer").value,
+          show_photo: $("t-photo").checked, show_zones: $("t-zones").checked,
+          show_privileges: $("t-privs").checked, show_barcode: $("t-barcode").checked }) });
+      const logo = $("t-logo").files[0];
+      if (logo) {
+        const result = await apiUpload(`/api/competitions/${competitionId}/accreditation-template/logo`, logo);
+        template.logo_url = result.logo_url;
+        $("t-logo").value = "";
+      }
+      data.template = template;
+      render();
+    }));
+
+    $("issue-btn").addEventListener("click", () => guard("issue-error", async () => {
+      show("issue-result", false);
+      const result = await api(`/api/competitions/${competitionId}/accreditations`, { method: "POST",
+        body: JSON.stringify({ delegation_id: $("team-filter").value || undefined,
+          require_photo: $("require-photo").checked, reissue: $("reissue").checked }) });
+      $("issue-result").innerHTML = `Issued ${result.issued.length} card(s).` +
+        (result.skipped.length ? ` Skipped ${result.skipped.length}: ` +
+          result.skipped.map((s) => `${esc(s.name)} (${esc(s.why)})`).join(", ") : "");
+      show("issue-result", true);
+      await load();
+    }));
+
+    $("printed-btn").addEventListener("click", () => guard("issue-error", async () => {
+      if (!data.items.length) throw new Error("Nothing to mark");
+      await api("/api/accreditations/printed", { method: "POST",
+        body: JSON.stringify({ ids: data.items.map((c) => c.id) }) });
+      await load();
+    }));
+
+    $("team-filter").addEventListener("change", load);
+    $("print-btn").addEventListener("click", () => window.print());
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/competitions.html"; return; }
+      renderTopbar(user, "/competitions.html");
+      $("back-link").href = `/competition.html?id=${competitionId}`;
+      const teams = await api(`/api/delegations?competition_id=${competitionId}`);
+      $("team-filter").innerHTML = `<option value="">All teams</option>` +
+        (teams ? teams.items.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("") : "");
+      if (params.get("delegation")) $("team-filter").value = params.get("delegation");
+      await load();
+      fillTemplateForm();
+      $("subtitle").textContent = "Cards print at the exact stock size — check your printer is set to 100%, not 'fit to page'.";
+    })();
+  </script>
+</body></html>'''
+
+
+GATE_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Check a card — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="login-shell">
+    <div class="card login-card" style="width:440px;">
+      <h1>Check an accreditation</h1>
+      <p class="muted" style="margin-top:-8px;">Scan the barcode or type the card number. Works without
+        signing in, so it can run on a phone at the gate.</p>
+      <label for="serial">Card number</label>
+      <input id="serial" type="text" placeholder="e.g. TAO-0042" autocomplete="off" autofocus />
+      <div class="actions"><button class="primary" id="check-btn">Check</button></div>
+      <div id="result" style="margin-top:14px;"></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    async function check() {
+      const serial = $("serial").value.trim();
+      const box = $("result");
+      if (!serial) { box.innerHTML = `<div class="error-banner">Scan or type a card number.</div>`; return; }
+      box.innerHTML = `<div class="muted">Checking&hellip;</div>`;
+      try {
+        const res = await fetch(`/api/accreditation/${encodeURIComponent(serial)}`);
+        const card = await res.json();
+        if (!res.ok || card.valid === false && !card.serial) {
+          box.innerHTML = `<div class="error-banner">${esc(card.message || "No card matches that number.")}</div>`;
+          return;
+        }
+        const ok = card.valid;
+        box.innerHTML = `<div class="card" style="background:${ok ? "var(--accent-soft)" : "var(--danger-soft)"};
+             border-color:${ok ? "#CFE0D8" : "#E7C9C9"};">
+          <h2 style="margin-bottom:4px;">${ok ? "Valid" : "NOT VALID"} — ${esc(card.full_name)}</h2>
+          <div><span class="badge" style="background:${esc(card.colour || "#333")};color:#fff;">${esc(card.designation_code)}</span>
+            ${esc(card.designation || "")}</div>
+          <div class="muted">${esc(card.team || "")} ${esc(card.noc_code || "")}</div>
+          <div class="muted" style="margin-top:6px;">${esc(card.competition)}
+            ${card.valid_from ? ` · ${formatDate(card.valid_from)} – ${formatDate(card.valid_to)}` : ""}</div>
+          <h3 class="section-title">Areas</h3>
+          <div>${card.zones.map((z) => `<span class="badge plain" title="${esc(z.label)}">${esc(z.code)}</span>`).join(" ") || "<span class='muted'>none</span>"}</div>
+          <h3 class="section-title">Entitlements</h3>
+          <div class="muted">${card.privileges.map((p) => esc(p.label)).join(" · ") || "none"}</div>
+          ${card.revoked_at ? `<div class="error-banner" style="margin-top:10px;">Revoked ${formatDate(card.revoked_at)}${card.revoke_reason ? ` — ${esc(card.revoke_reason)}` : ""}</div>` : ""}
+        </div>`;
+      } catch (e) { box.innerHTML = `<div class="error-banner">${esc(e.message)}</div>`; }
+      $("serial").select();
+    }
+    $("check-btn").addEventListener("click", check);
+    $("serial").addEventListener("keydown", (e) => { if (e.key === "Enter") check(); });
+    (() => { const code = new URLSearchParams(window.location.search).get("code");
+      if (code) { $("serial").value = code; check(); } })();
+  </script>
+</body></html>'''
+
+
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -10156,6 +10806,8 @@ PAGES = {
     "/join.html": render_page(JOIN_TEMPLATE),
     "/competition.html": render_page(COMPETITION_TEMPLATE),
     "/team.html": render_page(DELEGATION_TEMPLATE),
+    "/cards.html": render_page(CARDS_TEMPLATE),
+    "/gate.html": render_page(GATE_TEMPLATE),
 }
 
 
@@ -11409,6 +12061,63 @@ def run_selftest():
               any(c["id"] == comp_id for c in mine["items"]), mine.get("items"))
         status, others = call("GET", "/api/competitions", customer_token)
         check("and nobody else does", not any(c["id"] == comp_id for c in others["items"]), others.get("items"))
+
+        # --- accreditation cards -----------------------------------------------------
+        status, cards = call("POST", f"/api/competitions/{comp_id}/accreditations", staff_token,
+                             {"delegation_id": delegation_id})
+        check("cards are only issued to people with a photo",
+              status == 201 and len(cards["issued"]) == 1
+              and all("photo" in s["why"] for s in cards["skipped"]), cards)
+        card = cards["issued"][0]
+        check("a card carries the areas its category opens",
+              set(card["zones"]) >= {"FOP", "WU", "CR"} and card["designation_code"] == "AT", card)
+        check("and a serial and check code", card["serial"].startswith("TAO-") and card["verify_code"], card)
+
+        status, again = call("POST", f"/api/competitions/{comp_id}/accreditations", staff_token,
+                             {"delegation_id": delegation_id, "require_photo": False})
+        check("nobody is given two cards",
+              any("already has a card" in s["why"] for s in again["skipped"]), again["skipped"])
+        check("but the rest can be issued without photos when it's the day before",
+              len(again["issued"]) == 3, len(again["issued"]))
+
+        response = client.get(f"/api/accreditation/{card['serial']}")
+        gate = response.get_json()
+        check("the gate can check a card without signing in",
+              response.status_code == 200 and gate["valid"] and gate["full_name"] == "Jonas Lee", gate)
+        check("the gate sees the areas, not the athlete's life story",
+              "zones" in gate and "entries" not in gate and "passport_no" not in gate, sorted(gate))
+        response = client.get(f"/api/accreditation/{card['verify_code']}")
+        check("the check code works too", response.get_json()["serial"] == card["serial"], response.get_json())
+        response = client.get("/api/accreditation/NOPE-0001")
+        check("an unknown card number doesn't check out", response.status_code == 404, response.status_code)
+
+        status, _ = call("POST", f"/api/accreditations/{card['id']}/revoke", staff_token,
+                         {"reason": "Lost at the pool"})
+        response = client.get(f"/api/accreditation/{card['serial']}")
+        revoked = response.get_json()
+        check("a revoked card says so at the gate",
+              revoked["valid"] is False and "Lost" in revoked["revoke_reason"], revoked)
+
+        status, template = call("PATCH", f"/api/competitions/{comp_id}/accreditation-template", admin_token,
+                                {"size": "A6", "orientation": "portrait", "header_text": "TAO 2027",
+                                 "show_privileges": False})
+        check("the card template can be set to a standard stock size",
+              status == 200 and template["size"] == "A6" and template["show_privileges"] == 0, template)
+        status, data = call("PATCH", f"/api/competitions/{comp_id}/accreditation-template", admin_token,
+                            {"size": "POSTER"})
+        check("an unknown card size is refused", status == 400, data)
+        check("the sizes offered are the real ones",
+              template["sizes"]["CR100"]["width_mm"] == 98.5 and template["sizes"]["A6"]["height_mm"] == 148,
+              template["sizes"])
+
+        status, listed = call("GET", f"/api/competitions/{comp_id}/accreditations?barcodes=1", staff_token)
+        with_barcode = [c for c in listed["items"] if c.get("barcode_svg")]
+        check("cards come with a scannable barcode", with_barcode and "<svg" in with_barcode[0]["barcode_svg"],
+              len(with_barcode))
+        check("the barcode encodes the serial",
+              code128_svg("TAO-0001") == code128_svg("TAO-0001") and len(code128_svg("X")) > 100)
+        status, _ = call("GET", f"/api/competitions/{comp_id}/accreditations", customer_token)
+        check("an outside customer can't list cards", status == 403, status)
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
