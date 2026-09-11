@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Order detail — Order Portal</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">Order Portal</div>
+    <div class="nav" id="topbar-nav"></div>
+  </div>
+
+  <div class="page">
+    <p><a href="#" id="back-link">&larr; Back</a></p>
+    <div class="page-head">
+      <h1 id="order-title">Loading&hellip;</h1>
+      <div id="order-badges"></div>
+    </div>
+
+    <div class="card" id="details-card"></div>
+
+    <div class="card section-title" id="staff-controls" style="display:none;">
+      <h2>Staff controls</h2>
+      <div class="grid-2">
+        <div>
+          <label for="assign-select">Assigned to</label>
+          <select id="assign-select"></select>
+        </div>
+        <div>
+          <label for="total-amount">Total amount (THB)</label>
+          <input id="total-amount" type="number" step="0.01" />
+        </div>
+      </div>
+      <button class="small" style="margin-top:12px;" id="save-assignment-btn">Save</button>
+      <div id="assignment-error" class="field-error" style="display:none"></div>
+
+      <div style="margin-top:22px; border-top:1px solid var(--border); padding-top:16px;">
+        <label for="status-select">Move to status</label>
+        <select id="status-select"></select>
+        <label for="status-note">Note (optional)</label>
+        <input id="status-note" type="text" placeholder="e.g. Quoted at 5,000 THB" />
+        <button class="small primary" style="margin-top:12px;" id="update-status-btn">Update status</button>
+        <div id="status-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div style="margin-top:22px; border-top:1px solid var(--border); padding-top:16px;">
+        <label for="payment-amount">Record a payment</label>
+        <div class="grid-2">
+          <input id="payment-amount" type="number" step="0.01" placeholder="Amount" />
+          <select id="payment-method">
+            <option value="card">Card</option>
+            <option value="bank_transfer">Bank transfer</option>
+            <option value="cash">Cash</option>
+            <option value="refund">Refund (use negative amount)</option>
+          </select>
+        </div>
+        <button class="small" style="margin-top:12px;" id="record-payment-btn">Record payment</button>
+        <div id="payment-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
+    <div class="card section-title">
+      <h2>Payments</h2>
+      <div id="payments-list" class="muted">Loading&hellip;</div>
+    </div>
+
+    <div class="card section-title">
+      <h2>Status history</h2>
+      <ul class="timeline" id="history-list"></ul>
+    </div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    const ALLOWED_TRANSITIONS = {
+      requested: ["quoted", "confirmed", "cancelled"],
+      quoted: ["confirmed", "cancelled"],
+      confirmed: ["in_progress", "on_hold", "cancelled"],
+      in_progress: ["completed", "on_hold", "cancelled"],
+      on_hold: ["in_progress", "cancelled"],
+      completed: ["closed"],
+      closed: [],
+      cancelled: [],
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const orderId = params.get("id");
+    let currentUser = null;
+    let currentOrder = null;
+
+    function fieldLabel(name) {
+      return name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+
+    function renderOrder(order) {
+      currentOrder = order;
+      document.getElementById("order-title").textContent = `${fieldLabel(order.service_type)} — Order #${order.id}`;
+      document.getElementById("order-badges").innerHTML = statusBadge(order.status) + " " + paymentBadge(order.payment_status);
+
+      const attrRows = Object.entries(order.attributes)
+        .map(([k, v]) => `<div><span class="muted">${fieldLabel(k)}:</span> ${escapeHtml(v)}</div>`)
+        .join("");
+
+      document.getElementById("details-card").innerHTML = `
+        <div class="grid-2">
+          <div>
+            <h3>Customer</h3>
+            <div>${order.customer.name}</div>
+            <div class="muted">${order.customer.email}</div>
+            ${order.organization ? `<div class="muted">${order.organization.name} (${order.organization.billing_type} billing)</div>` : ""}
+          </div>
+          <div>
+            <h3>Order info</h3>
+            <div>Submitted ${formatDate(order.created_at)}</div>
+            <div>Assigned to: ${order.assigned_staff ? order.assigned_staff.name : "Unassigned"}</div>
+            <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}</div>
+            ${order.po_number ? `<div>PO: ${escapeHtml(order.po_number)}</div>` : ""}
+          </div>
+        </div>
+        <h3 class="section-title">Details</h3>
+        ${attrRows}
+      `;
+
+      if (isStaff(currentUser)) {
+        document.getElementById("staff-controls").style.display = "block";
+        document.getElementById("total-amount").value = order.total_amount || "";
+
+        const statusSelect = document.getElementById("status-select");
+        const nextOptions = ALLOWED_TRANSITIONS[order.status] || [];
+        statusSelect.innerHTML = nextOptions.length
+          ? nextOptions.map((s) => `<option value="${s}">${fieldLabel(s)}</option>`).join("")
+          : `<option disabled selected>No further transitions</option>`;
+        document.getElementById("update-status-btn").disabled = nextOptions.length === 0;
+      }
+    }
+
+    async function loadPayments() {
+      const payments = await api(`/api/orders/${orderId}/payments`);
+      const list = document.getElementById("payments-list");
+      if (payments.length === 0) {
+        list.innerHTML = `<div class="muted">No payments recorded yet.</div>`;
+        return;
+      }
+      list.innerHTML = payments
+        .map(
+          (p) => `
+        <div class="order-row" style="grid-template-columns: 1fr auto auto;">
+          <div>${fieldLabel(p.method)}</div>
+          <div class="muted">${formatDate(p.paid_at)}</div>
+          <div class="amount">${formatMoney(p.amount, p.currency)}</div>
+        </div>
+      `
+        )
+        .join("");
+    }
+
+    async function loadHistory() {
+      const history = await api(`/api/orders/${orderId}/history`);
+      document.getElementById("history-list").innerHTML = history
+        .map(
+          (h) => `
+        <li>
+          <div class="ts-status">${fieldLabel(h.status)}</div>
+          <div class="ts-meta">${formatDate(h.changed_at)}${h.changed_by_name ? " &middot; " + h.changed_by_name : ""}${h.note ? " &middot; " + escapeHtml(h.note) : ""}</div>
+        </li>
+      `
+        )
+        .join("");
+    }
+
+    async function loadStaffList() {
+      if (!isStaff(currentUser)) return;
+      const staff = await api("/api/users");
+      const select = document.getElementById("assign-select");
+      select.innerHTML =
+        `<option value="">Unassigned</option>` +
+        staff.map((s) => `<option value="${s.id}">${s.name}</option>`).join("");
+      if (currentOrder.assigned_staff) select.value = currentOrder.assigned_staff.id;
+    }
+
+    document.getElementById("save-assignment-btn").addEventListener("click", async () => {
+      const errorEl = document.getElementById("assignment-error");
+      errorEl.style.display = "none";
+      const assigned = document.getElementById("assign-select").value;
+      const total = document.getElementById("total-amount").value;
+      try {
+        const updated = await api(`/api/orders/${orderId}`, {
+          method: "PATCH",
+          body: JSON.stringify({
+            assigned_staff_id: assigned ? Number(assigned) : null,
+            total_amount: total ? Number(total) : 0,
+          }),
+        });
+        renderOrder(updated);
+        await loadHistory();
+      } catch (e) {
+        errorEl.textContent = e.message;
+        errorEl.style.display = "block";
+      }
+    });
+
+    document.getElementById("update-status-btn").addEventListener("click", async () => {
+      const errorEl = document.getElementById("status-error");
+      errorEl.style.display = "none";
+      const status = document.getElementById("status-select").value;
+      const note = document.getElementById("status-note").value;
+      try {
+        const updated = await api(`/api/orders/${orderId}/status`, {
+          method: "POST",
+          body: JSON.stringify({ status, note }),
+        });
+        renderOrder(updated);
+        document.getElementById("status-note").value = "";
+        await loadHistory();
+      } catch (e) {
+        errorEl.textContent = e.message;
+        errorEl.style.display = "block";
+      }
+    });
+
+    document.getElementById("record-payment-btn").addEventListener("click", async () => {
+      const errorEl = document.getElementById("payment-error");
+      errorEl.style.display = "none";
+      const amount = Number(document.getElementById("payment-amount").value);
+      const method = document.getElementById("payment-method").value;
+      if (!amount) {
+        errorEl.textContent = "Enter a non-zero amount first";
+        errorEl.style.display = "block";
+        return;
+      }
+      try {
+        const updated = await api(`/api/orders/${orderId}/payments`, {
+          method: "POST",
+          body: JSON.stringify({ amount, method }),
+        });
+        renderOrder(updated);
+        document.getElementById("payment-amount").value = "";
+        await loadPayments();
+      } catch (e) {
+        errorEl.textContent = e.message;
+        errorEl.style.display = "block";
+      }
+    });
+
+    (async () => {
+      currentUser = await requireAuth();
+      if (!currentUser) return;
+      renderTopbar(currentUser, isStaff(currentUser) ? "/staff.html" : "/orders.html");
+      document.getElementById("back-link").href = isStaff(currentUser) ? "/staff.html" : "/orders.html";
+
+      try {
+        const order = await api(`/api/orders/${orderId}`);
+        renderOrder(order);
+        await loadStaffList();
+        await loadPayments();
+        await loadHistory();
+      } catch (e) {
+        document.getElementById("order-title").textContent = "Order not found";
+        document.getElementById("details-card").innerHTML = `<div class="error-banner">${e.message}</div>`;
+      }
+    })();
+  </script>
+</body>
+</html>

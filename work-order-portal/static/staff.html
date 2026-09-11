@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Staff queue — Order Portal</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">Order Portal</div>
+    <div class="nav" id="topbar-nav"></div>
+  </div>
+
+  <div class="page">
+    <div class="page-head">
+      <h1>Staff queue</h1>
+    </div>
+
+    <div class="tabs">
+      <button data-filter="unassigned" class="active">Unassigned</button>
+      <button data-filter="me">Mine</button>
+      <button data-filter="all">All orders</button>
+    </div>
+
+    <div class="card">
+      <div id="orders-list">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    let activeFilter = "unassigned";
+
+    async function loadOrders() {
+      const params = new URLSearchParams();
+      if (activeFilter === "unassigned") params.set("assigned_to", "unassigned");
+      if (activeFilter === "me") params.set("assigned_to", "me");
+      const orders = await api(`/api/orders?${params.toString()}`);
+      const list = document.getElementById("orders-list");
+
+      if (orders.length === 0) {
+        list.innerHTML = `<div class="empty-state">Nothing here.</div>`;
+        return;
+      }
+
+      list.innerHTML = orders
+        .map((o) => {
+          const customerLabel = o.organization ? `${o.customer.name} · ${o.organization.name}` : o.customer.name;
+          const assignedLabel = o.assigned_staff ? o.assigned_staff.name : "Unassigned";
+          const claimBtn = !o.assigned_staff
+            ? `<button class="small" onclick="claimOrder(event, ${o.id})">Claim</button>`
+            : "";
+          return `
+          <a class="order-row" href="/order.html?id=${o.id}" style="grid-template-columns: 1.4fr 1fr auto auto auto; text-decoration:none; color:inherit;">
+            <div>
+              <div class="service">${o.service_type}</div>
+              <div class="meta">Order #${o.id} &middot; ${customerLabel}</div>
+            </div>
+            <div class="meta">${assignedLabel}</div>
+            <div>${statusBadge(o.status)}</div>
+            <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "—"}</div>
+            <div>${claimBtn}</div>
+          </a>
+        `;
+        })
+        .join("");
+    }
+
+    async function claimOrder(event, orderId) {
+      event.preventDefault();
+      event.stopPropagation();
+      await api(`/api/orders/${orderId}/claim`, { method: "POST" });
+      await loadOrders();
+    }
+
+    document.querySelectorAll(".tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        activeFilter = btn.dataset.filter;
+        loadOrders();
+      });
+    });
+
+    (async () => {
+      const user = await requireAuth();
+      if (!user) return;
+      if (!isStaff(user)) {
+        window.location.href = "/orders.html";
+        return;
+      }
+      renderTopbar(user, "/staff.html");
+      await loadOrders();
+    })();
+  </script>
+</body>
+</html>

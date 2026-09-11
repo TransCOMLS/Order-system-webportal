@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>My orders — Order Portal</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">Order Portal</div>
+    <div class="nav" id="topbar-nav"></div>
+  </div>
+
+  <div class="page">
+    <div class="page-head">
+      <h1 id="page-title">My orders</h1>
+      <button class="primary" id="new-order-btn">New order</button>
+    </div>
+
+    <div class="card" id="new-order-card" style="display:none; margin-bottom:20px;">
+      <h2>New order</h2>
+      <div id="new-order-error" class="field-error" style="display:none"></div>
+      <label for="service-type">Service type</label>
+      <select id="service-type"></select>
+      <div id="dynamic-fields"></div>
+      <div style="margin-top:16px; display:flex; gap:8px;">
+        <button class="primary" id="submit-order-btn">Submit order</button>
+        <button id="cancel-order-btn">Cancel</button>
+      </div>
+    </div>
+
+    <div class="card" id="orders-card">
+      <div id="orders-list">Loading&hellip;</div>
+    </div>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script>
+    let serviceTypeFields = {};
+    let currentUser = null;
+
+    function fieldInputType(name) {
+      if (/date|deadline|check_in|check_out|_date$/.test(name)) return "date";
+      if (/time/.test(name)) return "datetime-local";
+      if (/count|guests|capacity|duration_minutes/.test(name)) return "number";
+      return "text";
+    }
+    function fieldLabel(name) {
+      return name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    }
+
+    function renderDynamicFields(serviceType) {
+      const container = document.getElementById("dynamic-fields");
+      const fields = serviceTypeFields[serviceType] || [];
+      container.innerHTML = fields
+        .map(
+          (f) => `
+        <label for="f-${f}">${fieldLabel(f)}</label>
+        <input id="f-${f}" type="${fieldInputType(f)}" data-field="${f}" />
+      `
+        )
+        .join("");
+    }
+
+    async function loadOrders() {
+      const orders = await api("/api/orders");
+      const list = document.getElementById("orders-list");
+      if (orders.length === 0) {
+        list.innerHTML = `<div class="empty-state">No orders yet. Click "New order" to submit your first request.</div>`;
+        return;
+      }
+      list.innerHTML = orders
+        .map(
+          (o) => `
+        <a class="order-row" href="/order.html?id=${o.id}" style="text-decoration:none;color:inherit;">
+          <div>
+            <div class="service">${o.service_type}</div>
+            <div class="meta">Order #${o.id} &middot; ${formatDate(o.created_at)}</div>
+          </div>
+          <div>${statusBadge(o.status)}</div>
+          <div>${paymentBadge(o.payment_status)}</div>
+          <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "—"}</div>
+        </a>
+      `
+        )
+        .join("");
+    }
+
+    document.getElementById("new-order-btn").addEventListener("click", () => {
+      document.getElementById("new-order-card").style.display = "block";
+      document.getElementById("new-order-btn").style.display = "none";
+    });
+    document.getElementById("cancel-order-btn").addEventListener("click", () => {
+      document.getElementById("new-order-card").style.display = "none";
+      document.getElementById("new-order-btn").style.display = "inline-block";
+    });
+    document.getElementById("service-type").addEventListener("change", (e) => {
+      renderDynamicFields(e.target.value);
+    });
+
+    document.getElementById("submit-order-btn").addEventListener("click", async () => {
+      const errorEl = document.getElementById("new-order-error");
+      errorEl.style.display = "none";
+      const service_type = document.getElementById("service-type").value;
+      const attributes = {};
+      document.querySelectorAll("#dynamic-fields [data-field]").forEach((input) => {
+        attributes[input.dataset.field] = input.value;
+      });
+      try {
+        await api("/api/orders", { method: "POST", body: JSON.stringify({ service_type, attributes }) });
+        document.getElementById("new-order-card").style.display = "none";
+        document.getElementById("new-order-btn").style.display = "inline-block";
+        await loadOrders();
+      } catch (e) {
+        errorEl.textContent = e.message;
+        errorEl.style.display = "block";
+      }
+    });
+
+    (async () => {
+      currentUser = await requireAuth();
+      if (!currentUser) return;
+      if (isStaff(currentUser)) {
+        window.location.href = "/staff.html";
+        return;
+      }
+      renderTopbar(currentUser, "/orders.html");
+      if (currentUser.org) {
+        document.getElementById("page-title").textContent = `${currentUser.org.name} — orders`;
+      }
+
+      serviceTypeFields = await api("/api/meta/service-types");
+      const select = document.getElementById("service-type");
+      select.innerHTML = Object.keys(serviceTypeFields)
+        .map((t) => `<option value="${t}">${fieldLabel(t)}</option>`)
+        .join("");
+      renderDynamicFields(select.value);
+
+      await loadOrders();
+    })();
+  </script>
+</body>
+</html>
