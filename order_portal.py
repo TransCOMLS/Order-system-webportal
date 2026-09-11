@@ -42,6 +42,7 @@ Demo accounts (password shown) — see seed_demo_data() below for the full list:
 """
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -268,20 +269,63 @@ CREATE TABLE IF NOT EXISTS exchange_rates (
 );
 
 CREATE TABLE IF NOT EXISTS payments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id      INTEGER NOT NULL REFERENCES orders(id),
+    amount        REAL NOT NULL,
+    currency      TEXT NOT NULL DEFAULT 'THB',
+    method        TEXT NOT NULL DEFAULT 'card',
+    status        TEXT NOT NULL DEFAULT 'succeeded'
+                  CHECK (status IN ('pending','succeeded','failed','refunded')),
+    source        TEXT NOT NULL DEFAULT 'staff' CHECK (source IN ('staff','customer','gateway')),
+    recorded_by   INTEGER REFERENCES users(id),
+    reference     TEXT,
+    note          TEXT,
+    verified_by   INTEGER REFERENCES users(id),
+    verified_at   TEXT,
+    verify_note   TEXT,
+    receipt_no    TEXT,
+    verify_code   TEXT,
+    chain_hash    TEXT,
+    fx_rate       REAL,
+    fx_currency   TEXT,
+    fx_amount     REAL,
+    fx_source     TEXT,
+    fx_as_of      TEXT,
+    paid_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id      INTEGER REFERENCES orders(id),
+    payment_id    INTEGER REFERENCES payments(id),
+    kind          TEXT NOT NULL DEFAULT 'document',
+    filename      TEXT NOT NULL,
+    content_type  TEXT NOT NULL,
+    byte_size     INTEGER NOT NULL,
+    sha256        TEXT NOT NULL,
+    content       BLOB NOT NULL,
+    uploaded_by   INTEGER REFERENCES users(id),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_id     INTEGER REFERENCES users(id),
+    actor_label  TEXT,
+    action       TEXT NOT NULL,
+    entity       TEXT,
+    entity_id    INTEGER,
+    detail       TEXT,
+    ip           TEXT,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id    INTEGER NOT NULL REFERENCES orders(id),
-    amount      REAL NOT NULL,
-    currency    TEXT NOT NULL DEFAULT 'THB',
-    method      TEXT NOT NULL DEFAULT 'card',
-    status      TEXT NOT NULL DEFAULT 'succeeded' CHECK (status IN ('succeeded','failed','refunded')),
-    recorded_by INTEGER REFERENCES users(id),
-    reference   TEXT,
-    fx_rate     REAL,
-    fx_currency TEXT,
-    fx_amount   REAL,
-    fx_source   TEXT,
-    fx_as_of    TEXT,
-    paid_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    email       TEXT NOT NULL,
+    ip          TEXT,
+    ok          INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
@@ -295,6 +339,11 @@ CREATE INDEX IF NOT EXISTS idx_status_history_order ON status_history(order_id);
 CREATE INDEX IF NOT EXISTS idx_messages_order ON messages(order_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
 CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
+CREATE INDEX IF NOT EXISTS idx_payments_receipt ON payments(receipt_no);
+CREATE INDEX IF NOT EXISTS idx_attachments_order ON attachments(order_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_payment ON attachments(payment_id);
+CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
+CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(email, created_at);
 """
 
 # Columns added after the original release; applied to existing databases by
@@ -330,6 +379,14 @@ COLUMN_ADDITIONS = {
     "payments": [
         ("recorded_by", "INTEGER REFERENCES users(id)"),
         ("reference", "TEXT"),
+        ("source", "TEXT NOT NULL DEFAULT 'staff'"),
+        ("note", "TEXT"),
+        ("verified_by", "INTEGER REFERENCES users(id)"),
+        ("verified_at", "TEXT"),
+        ("verify_note", "TEXT"),
+        ("receipt_no", "TEXT"),
+        ("verify_code", "TEXT"),
+        ("chain_hash", "TEXT"),
         ("fx_rate", "REAL"),
         ("fx_currency", "TEXT"),
         ("fx_amount", "REAL"),
@@ -415,7 +472,20 @@ OPEN_STATUSES = ("requested", "quoted", "confirmed", "in_progress", "on_hold")
 TERMINAL_STATUSES = ("closed", "cancelled")
 BILLABLE_STATUSES = ("completed", "closed")
 
-PAYMENT_METHODS = ("card", "bank_transfer", "cash", "invoice", "refund")
+PAYMENT_METHODS = ("card", "bank_transfer", "promptpay", "cash", "invoice", "refund")
+# What a customer may declare themselves. Anything a customer declares starts
+# as 'pending' and only counts once staff have matched it to the bank.
+CUSTOMER_PAYMENT_METHODS = ("bank_transfer", "promptpay", "card")
+PAYMENT_STATUSES = ("pending", "succeeded", "failed", "refunded")
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+# Deliberately narrow: never serve back something a browser might execute.
+ALLOWED_UPLOAD_TYPES = {
+    "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf",
+}
+LOGIN_ATTEMPT_LIMIT = int(os.environ.get("PORTAL_LOGIN_ATTEMPTS") or 8)
+LOGIN_ATTEMPT_WINDOW_MINUTES = int(os.environ.get("PORTAL_LOGIN_WINDOW") or 15)
+PAYMENT_WEBHOOK_SECRET = os.environ.get("PORTAL_PAYMENT_WEBHOOK_SECRET") or ""
 
 
 # --------------------------------------------------------------------------
@@ -942,6 +1012,99 @@ def utc_now():
 
 
 # --------------------------------------------------------------------------
+# Money you can check
+#
+# A customer saying "I paid" is a claim, not a fact: it is recorded as a
+# pending declaration with whatever evidence they upload, and only counts once
+# staff match it against the bank. Every payment then carries a receipt number,
+# a code anyone holding the receipt can check, and a hash chained to the
+# payment before it, so a row edited after the fact stops adding up.
+# --------------------------------------------------------------------------
+
+def payment_reference(order_id):
+    """What the customer should put in the transfer reference."""
+    return f"TCL-{int(order_id):05d}"
+
+
+def ledger_line(row):
+    """The facts of a payment that must never change once it is recorded."""
+    return "|".join(str(row[key] if row[key] is not None else "") for key in (
+        "id", "order_id", "amount", "currency", "method", "source", "recorded_by", "reference", "paid_at"))
+
+
+def chain_hash(previous_hash, row):
+    return hashlib.sha256(f"{previous_hash or ''}{ledger_line(row)}".encode()).hexdigest()
+
+
+def seal_payment(conn, payment_id):
+    """Chain a newly recorded payment to the one before it."""
+    previous = conn.execute(
+        "SELECT chain_hash FROM payments WHERE id < ? AND chain_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (payment_id,)).fetchone()
+    row = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    digest = chain_hash(previous["chain_hash"] if previous else "", row)
+    conn.execute("UPDATE payments SET chain_hash = ? WHERE id = ?", (digest, payment_id))
+    return digest
+
+
+def verify_ledger(conn, order_id=None):
+    """Recompute the chain and report the first row that doesn't match.
+
+    A break means a payment row was changed after it was written — which is
+    exactly the thing a ledger should be able to say out loud.
+    """
+    rows = conn.execute("SELECT * FROM payments WHERE chain_hash IS NOT NULL ORDER BY id").fetchall()
+    previous, broken = "", []
+    for row in rows:
+        expected = chain_hash(previous, row)
+        if expected != row["chain_hash"]:
+            broken.append(row["id"])
+        previous = row["chain_hash"]
+    if order_id is not None:
+        ours = {r["id"] for r in conn.execute("SELECT id FROM payments WHERE order_id = ?", (order_id,))}
+        broken = [pid for pid in broken if pid in ours]
+    return {"checked": len(rows), "intact": not broken, "broken": broken}
+
+
+def next_receipt_no(conn):
+    year = date.today().year
+    used = conn.execute("SELECT COUNT(*) AS n FROM payments WHERE receipt_no LIKE ?", (f"RCT-{year}-%",)).fetchone()["n"]
+    return f"RCT-{year}-{used + 1:04d}"
+
+
+def audit(conn, action, entity=None, entity_id=None, detail=None):
+    """Who did what, kept whether or not anyone is watching."""
+    actor = getattr(g, "current_user", None) if has_app_context() else None
+    try:
+        ip = request.headers.get("X-Forwarded-For", request.remote_addr) if has_app_context() else None
+    except RuntimeError:
+        ip = None
+    conn.execute(
+        """INSERT INTO audit_log (actor_id, actor_label, action, entity, entity_id, detail, ip)
+           VALUES (?,?,?,?,?,?,?)""",
+        (actor["sub"] if actor else None, actor["name"] if actor else "system",
+         action, entity, entity_id, detail, (ip or "")[:60]))
+
+
+def login_is_throttled(conn, email, ip):
+    """Slow down guessing without letting one person lock out a whole office:
+    a tight limit per account, a looser one per address."""
+    since = f"-{LOGIN_ATTEMPT_WINDOW_MINUTES} minutes"
+    by_email = conn.execute(
+        "SELECT COUNT(*) AS n FROM login_attempts WHERE ok = 0 AND email = ? AND created_at > datetime('now', ?)",
+        (email, since)).fetchone()["n"]
+    by_ip = conn.execute(
+        "SELECT COUNT(*) AS n FROM login_attempts WHERE ok = 0 AND ip = ? AND ip != '' AND created_at > datetime('now', ?)",
+        (ip, since)).fetchone()["n"]
+    return by_email >= LOGIN_ATTEMPT_LIMIT or by_ip >= LOGIN_ATTEMPT_LIMIT * 4
+
+
+def record_login_attempt(conn, email, ip, ok):
+    conn.execute("INSERT INTO login_attempts (email, ip, ok) VALUES (?,?,?)", (email, ip, 1 if ok else 0))
+    conn.execute("DELETE FROM login_attempts WHERE created_at < datetime('now', '-1 day')")
+
+
+# --------------------------------------------------------------------------
 # Errors — routes raise ApiError instead of threading (json, status) tuples
 # through every branch; the handler at the bottom turns it into JSON.
 # --------------------------------------------------------------------------
@@ -1067,27 +1230,27 @@ def table_sql(name, as_name=None):
     return f"CREATE TABLE {as_name or name} ({match.group(1)}\n)"
 
 
-def migrate_orders_table(conn):
-    """Widen the orders.service_type CHECK so multi-item 'package' orders fit.
+def rebuild_table(conn, name, marker):
+    """Rebuild a table whose CHECK constraint has to grow.
 
-    SQLite can't alter a CHECK constraint, so an older database gets the table
-    rebuilt around its existing rows. Runs once — after that the stored SQL
-    already mentions 'package' and this is a no-op.
+    SQLite can't alter a CHECK, so an older database gets the table rebuilt
+    around its existing rows. `marker` is a string the current definition
+    contains and the old one doesn't, so this runs once and is then a no-op.
     """
-    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='orders'").fetchone()
-    if not row or "'package'" in (row["sql"] or ""):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name = ?", (name,)).fetchone()
+    if not row or marker in (row["sql"] or ""):
         return False
-    old_columns = [r["name"] for r in conn.execute("PRAGMA table_info(orders)")]
-    new_columns = re.findall(r"^\s{4}(\w+)\s", table_sql("orders"), re.M)
+    old_columns = [r["name"] for r in conn.execute(f"PRAGMA table_info({name})")]
+    new_columns = re.findall(r"^\s{4}(\w+)\s", table_sql(name), re.M)
     shared = ", ".join(c for c in new_columns if c in old_columns)
     conn.commit()
     conn.execute("PRAGMA foreign_keys = off")
     conn.executescript(f"""
         BEGIN;
-        {table_sql("orders", "orders_migrated")};
-        INSERT INTO orders_migrated ({shared}) SELECT {shared} FROM orders;
-        DROP TABLE orders;
-        ALTER TABLE orders_migrated RENAME TO orders;
+        {table_sql(name, name + "_migrated")};
+        INSERT INTO {name}_migrated ({shared}) SELECT {shared} FROM {name};
+        DROP TABLE {name};
+        ALTER TABLE {name}_migrated RENAME TO {name};
         COMMIT;
     """)
     conn.execute("PRAGMA foreign_keys = on")
@@ -1109,7 +1272,8 @@ def ensure_schema(conn):
         for column, definition in columns:
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-    migrate_orders_table(conn)
+    rebuild_table(conn, "orders", "'package'")       # multi-item orders
+    rebuild_table(conn, "payments", "'pending'")      # payments awaiting verification
     sync_catalogue(conn)
     conn.commit()
 
@@ -1360,6 +1524,9 @@ def serialize_orders(conn, rows, user=None, with_items=False):
             WHERE status = 'succeeded' AND order_id IN ({marks}) GROUP BY order_id""", ids)}
     item_counts = {r["order_id"]: r["n"] for r in conn.execute(
         f"SELECT order_id, COUNT(*) AS n FROM order_items WHERE order_id IN ({marks}) GROUP BY order_id", ids)}
+    pending_paid = {r["order_id"]: r["pending"] for r in conn.execute(
+        f"""SELECT order_id, COALESCE(SUM(amount), 0) AS pending FROM payments
+            WHERE status = 'pending' AND order_id IN ({marks}) GROUP BY order_id""", ids)}
 
     people_ids = {r["customer_id"] for r in rows} | {r["assigned_staff_id"] for r in rows if r["assigned_staff_id"]}
     people = {}
@@ -1405,6 +1572,8 @@ def serialize_orders(conn, rows, user=None, with_items=False):
             "organization": orgs.get(row["org_id"]) if row["org_id"] else None,
             "message_count": message_counts.get(row["id"], 0),
             "item_count": item_counts.get(row["id"], 0),
+            "amount_pending": round(pending_paid.get(row["id"], 0) or 0, 2),
+            "payment_reference": payment_reference(row["id"]),
             "approx_thb": approx_thb(row["total_amount"], row["currency"], fx),
             "next_statuses": next_statuses(row["status"], user["role"] if user else "staff"),
         }
@@ -1628,6 +1797,12 @@ def order_staff_ids(conn, order_row):
 # --------------------------------------------------------------------------
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 64 * 1024
+
+
+@app.errorhandler(413)
+def too_large(e):
+    return jsonify({"error": f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"}), 413
 
 
 @app.teardown_appcontext
@@ -1675,12 +1850,27 @@ def login():
         raise ApiError("Email and password are required")
 
     conn = db()
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+    if login_is_throttled(conn, email, ip):
+        record_login_attempt(conn, email, ip, False)
+        audit(conn, "login.throttled", "user", None, email)
+        conn.commit()
+        raise ApiError(
+            f"Too many failed sign-ins. Wait {LOGIN_ATTEMPT_WINDOW_MINUTES} minutes and try again, "
+            "or ask an administrator to reset the password.", 429)
+
     user = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
     if not user or not verify_password(password, user["password_hash"], user["password_salt"]):
+        record_login_attempt(conn, email, ip, False)
+        conn.commit()
         raise ApiError("Incorrect email or password", 401)
     if not user["is_active"]:
+        record_login_attempt(conn, email, ip, False)
+        conn.commit()
         raise ApiError("This account has been deactivated", 403)
 
+    record_login_attempt(conn, email, ip, True)
+    conn.execute("DELETE FROM login_attempts WHERE email = ? AND ok = 0", (email,))
     conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?", (user["id"],))
     conn.commit()
     return jsonify({"token": generate_token(user),
@@ -1841,6 +2031,8 @@ def list_orders():
             clauses.append("o.vendor_id = ?"); params.append(int(vendor_id))
         if request.args.get("unbilled") == "1":
             clauses.append("o.invoice_id IS NULL")
+        if request.args.get("awaiting_payment_check") == "1":
+            clauses.append("EXISTS (SELECT 1 FROM payments p WHERE p.order_id = o.id AND p.status = 'pending')")
 
     status = request.args.get("status")
     if status == "open":
@@ -2141,6 +2333,9 @@ def update_catalogue_item(item_id):
         """UPDATE catalogue_items SET description = ?, unit_price = ?, notes = ?, is_active = ?,
                updated_at = datetime('now') WHERE id = ?""",
         (description, unit_price, clean_text(data.get("notes", row["notes"]), max_length=500), is_active, item_id))
+    if unit_price != row["unit_price"]:
+        audit(conn, "catalogue.repriced", "catalogue_item", item_id,
+              f"{row['code']}: {row['unit_price']} -> {unit_price} {row['currency']}")
     conn.commit()
     return jsonify(catalogue_to_json(conn.execute("SELECT * FROM catalogue_items WHERE id = ?", (item_id,)).fetchone()))
 
@@ -2388,18 +2583,24 @@ def list_payments(order_id):
     conn = db()
     load_visible_order(conn, order_id, g.current_user)
     rows = conn.execute(
-        """SELECT p.*, u.name AS recorded_by_name FROM payments p
-           LEFT JOIN users u ON u.id = p.recorded_by WHERE p.order_id = ? ORDER BY p.paid_at ASC, p.id ASC""",
+        """SELECT p.*, u.name AS recorded_by_name, v.name AS verified_by_name FROM payments p
+           LEFT JOIN users u ON u.id = p.recorded_by
+           LEFT JOIN users v ON v.id = p.verified_by
+           WHERE p.order_id = ? ORDER BY p.paid_at ASC, p.id ASC""",
         (order_id,)).fetchall()
-    return jsonify([dict(r) for r in rows])
+    return jsonify({"items": [payment_to_json(conn, r, g.current_user) for r in rows],
+                    "payment_reference": payment_reference(order_id),
+                    "ledger": verify_ledger(conn, order_id)})
 
 
-def record_payment_row(conn, order_row, amount, method, user_id, reference=None, local_amount=None):
-    """Store the payment together with the rate that applied the day it moved.
+def record_payment_row(conn, order_row, amount, method, user_id, reference=None, local_amount=None,
+                       status="succeeded", source="staff", note=None, verified_by=None):
+    """Write one payment row, sealed into the ledger.
 
-    local_amount is what actually landed in the bank: when staff give it, that
-    is the truth and the stored rate is derived from it, because a bank's rate
-    includes a spread no reference source knows about.
+    The rate that applied the day the money moved is stored with it, and
+    local_amount — what actually landed in the bank — wins over any reference
+    rate, because a bank's rate carries a spread no source knows about.
+    Returns the new payment's id.
     """
     fx_rate = fx_source = fx_as_of = fx_currency = None
     converted = None
@@ -2414,16 +2615,76 @@ def record_payment_row(conn, order_row, amount, method, user_id, reference=None,
         fx_rate = round(converted / amount, 6) if amount else fx_rate
         fx_source, fx_as_of = "bank", date.today().isoformat()
 
-    conn.execute(
-        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference,
+    receipt_no = next_receipt_no(conn) if status == "succeeded" else None
+    cur = conn.execute(
+        """INSERT INTO payments (order_id, amount, currency, method, status, source, recorded_by, reference,
+                                 note, verified_by, verified_at, receipt_no, verify_code,
                                  fx_rate, fx_currency, fx_amount, fx_source, fx_as_of)
-           VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?)""",
-        (order_row["id"], amount, order_row["currency"], method, user_id, reference or None,
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (order_row["id"], amount, order_row["currency"], method, status, source, user_id, reference or None,
+         note or None, verified_by, utc_now().strftime("%Y-%m-%d %H:%M:%S") if verified_by else None,
+         receipt_no, secrets.token_urlsafe(12) if status == "succeeded" else None,
          fx_rate, fx_currency, converted, fx_source, fx_as_of),
     )
-    status = refresh_payment_status(conn, order_row["id"])
+    payment_id = cur.lastrowid
+    seal_payment(conn, payment_id)
+    refresh_payment_status(conn, order_row["id"])
     conn.execute("UPDATE orders SET updated_at = datetime('now') WHERE id = ?", (order_row["id"],))
-    return status
+    audit(conn, f"payment.{status}", "payment", payment_id,
+          f"{fmt_money(amount, order_row['currency'])} on order #{order_row['id']} via {method} ({source})")
+    return payment_id
+
+
+def payment_to_json(conn, row, user):
+    data = {
+        "id": row["id"], "order_id": row["order_id"], "amount": row["amount"], "currency": row["currency"],
+        "method": row["method"], "status": row["status"], "source": row["source"],
+        "reference": row["reference"], "note": row["note"], "paid_at": row["paid_at"],
+        "receipt_no": row["receipt_no"], "verified_at": row["verified_at"], "verify_note": row["verify_note"],
+        "fx_rate": row["fx_rate"], "fx_currency": row["fx_currency"], "fx_amount": row["fx_amount"],
+        "fx_source": row["fx_source"], "fx_as_of": row["fx_as_of"],
+        "evidence": [attachment_to_json(a) for a in conn.execute(
+            "SELECT * FROM attachments WHERE payment_id = ? ORDER BY id", (row["id"],))],
+    }
+    if "recorded_by_name" in row.keys():
+        data["recorded_by_name"] = row["recorded_by_name"]
+    if "verified_by_name" in row.keys():
+        data["verified_by_name"] = row["verified_by_name"]
+    # The check code goes only to people entitled to the receipt.
+    if row["verify_code"] and (is_staff(user) or row["recorded_by"] == user["sub"]):
+        data["verify_code"] = row["verify_code"]
+    return data
+
+
+def attachment_to_json(row):
+    return {"id": row["id"], "filename": row["filename"], "content_type": row["content_type"],
+            "byte_size": row["byte_size"], "sha256": row["sha256"], "kind": row["kind"],
+            "created_at": row["created_at"], "url": f"/api/attachments/{row['id']}"}
+
+
+def store_attachment(conn, file_storage, user_id, order_id=None, payment_id=None, kind="document"):
+    """Keep the bytes and their SHA-256, so a slip can be shown to have not
+    changed since it was handed over."""
+    if not file_storage or not file_storage.filename:
+        raise ApiError("No file was uploaded")
+    content = file_storage.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    if not content:
+        raise ApiError("That file is empty")
+    content_type = (file_storage.mimetype or "").lower()
+    if content_type not in ALLOWED_UPLOAD_TYPES:
+        raise ApiError("Upload a photo of the slip (JPG, PNG or WEBP) or a PDF")
+    filename = clean_text(file_storage.filename, "File name", required=True, max_length=120)
+    digest = hashlib.sha256(content).hexdigest()
+    cur = conn.execute(
+        """INSERT INTO attachments (order_id, payment_id, kind, filename, content_type, byte_size,
+                                    sha256, content, uploaded_by)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (order_id, payment_id, kind, filename, content_type, len(content), digest,
+         sqlite3.Binary(content), user_id))
+    audit(conn, "attachment.upload", "attachment", cur.lastrowid, f"{filename} ({len(content)} bytes, {digest[:12]}…)")
+    return conn.execute("SELECT * FROM attachments WHERE id = ?", (cur.lastrowid,)).fetchone()
 
 
 @app.post("/api/orders/<int:order_id>/payments")
@@ -2444,12 +2705,17 @@ def record_payment(order_id):
     if method not in PAYMENT_METHODS:
         raise ApiError(f"method must be one of: {', '.join(PAYMENT_METHODS)}")
 
-    status = record_payment_row(conn, row, amount, method, user["sub"],
-                                clean_text(data.get("reference"), max_length=60),
-                                local_amount=data.get("local_amount"))
+    # Staff recording a payment are the verification: they have the statement
+    # in front of them, and their name goes on the record.
+    payment_id = record_payment_row(conn, row, amount, method, user["sub"],
+                                    clean_text(data.get("reference"), max_length=60),
+                                    local_amount=data.get("local_amount"),
+                                    note=clean_text(data.get("note"), max_length=500),
+                                    verified_by=user["sub"])
+    receipt = conn.execute("SELECT receipt_no FROM payments WHERE id = ?", (payment_id,)).fetchone()["receipt_no"]
     verb = "Refund of" if amount < 0 else "Payment of"
     notify(conn, order_customer_ids(conn, row), "payment",
-           f"{verb} {fmt_money(abs(amount), row['currency'])} recorded on order #{order_id} ({status.replace('_', ' ')})",
+           f"{verb} {fmt_money(abs(amount), row['currency'])} recorded on order #{order_id} — receipt {receipt}",
            order_id, exclude=user["sub"])
     conn.commit()
     return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
@@ -2458,8 +2724,13 @@ def record_payment(order_id):
 @app.post("/api/orders/<int:order_id>/pay")
 @require_auth
 def pay_order(order_id):
-    """Customer-side checkout. A real deployment would hand off to a gateway
-    and come back on a webhook; here the charge is simulated and recorded."""
+    """A customer telling us they have paid.
+
+    This is a claim, not a fact, so it lands as a pending declaration that
+    doesn't move the order's payment status. Staff match it against the bank
+    and verify it; only then does it count. Evidence (a transfer slip) is
+    uploaded to the returned payment id.
+    """
     data = body()
     user = g.current_user
     if is_staff(user):
@@ -2484,16 +2755,233 @@ def pay_order(order_id):
         raise ApiError("Enter an amount above zero")
     if amount > outstanding:
         raise ApiError(f"That's more than the {fmt_money(outstanding, row['currency'])} outstanding")
-    method = data.get("method", "card")
-    if method not in ("card", "bank_transfer"):
-        raise ApiError("Pick card or bank transfer")
+    method = data.get("method", "bank_transfer")
+    if method not in CUSTOMER_PAYMENT_METHODS:
+        raise ApiError(f"Pick one of: {', '.join(m.replace('_', ' ') for m in CUSTOMER_PAYMENT_METHODS)}")
 
-    status = record_payment_row(conn, row, amount, method, user["sub"], f"self-{secrets.token_hex(4)}")
+    already_declared = conn.execute(
+        "SELECT COALESCE(SUM(amount), 0) AS n FROM payments WHERE order_id = ? AND status = 'pending'",
+        (order_id,)).fetchone()["n"]
+    if round(already_declared + amount, 2) > outstanding + 0.01:
+        raise ApiError(
+            f"{fmt_money(already_declared, row['currency'])} is already declared and waiting to be checked — "
+            "that would take the total over what's owed")
+
+    payment_id = record_payment_row(
+        conn, row, amount, method, user["sub"],
+        reference=clean_text(data.get("reference"), max_length=60) or payment_reference(order_id),
+        note=clean_text(data.get("note"), max_length=500),
+        status="pending", source="customer")
     notify(conn, order_staff_ids(conn, row), "payment",
-           f"{user['name']} paid {fmt_money(amount, row['currency'])} on order #{order_id} ({status.replace('_', ' ')})",
+           f"{user['name']} says they've paid {fmt_money(amount, row['currency'])} on order #{order_id} — needs checking",
            order_id, exclude=user["sub"])
     conn.commit()
-    return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
+    payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    return jsonify({"order": row_to_order(conn, load_order(conn, order_id), user),
+                    "payment": payment_to_json(conn, payment, user),
+                    "payment_reference": payment_reference(order_id),
+                    "next_step": "Upload your transfer slip, then we'll check it against the bank and "
+                                 "send you a receipt."}), 201
+
+
+@app.post("/api/payments/<int:payment_id>/evidence")
+@require_auth
+def upload_payment_evidence(payment_id):
+    """Attach the transfer slip. The file's SHA-256 is stored with it, so it
+    can later be shown to be the same file that was handed over."""
+    conn = db()
+    payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    if not payment:
+        raise NotFound("Payment not found")
+    order = load_visible_order(conn, payment["order_id"], g.current_user)
+    if not is_staff(g.current_user) and payment["recorded_by"] != g.current_user["sub"]:
+        raise Forbidden("That payment isn't yours")
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              order_id=order["id"], payment_id=payment_id, kind="payment_slip")
+    if not is_staff(g.current_user):
+        notify(conn, order_staff_ids(conn, order), "payment",
+               f"Slip uploaded for the {fmt_money(payment['amount'], payment['currency'])} declared on "
+               f"order #{order['id']}", order["id"], exclude=g.current_user["sub"])
+    conn.commit()
+    return jsonify(attachment_to_json(stored)), 201
+
+
+@app.post("/api/payments/<int:payment_id>/verify")
+@require_auth
+@require_role(*STAFF_ROLES)
+def verify_payment(payment_id):
+    """Staff confirming a declared payment against the bank — or turning it
+    down with a reason the customer can see."""
+    data = body()
+    user = g.current_user
+    conn = db()
+    payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    if not payment:
+        raise NotFound("Payment not found")
+    if payment["status"] != "pending":
+        raise ApiError(f"That payment is already {payment['status']}")
+    order = load_order(conn, payment["order_id"])
+    note = clean_text(data.get("note"), max_length=500)
+    confirm = data.get("confirm", True)
+
+    if not confirm:
+        conn.execute(
+            """UPDATE payments SET status = 'failed', verified_by = ?, verified_at = datetime('now'),
+                   verify_note = ? WHERE id = ?""",
+            (user["sub"], note or "Not found on the bank statement", payment_id))
+        audit(conn, "payment.rejected", "payment", payment_id, note)
+        log_event(conn, order["id"], order["status"], user["sub"],
+                  f"Declared payment of {fmt_money(payment['amount'], payment['currency'])} not matched"
+                  + (f" — {note}" if note else ""), event="note")
+        notify(conn, order_customer_ids(conn, order), "payment",
+               f"We couldn't match the {fmt_money(payment['amount'], payment['currency'])} declared on "
+               f"order #{order['id']}: {note or 'not found on our statement'}", order["id"], exclude=user["sub"])
+        conn.commit()
+        return jsonify(payment_to_json(conn, conn.execute(
+            "SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone(), user))
+
+    local_amount = data.get("local_amount")
+    fx_updates = {}
+    if local_amount not in (None, ""):
+        converted = round(float(local_amount), 2)
+        fx_updates = {"fx_amount": converted, "fx_currency": LOCAL_CURRENCY, "fx_source": "bank",
+                      "fx_as_of": date.today().isoformat(),
+                      "fx_rate": round(converted / payment["amount"], 6) if payment["amount"] else None}
+    receipt_no = next_receipt_no(conn)
+    conn.execute(
+        """UPDATE payments SET status = 'succeeded', verified_by = ?, verified_at = datetime('now'),
+               verify_note = ?, receipt_no = ?, verify_code = ?,
+               fx_amount = COALESCE(?, fx_amount), fx_currency = COALESCE(?, fx_currency),
+               fx_source = COALESCE(?, fx_source), fx_as_of = COALESCE(?, fx_as_of),
+               fx_rate = COALESCE(?, fx_rate)
+           WHERE id = ?""",
+        (user["sub"], note or None, receipt_no, secrets.token_urlsafe(12),
+         fx_updates.get("fx_amount"), fx_updates.get("fx_currency"), fx_updates.get("fx_source"),
+         fx_updates.get("fx_as_of"), fx_updates.get("fx_rate"), payment_id))
+    refresh_payment_status(conn, order["id"])
+    audit(conn, "payment.verified", "payment", payment_id,
+          f"{fmt_money(payment['amount'], payment['currency'])} confirmed, receipt {receipt_no}")
+    log_event(conn, order["id"], order["status"], user["sub"],
+              f"Payment of {fmt_money(payment['amount'], payment['currency'])} confirmed — receipt {receipt_no}",
+              event="note")
+    notify(conn, order_customer_ids(conn, order), "payment",
+           f"Payment of {fmt_money(payment['amount'], payment['currency'])} on order #{order['id']} is confirmed — "
+           f"receipt {receipt_no}", order["id"], exclude=user["sub"])
+    conn.commit()
+    return jsonify(payment_to_json(conn, conn.execute(
+        "SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone(), user))
+
+
+@app.get("/api/attachments/<int:attachment_id>")
+@require_auth
+def get_attachment(attachment_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    if not row:
+        raise NotFound("File not found")
+    if row["order_id"]:
+        load_visible_order(conn, row["order_id"], g.current_user)
+    elif not is_staff(g.current_user) and row["uploaded_by"] != g.current_user["sub"]:
+        raise Forbidden("That file isn't yours")
+    response = Response(bytes(row["content"]), mimetype=row["content_type"])
+    # Never let an uploaded file be sniffed into something executable.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    disposition = "inline" if row["content_type"].startswith("image/") else "attachment"
+    response.headers["Content-Disposition"] = f'{disposition}; filename="{row["filename"]}"'
+    return response
+
+
+@app.get("/api/receipts/<code>")
+def check_receipt(code):
+    """Check a receipt without signing in: does this code belong to a payment
+    we actually took, and for how much? Nothing else is disclosed."""
+    conn = db()
+    row = conn.execute(
+        """SELECT p.*, o.id AS order_ref FROM payments p JOIN orders o ON o.id = p.order_id
+           WHERE p.verify_code = ? AND p.status = 'succeeded'""", (clean_text(code, max_length=64),)).fetchone()
+    if not row:
+        return jsonify({"valid": False,
+                        "message": "No payment matches that code. Check it with us before acting on the receipt."}), 404
+    return jsonify({
+        "valid": True, "receipt_no": row["receipt_no"], "order_id": row["order_ref"],
+        "amount": row["amount"], "currency": row["currency"], "method": row["method"],
+        "paid_at": row["paid_at"], "verified_at": row["verified_at"],
+        "issuer": "TransCOM Language Service",
+    })
+
+
+@app.get("/api/payments/ledger")
+@require_auth
+@require_role(*STAFF_ROLES)
+def payment_ledger():
+    """Recompute every payment's hash chain. A break means a row was edited
+    after it was written."""
+    return jsonify(verify_ledger(db()))
+
+
+@app.get("/api/audit")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_audit():
+    conn = db()
+    clauses, params = [], []
+    entity = request.args.get("entity")
+    if entity:
+        clauses.append("a.entity = ?"); params.append(entity)
+    order_id = request.args.get("order_id")
+    if order_id and order_id.isdigit():
+        clauses.append("""(a.entity = 'order' AND a.entity_id = ?
+                           OR a.entity = 'payment' AND a.entity_id IN (SELECT id FROM payments WHERE order_id = ?))""")
+        params.extend([int(order_id), int(order_id)])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    limit, offset = paging()
+    rows = conn.execute(
+        f"""SELECT a.*, u.name AS actor_name FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id
+            {where} ORDER BY a.id DESC LIMIT ? OFFSET ?""", params + [limit, offset]).fetchall()
+    return jsonify({"items": [dict(r) for r in rows]})
+
+
+@app.post("/api/webhooks/payments")
+def payment_webhook():
+    """Where a payment gateway or bank feed reports a settled transfer.
+
+    Disabled until PORTAL_PAYMENT_WEBHOOK_SECRET is set. The body must carry an
+    X-Signature header of HMAC-SHA256(secret, raw body), so only the provider
+    can post here. The payload names the order by its payment reference.
+    """
+    if not PAYMENT_WEBHOOK_SECRET:
+        raise NotFound("No payment webhook is configured")
+    raw = request.get_data()
+    signature = request.headers.get("X-Signature", "")
+    expected = hmac.new(PAYMENT_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.strip().lower(), expected):
+        raise Forbidden("Bad signature")
+
+    data = json.loads(raw or b"{}")
+    reference = str(data.get("reference") or "")
+    match = re.search(r"TCL-(\d+)", reference.upper())
+    if not match:
+        raise ApiError("No order reference in that payload")
+    order_id = int(match.group(1))
+    conn = db()
+    order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not order:
+        raise NotFound("That reference doesn't match an order")
+    amount = parse_money(data.get("amount"), "amount")
+    if data.get("currency") and str(data["currency"]).upper() != order["currency"]:
+        raise ApiError(f"That payment is in {data['currency']}, the order is in {order['currency']}")
+    external_id = clean_text(data.get("id") or data.get("transaction_id"), max_length=60)
+    if external_id and conn.execute("SELECT 1 FROM payments WHERE reference = ?", (external_id,)).fetchone():
+        return jsonify({"ok": True, "duplicate": True})  # providers retry; don't double-count
+
+    payment_id = record_payment_row(conn, order, amount, clean_text(data.get("method"), max_length=30) or "card",
+                                    None, reference=external_id or reference,
+                                    local_amount=data.get("local_amount"), source="gateway")
+    notify(conn, order_staff_ids(conn, order) | order_customer_ids(conn, order), "payment",
+           f"Gateway confirmed {fmt_money(amount, order['currency'])} on order #{order_id}", order_id)
+    conn.commit()
+    return jsonify({"ok": True, "payment_id": payment_id}), 201
 
 
 # --------------------------------------------------------------------------
@@ -2724,6 +3212,7 @@ def create_team_member():
          json.dumps(skills) if skills else None, actor["sub"]))
     notify(conn, [cur.lastrowid], "account",
            f"{actor['name']} created your {ROLE_LABELS.get(role, role)} account.")
+    audit(conn, "account.created", "user", cur.lastrowid, f"{email} as {role}")
     conn.commit()
     row = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
                           LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
@@ -2767,11 +3256,16 @@ def update_team_member(user_id):
         (name, role, is_active, clean_text(data.get("phone", row["phone"]), max_length=40) or None,
          clean_text(data.get("country", row["country"]), max_length=80) or None, skills_json, user_id))
 
+    if is_active != bool(row["is_active"]):
+        audit(conn, "account.deactivated" if not is_active else "account.reactivated", "user", user_id, row["email"])
+    if role != row["role"]:
+        audit(conn, "account.role_changed", "user", user_id, f"{row['role']} -> {role}")
     temporary = None
     if data.get("reset_password"):
         temporary = secrets.token_urlsafe(9)
         pw_hash, salt = hash_password(temporary)
         conn.execute("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?", (pw_hash, salt, user_id))
+        audit(conn, "account.password_reset", "user", user_id, row["email"])
     conn.commit()
     updated = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
                               LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
@@ -3053,6 +3547,13 @@ def stats():
     for bucket in by_service.values():
         bucket["revenue"] = round(bucket["revenue"], 2)
 
+    pending_payments = conn.execute(
+        """SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS amount FROM payments WHERE status = 'pending'"""
+    ).fetchone()
+    totals["payments_to_check"] = pending_payments["n"]
+    totals["payments_to_check_amount"] = round(pending_payments["amount"], 2)
+    ledger = verify_ledger(conn)
+
     invoices = {"open": 0, "sent": 0, "paid": 0, "overdue": 0, "outstanding": 0.0}
     for inv in conn.execute("SELECT * FROM invoices").fetchall():
         shown = invoice_display_status(inv, today)
@@ -3076,7 +3577,7 @@ def stats():
             ORDER BY (due_at IS NULL), due_at ASC, id ASC LIMIT 6""", [*OPEN_STATUSES, soon]).fetchall()
 
     return jsonify({"totals": totals, "by_status": by_status, "by_service": by_service,
-                    "invoices": invoices, "staff_load": staff_load,
+                    "invoices": invoices, "staff_load": staff_load, "ledger": ledger,
                     "recent_orders": serialize_orders(conn, recent, g.current_user),
                     "needs_attention": serialize_orders(conn, attention, g.current_user)})
 
@@ -3146,6 +3647,7 @@ def set_fx():
         raise ApiError("as_of must be a date like 2026-09-11")
     conn = db()
     store_fx_rate(conn, base, quote, as_of, rate, "manual")
+    audit(conn, "fx.manual", "exchange_rate", None, f"{base}/{quote} = {rate} on {as_of}")
     conn.commit()
     g.pop("fx", None)
     return jsonify(lookup_fx(conn, base, quote, allow_fetch=False))
@@ -3333,6 +3835,31 @@ async function api(path, options = {}) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
   return body;
+}
+
+async function apiUpload(path, file) {
+  const form = new FormData();
+  form.append("file", file);
+  const headers = {};
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;  // no Content-Type: the browser sets the boundary
+  const res = await fetch(path, { method: "POST", headers, body: form });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Upload failed (${res.status})`);
+  return body;
+}
+
+function formatBytes(size) {
+  if (!size) return "";
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  return size >= 1024 ? `${Math.round(size / 1024)} KB` : `${size} bytes`;
+}
+
+const PAYMENT_STATE_LABELS = { pending: "Awaiting check", succeeded: "Verified", failed: "Not matched", refunded: "Refunded" };
+function paymentStateBadge(status) {
+  const colours = { pending: "--st-quoted", succeeded: "--st-completed", failed: "--st-cancelled", refunded: "--st-closed" };
+  const key = colours[status] || "--st-requested";
+  return `<span class="badge" style="background:var(${key}-bg);color:var(${key}-ink)">${PAYMENT_STATE_LABELS[status] || esc(status)}</span>`;
 }
 
 async function requireAuth() {
@@ -4029,6 +4556,7 @@ STAFF_TEMPLATE = r'''<!doctype html>
       <button data-filter="me">Mine</button>
       <button data-filter="open">All open</button>
       <button data-filter="all">Everything</button>
+      <button data-filter="to_check">Payments to check</button>
     </div>
     <div class="toolbar">
       <input class="grow" id="search" type="search" placeholder="Search customer, organisation, order details or #id" />
@@ -4064,6 +4592,7 @@ STAFF_TEMPLATE = r'''<!doctype html>
       if (state.filter === "unassigned") params.set("assigned_to", "unassigned");
       if (state.filter === "me") params.set("assigned_to", "me");
       if (state.filter === "open" && !state.status) params.set("status", "open");
+      if (state.filter === "to_check") params.set("awaiting_payment_check", "1");
       if (state.status) params.set("status", state.status);
       if (state.service) params.set("service_type", state.service);
       if (state.q) params.set("q", state.q);
@@ -4142,6 +4671,7 @@ STAFF_TEMPLATE = r'''<!doctype html>
       const user = await requireAuth(); if (!user) return;
       if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
       renderTopbar(user, "/staff.html");
+      if (new URLSearchParams(window.location.search).get("awaiting_payment_check") === "1") selectTab("to_check");
       const types = await api("/api/meta/service-types");
       $("service-filter").innerHTML = `<option value="">All services</option>` +
         Object.entries(types).map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
@@ -4210,7 +4740,12 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
             <div class="stat-note">completed &amp; closed orders</div></div>
           <div class="stat"><div class="stat-label">Margin after vendors</div><div class="stat-value">${formatMoney(t.margin)}</div>
             <div class="stat-note">${formatMoney(t.vendor_cost)} vendor cost</div></div>
-          <div class="stat"><div class="stat-label">Collected</div><div class="stat-value">${formatMoney(t.collected)}</div></div>
+          <div class="stat"><div class="stat-label">Payments to check</div><div class="stat-value">${t.payments_to_check}</div>
+            <div class="stat-note">${t.payments_to_check ? `<a href="/staff.html?awaiting_payment_check=1">declared, not yet matched</a>` : "nothing waiting"}</div></div>
+          <div class="stat"><div class="stat-label">Collected</div><div class="stat-value">${formatMoney(t.collected)}</div>
+            <div class="stat-note">${data.ledger && data.ledger.intact
+              ? `ledger intact · ${data.ledger.checked} payment(s)`
+              : `<span style="color:var(--danger)">ledger broken: ${(data.ledger && data.ledger.broken || []).join(", ")}</span>`}</div></div>
           <div class="stat"><div class="stat-label">Outstanding</div><div class="stat-value">${formatMoney(t.outstanding)}</div>
             <div class="stat-note">${data.invoices.overdue} invoice(s) overdue</div></div>`;
 
@@ -4368,6 +4903,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
             <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}
               ${order.total_amount > 0 ? approxLabel(order.total_amount, order.currency, Catalogue.fx()) : ""}</div>
             ${order.amount_due > 0 ? `<div>Outstanding: ${formatMoney(order.amount_due, order.currency)}</div>` : ""}
+            ${order.amount_pending > 0 ? `<div class="muted">${formatMoney(order.amount_pending, order.currency)} declared, awaiting checking</div>` : ""}
             ${order.po_number ? `<div>PO: ${esc(order.po_number)}</div>` : ""}
             ${order.invoice_id ? `<div>Billed on <a href="/invoices.html">invoice #${order.invoice_id}</a></div>` : ""}
             ${order.vendor ? `<div>Vendor: ${esc(order.vendor.name)}</div>` : ""}</div>
@@ -4393,13 +4929,21 @@ ORDER_TEMPLATE = r'''<!doctype html>
         const payFx = approxLabel(order.amount_due, order.currency, Catalogue.fx());
         payBox = `<div class="subcard"><h3>Pay ${formatMoney(order.amount_due, order.currency)} ${payFx}</h3>
           ${payFx ? `<p class="muted" style="font-size:13px;margin-top:-4px;">${esc(fxSentence(Catalogue.fx()))} Your bank's own rate on the day will decide the exact THB figure.</p>` : ""}
-          <div class="grid-2">
-            <div><label for="pay-amount">Amount</label><input id="pay-amount" type="number" step="0.01" value="${order.amount_due}" /></div>
-            <div><label for="pay-method">Method</label><select id="pay-method">
-              <option value="card">Card</option><option value="bank_transfer">Bank transfer</option></select></div>
+          <div class="info-banner">Transfer to us quoting <strong>${esc(order.payment_reference)}</strong> as the reference,
+            then tell us below and upload the slip. We check it against the bank and send you a receipt — nothing is
+            marked paid until we have.</div>
+          ${order.amount_pending > 0 ? `<div class="muted" style="margin-bottom:8px;">${formatMoney(order.amount_pending, order.currency)} is already declared and waiting to be checked.</div>` : ""}
+          <div class="grid-3">
+            <div><label for="pay-amount">Amount you sent</label><input id="pay-amount" type="number" step="0.01" value="${order.amount_due}" /></div>
+            <div><label for="pay-method">How you sent it</label><select id="pay-method">
+              <option value="bank_transfer">Bank transfer</option><option value="promptpay">PromptPay</option>
+              <option value="card">Card</option></select></div>
+            <div><label for="pay-ref">Bank reference</label><input id="pay-ref" type="text" value="${esc(order.payment_reference)}" /></div>
           </div>
-          <div class="actions"><button class="primary small" id="pay-btn">Pay now</button></div>
-          <p class="muted" style="font-size:13px;">Demo checkout — no real charge is made.</p></div>`;
+          <label for="pay-slip">Transfer slip <span class="muted">(photo or PDF, up to 5 MB)</span></label>
+          <input id="pay-slip" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" />
+          <div class="actions"><button class="primary small" id="pay-btn">I've paid this</button></div>
+          <p class="muted" style="font-size:13px;">We keep a checksum of the slip, so it can always be shown to be the file you sent.</p></div>`;
       } else if (order.amount_due > 0 && invoiceBilled) {
         payBox = `<div class="info-banner">This order is billed to ${esc(order.organization.name)} on the monthly invoice — nothing to pay here.</div>`;
       }
@@ -4409,9 +4953,16 @@ ORDER_TEMPLATE = r'''<!doctype html>
       $("customer-actions-body").innerHTML = body || "";
       const payBtn = $("pay-btn");
       if (payBtn) payBtn.addEventListener("click", () => guard("customer-error", async () => {
-        const updated = await api(`/api/orders/${orderId}/pay`, { method: "POST", body: JSON.stringify({
-          amount: Number($("pay-amount").value), method: $("pay-method").value }) });
-        renderOrder(updated); await Promise.all([loadPayments(), loadHistory()]);
+        payBtn.disabled = true;
+        try {
+          const result = await api(`/api/orders/${orderId}/pay`, { method: "POST", body: JSON.stringify({
+            amount: Number($("pay-amount").value), method: $("pay-method").value,
+            reference: $("pay-ref").value }) });
+          const slip = $("pay-slip").files[0];
+          if (slip) await apiUpload(`/api/payments/${result.payment.id}/evidence`, slip);
+          renderOrder(result.order);
+          await Promise.all([loadPayments(), loadHistory()]);
+        } finally { payBtn.disabled = false; }
       }));
     }
 
@@ -4599,20 +5150,61 @@ ORDER_TEMPLATE = r'''<!doctype html>
     }
 
     async function loadPayments() {
-      const payments = await api(`/api/orders/${orderId}/payments`);
-      if (!payments) return;
-      $("payments-list").innerHTML = payments.length === 0
-        ? `<div class="muted">No payments recorded yet.</div>`
-        : `<table class="data"><thead><tr><th>Method</th><th>Reference</th><th>When</th>
-             <th class="num">Amount</th><th class="num">Converted</th></tr></thead><tbody>` +
-          payments.map((p) => `<tr>
-            <td>${fieldLabel(p.method)}</td>
-            <td class="muted">${esc(p.reference || "")}${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}</td>
-            <td class="muted nowrap">${formatDate(p.paid_at)}</td>
+      const data = await api(`/api/orders/${orderId}/payments`);
+      if (!data) return;
+      const staffView = isStaff(currentUser);
+      const ledger = data.ledger || {};
+      const ledgerNote = ledger.checked
+        ? (ledger.intact
+            ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ledger intact</span>
+               <span class="muted" style="font-size:12.5px;"> ${ledger.checked} payment(s) hash-chained; nothing has been altered after the fact.</span>`
+            : `<span class="badge" style="background:var(--st-cancelled-bg);color:var(--st-cancelled-ink)">Ledger broken</span>
+               <span class="muted" style="font-size:12.5px;"> payment(s) ${ledger.broken.join(", ")} no longer match their hash — someone changed a row after it was written.</span>`)
+        : "";
+      $("payments-list").innerHTML = (data.items.length === 0
+        ? `<div class="muted">No payments recorded yet. Reference for transfers: <strong>${esc(data.payment_reference)}</strong></div>`
+        : `<table class="data"><thead><tr><th>Method</th><th>Reference &amp; evidence</th><th>When</th>
+             <th class="num">Amount</th><th class="num">Converted</th><th>State</th>${staffView ? "<th></th>" : ""}</tr></thead><tbody>` +
+          data.items.map((p) => `<tr>
+            <td>${fieldLabel(p.method)}<div class="muted" style="font-size:12.5px;">${esc(p.source === "customer" ? "declared by customer" : (p.source === "gateway" ? "gateway" : "recorded by staff"))}</div></td>
+            <td class="muted">${esc(p.reference || "")}
+              ${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}
+              ${p.evidence.map((f) => `<div><a href="${f.url}" target="_blank" rel="noopener">${esc(f.filename)}</a>
+                 <span style="font-size:12px;">${formatBytes(f.byte_size)} · sha256 ${esc(f.sha256.slice(0, 12))}…</span></div>`).join("")}
+              ${p.receipt_no ? `<div>Receipt <strong>${esc(p.receipt_no)}</strong>${p.verify_code ? ` · <a href="/verify.html?code=${encodeURIComponent(p.verify_code)}" target="_blank" rel="noopener">check</a>` : ""}</div>` : ""}
+              ${p.verify_note ? `<div>${esc(p.verify_note)}</div>` : ""}</td>
+            <td class="muted nowrap">${formatDate(p.paid_at)}
+              ${p.verified_at ? `<div style="font-size:12px;">checked ${formatDate(p.verified_at)}${p.verified_by_name ? ` by ${esc(p.verified_by_name)}` : ""}</div>` : ""}</td>
             <td class="num" style="${p.amount < 0 ? "color:var(--danger)" : ""}">${formatMoney(p.amount, p.currency)}</td>
             <td class="num muted">${p.fx_amount ? `${formatMoney(p.fx_amount, p.fx_currency)}
               <div style="font-size:12px;">at ${Number(p.fx_rate).toFixed(4)}${p.fx_source ? ` · ${esc(p.fx_source === "bank" ? "bank" : p.fx_source)}` : ""}${p.fx_as_of ? ` · ${formatDate(p.fx_as_of)}` : ""}</div>` : "&mdash;"}</td>
-          </tr>`).join("") + `</tbody></table>`;
+            <td>${paymentStateBadge(p.status)}</td>
+            ${staffView ? `<td class="num nowrap">${p.status === "pending"
+              ? `<button class="small primary" onclick="verifyPayment(${p.id}, true)">Confirm</button>
+                 <button class="small danger" onclick="verifyPayment(${p.id}, false)">Reject</button>`
+              : ""}</td>` : ""}
+          </tr>`).join("") + `</tbody></table>`) +
+        `<div style="margin-top:10px;">${ledgerNote}</div>` +
+        `<div class="muted" style="font-size:12.5px;margin-top:6px;">Transfer reference for this order: <strong>${esc(data.payment_reference)}</strong></div>`;
+    }
+
+    async function verifyPayment(paymentId, confirm) {
+      const note = window.prompt(confirm
+        ? "Anything to note against this payment? (optional — e.g. which statement line it matched)"
+        : "Why can't this payment be matched? The customer will see this.", confirm ? "" : "Not found on our bank statement");
+      if (note === null) return;
+      let localAmount = null;
+      if (confirm && currentOrder && currentOrder.currency !== "THB") {
+        const answer = window.prompt("How much landed in THB? Leave blank to convert at today's rate.", "");
+        if (answer) localAmount = Number(answer);
+      }
+      try {
+        await api(`/api/payments/${paymentId}/verify`, { method: "POST",
+          body: JSON.stringify({ confirm, note, local_amount: localAmount }) });
+        const order = await api(`/api/orders/${orderId}`);
+        renderOrder(order);
+        await Promise.all([loadPayments(), loadHistory()]);
+      } catch (e) { showError("payment-error", e.message); }
     }
 
     async function loadHistory() {
@@ -5221,6 +5813,57 @@ TEAM_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+VERIFY_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="login-shell">
+    <div class="card login-card" style="width:460px;">
+      <h1>Check a receipt</h1>
+      <p class="muted" style="margin-top:-8px;">Paste the code from a TransCOM receipt to confirm it is ours and
+        that the payment was actually taken. No sign-in needed.</p>
+      <label for="code">Receipt code</label>
+      <input id="code" type="text" placeholder="e.g. 7Qk2mZ0pXn4A" />
+      <div class="actions"><button class="primary" id="check-btn">Check it</button></div>
+      <div id="result" style="margin-top:16px;"></div>
+      <p class="hint">If a receipt doesn't check out here, don't act on it — contact us first.</p>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    async function check() {
+      const code = $("code").value.trim();
+      const box = $("result");
+      if (!code) { box.innerHTML = `<div class="error-banner">Paste the code from the receipt first.</div>`; return; }
+      box.innerHTML = `<div class="muted">Checking&hellip;</div>`;
+      try {
+        const res = await fetch(`/api/receipts/${encodeURIComponent(code)}`);
+        const data = await res.json();
+        if (!res.ok || !data.valid) {
+          box.innerHTML = `<div class="error-banner">${esc(data.message || "No payment matches that code.")}</div>`;
+          return;
+        }
+        box.innerHTML = `<div class="card" style="background:var(--accent-soft);border-color:#CFE0D8;">
+          <h2 style="margin-bottom:8px;">Receipt ${esc(data.receipt_no)} is genuine</h2>
+          <div><strong>${formatMoney(data.amount, data.currency)}</strong> received against order #${data.order_id}</div>
+          <div class="muted">${fieldLabel(data.method)} &middot; paid ${formatDate(data.paid_at)} &middot;
+            confirmed ${formatDate(data.verified_at)}</div>
+          <div class="muted" style="margin-top:6px;">Issued by ${esc(data.issuer)}</div>
+        </div>`;
+      } catch (e) {
+        box.innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
+      }
+    }
+    $("check-btn").addEventListener("click", check);
+    $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") check(); });
+    (() => {
+      const code = new URLSearchParams(window.location.search).get("code");
+      if (code) { $("code").value = code; check(); }
+    })();
+  </script>
+</body></html>'''
+
+
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -5301,6 +5944,7 @@ PAGES = {
     "/account.html": render_page(ACCOUNT_TEMPLATE),
     "/catalogue.html": render_page(CATALOGUE_TEMPLATE),
     "/team.html": render_page(TEAM_TEMPLATE),
+    "/verify.html": render_page(VERIFY_TEMPLATE),
 }
 
 
@@ -5344,6 +5988,7 @@ def not_found(e):
 
 def run_selftest():
     global DB_PATH, PBKDF2_ITERATIONS
+    import io
     import shutil
     import tempfile
 
@@ -5491,16 +6136,107 @@ def run_selftest():
         status, data = call("POST", f"/api/orders/{order_id}/status", customer_token, {"status": "confirmed"})
         check("customer accepts the quote", status == 200 and data["status"] == "confirmed", data)
 
-        # --- money ------------------------------------------------------------
+        # --- money: a customer's word is a claim until staff check it ----------
         status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 99999})
         check("overpaying is refused", status == 400, status)
-        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 400})
-        check("a part payment lands", status == 201 and data["payment_status"] == "partially_paid", data)
-        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {})
-        check("paying the balance settles the order",
+
+        status, declared = call("POST", f"/api/orders/{order_id}/pay", customer_token,
+                                {"amount": 400, "method": "bank_transfer"})
+        check("a customer can declare a payment", status == 201 and declared["payment"]["status"] == "pending", declared)
+        check("and is told the reference to quote",
+              declared["payment_reference"] == f"TCL-{order_id:05d}", declared.get("payment_reference"))
+        declared_id = declared["payment"]["id"]
+        check("declaring doesn't mark the order paid",
+              declared["order"]["payment_status"] == "unpaid" and declared["order"]["amount_pending"] == 400,
+              declared["order"])
+
+        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 2400})
+        check("a customer can't declare more than is owed", status == 400, data)
+
+        # evidence: the slip, and a checksum of it
+        slip = io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"pretend-transfer-slip")
+        response = client.post(f"/api/payments/{declared_id}/evidence",
+                               data={"file": (slip, "slip.png")},
+                               headers={"Authorization": f"Bearer {customer_token}"},
+                               content_type="multipart/form-data")
+        evidence = response.get_json() or {}
+        check("a slip can be attached to the declaration",
+              response.status_code == 201 and len(evidence.get("sha256", "")) == 64, evidence)
+        bad = io.BytesIO(b"<script>alert(1)</script>")
+        response = client.post(f"/api/payments/{declared_id}/evidence",
+                               data={"file": (bad, "evil.html")},
+                               headers={"Authorization": f"Bearer {customer_token}"},
+                               content_type="multipart/form-data")
+        check("anything a browser could run is refused", response.status_code == 400, response.status_code)
+
+        response = client.get(evidence["url"], headers={"Authorization": f"Bearer {customer_token}"})
+        check("the owner can read their own slip back",
+              response.status_code == 200 and response.headers.get("X-Content-Type-Options") == "nosniff",
+              response.status_code)
+        response = client.get(evidence["url"], headers={"Authorization": f"Bearer {new_token}"})
+        check("but nobody else can", response.status_code == 403, response.status_code)
+
+        status, data = call("POST", f"/api/payments/{declared_id}/verify", customer_token, {"confirm": True})
+        check("customers can't verify their own payment", status == 403, status)
+
+        status, verified = call("POST", f"/api/payments/{declared_id}/verify", staff_token,
+                                {"confirm": True, "note": "Matched line 18 on the statement"})
+        check("staff confirming it makes it count",
+              status == 200 and verified["status"] == "succeeded" and verified["receipt_no"].startswith("RCT-"),
+              verified)
+        status, data = call("GET", f"/api/orders/{order_id}", customer_token)
+        check("and the order moves to partially paid",
+              data["payment_status"] == "partially_paid" and data["amount_pending"] == 0, data)
+
+        status, data = call("POST", f"/api/payments/{declared_id}/verify", staff_token, {"confirm": True})
+        check("a payment can't be verified twice", status == 400, data)
+
+        # a receipt anyone holding it can check, without signing in
+        code = verified["verify_code"]
+        response = client.get(f"/api/receipts/{code}")
+        receipt = response.get_json()
+        check("a receipt can be checked without an account",
+              response.status_code == 200 and receipt["valid"] and receipt["amount"] == 400
+              and receipt["receipt_no"] == verified["receipt_no"], receipt)
+        response = client.get("/api/receipts/not-a-real-code")
+        check("a made-up receipt code doesn't check out",
+              response.status_code == 404 and response.get_json()["valid"] is False, response.status_code)
+
+        # a declaration that never arrived
+        status, ghost = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 100})
+        status, rejected = call("POST", f"/api/payments/{ghost['payment']['id']}/verify", staff_token,
+                                {"confirm": False, "note": "Nothing arrived from that account"})
+        check("a payment we can't find is turned down with a reason",
+              rejected["status"] == "failed" and "Nothing arrived" in rejected["verify_note"], rejected)
+        status, data = call("GET", f"/api/orders/{order_id}", customer_token)
+        check("a rejected declaration doesn't count", data["payment_status"] == "partially_paid", data)
+
+        # staff settle the rest themselves
+        status, data = call("POST", f"/api/orders/{order_id}/payments", staff_token,
+                            {"amount": 2000, "method": "bank_transfer", "reference": "TT-55012"})
+        check("staff recording the balance settles the order",
               status == 201 and data["payment_status"] == "paid" and data["amount_due"] == 0, data)
         status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 100})
         check("a settled order refuses more money", status == 400, status)
+
+        # the ledger notices a row edited after the fact
+        status, payments = call("GET", f"/api/orders/{order_id}/payments", staff_token)
+        check("every payment is hash-chained",
+              payments["ledger"]["intact"] and payments["ledger"]["checked"] >= 3, payments["ledger"])
+        tamper = connect_db()
+        tamper.execute("UPDATE payments SET amount = amount * 10 WHERE id = ?", (declared_id,))
+        tamper.commit()
+        tamper.close()
+        status, payments = call("GET", f"/api/orders/{order_id}/payments", staff_token)
+        check("editing a payment behind the app's back is detected",
+              payments["ledger"]["intact"] is False and declared_id in payments["ledger"]["broken"],
+              payments["ledger"])
+        tamper = connect_db()
+        tamper.execute("UPDATE payments SET amount = amount / 10 WHERE id = ?", (declared_id,))
+        tamper.commit()
+        tamper.close()
+        status, payments = call("GET", f"/api/orders/{order_id}/payments", staff_token)
+        check("and putting it back makes it add up again", payments["ledger"]["intact"], payments["ledger"])
 
         status, data = call("GET", f"/api/orders/{order_id}", customer_token)
         check("customers never see vendor cost", "vendor_cost" not in data, list(data))
@@ -5880,7 +6616,7 @@ def run_selftest():
             status, _ = call("POST", f"/api/orders/{usd_order_id}/payments", staff_token,
                              {"amount": 100, "method": "bank_transfer"})
             status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
-            recorded = payments[0]
+            recorded = payments["items"][0]
             check("a payment stores the rate that applied",
                   round(recorded["fx_rate"], 4) == 32.4567 and recorded["fx_amount"] == 3245.67
                   and recorded["fx_currency"] == "THB", recorded)
@@ -5892,7 +6628,7 @@ def run_selftest():
             status, _ = call("POST", f"/api/orders/{usd_order_id}/payments", staff_token,
                              {"amount": 70, "method": "bank_transfer", "local_amount": 2226.00})
             status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
-            banked = payments[-1]
+            banked = payments["items"][-1]
             check("staff can record what the bank actually credited",
                   banked["fx_amount"] == 2226.00 and banked["fx_source"] == "bank"
                   and round(banked["fx_rate"], 4) == 31.8, banked)
@@ -5924,7 +6660,8 @@ def run_selftest():
                   round(reread["fx_rate"], 4) == 32.4567 and reread["approx_local"] == invoice["approx_local"],
                   reread)
             status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
-            check("nor a payment already recorded", round(payments[0]["fx_rate"], 4) == 32.4567, payments[0])
+            check("nor a payment already recorded",
+                  round(payments["items"][0]["fx_rate"], 4) == 32.4567, payments["items"][0])
 
             status, data = call("GET", "/api/orders/" + str(usd_order_id), customer_token)
             check("today's figures do follow the new rate",
@@ -5960,6 +6697,51 @@ def run_selftest():
         status, fx = call("GET", "/api/fx?date=2026-02-20", staff_token)
         check("an unreachable source falls back to the last known rate",
               fx["stale"] is True and fx["as_of"] == "2026-01-05", fx)
+
+        # --- a gateway reporting a settled transfer --------------------------------
+        globals()["PAYMENT_WEBHOOK_SECRET"] = "test-webhook-secret"
+        payload = json.dumps({"id": "omise_tx_991", "reference": f"TCL-{order_id:05d}",
+                              "amount": 250, "currency": "THB", "method": "card"}).encode()
+        signature = hmac.new(b"test-webhook-secret", payload, hashlib.sha256).hexdigest()
+        response = client.post("/api/webhooks/payments", data=payload,
+                               headers={"X-Signature": signature, "Content-Type": "application/json"})
+        check("a signed gateway callback is taken", response.status_code == 201, response.get_json())
+        response = client.post("/api/webhooks/payments", data=payload,
+                               headers={"X-Signature": signature, "Content-Type": "application/json"})
+        check("and a repeat of it isn't double-counted",
+              response.status_code == 200 and response.get_json().get("duplicate") is True, response.get_json())
+        response = client.post("/api/webhooks/payments", data=payload,
+                               headers={"X-Signature": "deadbeef", "Content-Type": "application/json"})
+        check("an unsigned callback is refused", response.status_code == 403, response.status_code)
+        globals()["PAYMENT_WEBHOOK_SECRET"] = ""
+        response = client.post("/api/webhooks/payments", data=payload,
+                               headers={"X-Signature": signature, "Content-Type": "application/json"})
+        check("with no secret set there's no webhook at all", response.status_code == 404, response.status_code)
+
+        # --- guessing at passwords ---------------------------------------------------
+        for _ in range(LOGIN_ATTEMPT_LIMIT):
+            call("POST", "/api/auth/login", payload={"email": "somchai@example.com", "password": "nope"})
+        status, data = call("POST", "/api/auth/login",
+                            payload={"email": "somchai@example.com", "password": "password123"})
+        check("repeated wrong passwords lock the account for a while",
+              status == 429 and "Too many" in data.get("error", ""), data)
+        status, _ = call("POST", "/api/auth/login", payload={"email": "ploy@portal.local", "password": "staff123"})
+        check("other people can still sign in", status == 200, status)
+        cleanup = connect_db()
+        cleanup.execute("DELETE FROM login_attempts")
+        cleanup.commit()
+        cleanup.close()
+        status, _ = call("POST", "/api/auth/login",
+                         payload={"email": "somchai@example.com", "password": "password123"})
+        check("and the block lifts", status == 200, status)
+
+        # --- the audit trail ----------------------------------------------------------
+        status, data = call("GET", "/api/audit", staff_token)
+        actions = {row["action"] for row in data["items"]}
+        check("payments, accounts and prices are all audited",
+              {"payment.verified", "payment.rejected", "account.created"} <= actions, sorted(actions))
+        status, _ = call("GET", "/api/audit", customer_token)
+        check("customers can't read the audit trail", status == 403, status)
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
