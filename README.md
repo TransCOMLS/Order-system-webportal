@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (262 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (264 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -158,7 +158,12 @@ frontend and test suite in one file, in that order. The sections are:
 | Self-test | `--selftest`, the end-to-end suite |
 
 `ensure_schema()` runs on every start: new tables and columns are added to an
-existing `portal.db` in place, so upgrading doesn't mean `--reset`.
+existing `portal.db` in place, tables whose CHECK constraints had to grow are
+rebuilt around their rows, indexes are created last (so they never reference a
+column the database hasn't gained yet), and payments written before the ledger
+existed are brought into the hash chain. Upgrading never means `--reset` — the
+database from the first version of this file opens in the current one with its
+orders, users and payments intact.
 
 Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
@@ -240,7 +245,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 262 checks: signup for both account types (and that signup
+database and runs 264 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

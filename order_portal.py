@@ -380,7 +380,12 @@ CREATE TABLE IF NOT EXISTS login_attempts (
     ok          INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+"""
 
+# Indexes live apart from the tables because they have to be created after any
+# column additions and table rebuilds below — an index on a column an older
+# database hasn't gained yet would fail on startup.
+SCHEMA_INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -958,7 +963,8 @@ def approx_thb(amount, currency, fx=None):
     return convert_amount(amount, fx["rate"])
 
 
-def fieldLabel_py(name):
+def humanise(name):
+    """field_name -> 'Field name', for text we compose server-side."""
     return str(name or "").replace("_", " ").capitalize()
 
 
@@ -1368,7 +1374,7 @@ def rebuild_table(conn, name, marker):
         COMMIT;
     """)
     conn.execute("PRAGMA foreign_keys = on")
-    conn.executescript(SCHEMA_SQL)  # the indexes went with the old table
+    conn.executescript(SCHEMA_INDEXES_SQL)  # the indexes went with the old table
     return True
 
 
@@ -1388,8 +1394,23 @@ def ensure_schema(conn):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     rebuild_table(conn, "orders", "'package'")       # multi-item orders
     rebuild_table(conn, "payments", "'pending'")      # payments awaiting verification
+    conn.executescript(SCHEMA_INDEXES_SQL)
     sync_catalogue(conn)
+    seal_unsealed_payments(conn)
     conn.commit()
+
+
+def seal_unsealed_payments(conn):
+    """Bring payments written before the ledger existed into the chain.
+
+    This can only attest to them from here on — it cannot say anything about
+    what happened to them before the upgrade — but it means the chain covers
+    every row from now on rather than starting at the next payment.
+    """
+    pending = conn.execute("SELECT id FROM payments WHERE chain_hash IS NULL ORDER BY id").fetchall()
+    for row in pending:
+        seal_payment(conn, row["id"])
+    return len(pending)
 
 
 def db_is_empty(conn):
@@ -4405,7 +4426,7 @@ def vendor_request(order_id):
         lines.append(f"Party: {attributes['group_name']}")
     lines.append("")
     for item in items:
-        detail = " · ".join(f"{fieldLabel_py(k)}: {v}" for k, v in item["details"].items())
+        detail = " · ".join(f"{humanise(k)}: {v}" for k, v in item["details"].items())
         lines.append(f"{item['code'] or ''} {item['description']}".strip())
         lines.append(f"  {item['calculation'].split(' x ', 1)[-1] if ' x ' in item['calculation'] else ''}".rstrip())
         if detail:
@@ -8735,6 +8756,25 @@ def run_selftest():
               conn.execute("SELECT COUNT(*) AS n FROM orders WHERE service_type = 'package'").fetchone()["n"] == 1)
         check("the price list is seeded into it",
               conn.execute("SELECT COUNT(*) AS n FROM catalogue_items").fetchone()["n"] == len(CATALOGUE_SEED))
+        # the same rebuild, for the payments table's status CHECK
+        conn.executescript("""
+            CREATE TABLE payments_old (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+                amount REAL NOT NULL, currency TEXT NOT NULL DEFAULT 'THB', method TEXT NOT NULL DEFAULT 'card',
+                status TEXT NOT NULL DEFAULT 'succeeded' CHECK (status IN ('succeeded','failed','refunded')),
+                paid_at TEXT NOT NULL DEFAULT (datetime('now')));
+            DROP TABLE payments;
+            ALTER TABLE payments_old RENAME TO payments;
+            INSERT INTO payments (id, order_id, amount, method, status) VALUES (3, 7, 999, 'cash', 'succeeded');
+        """)
+        conn.commit()
+        ensure_schema(conn)
+        kept_payment = conn.execute("SELECT * FROM payments WHERE id = 3").fetchone()
+        check("an older payments table keeps its rows through the rebuild",
+              kept_payment and kept_payment["amount"] == 999, dict(kept_payment) if kept_payment else None)
+        conn.execute("INSERT INTO payments (order_id, amount, status) VALUES (7, 10, 'pending')")
+        check("and can then hold a payment awaiting verification",
+              conn.execute("SELECT COUNT(*) AS n FROM payments WHERE status = 'pending'").fetchone()["n"] == 1)
+
         check("its indexes survive the rebuild",
               {r["name"] for r in conn.execute("PRAGMA index_list(orders)")} >= {"idx_orders_status"},
               {r["name"] for r in conn.execute("PRAGMA index_list(orders)")})
@@ -8755,7 +8795,26 @@ def run_selftest():
 # Entry point
 # --------------------------------------------------------------------------
 
+USAGE = """Order Portal — TransCOM Language Service
+
+  python3 order_portal.py                 serve on http://127.0.0.1:5000
+  python3 order_portal.py --reset         wipe and reseed the demo data first
+  python3 order_portal.py --selftest      run the end-to-end test suite and exit
+  python3 order_portal.py --port 8080     serve on another port
+  python3 order_portal.py --host 0.0.0.0  listen on every interface
+  python3 order_portal.py --no-debug      no reloader or debugger
+  python3 order_portal.py --no-fx         don't fetch exchange rates in the background
+  python3 order_portal.py --no-email      don't start the mail sender
+
+Settings come from the environment — PORTAL_SECRET_KEY, PORTAL_DB,
+PORTAL_FX_PROVIDER, PORTAL_SMTP_HOST and the rest are listed in README.md.
+"""
+
+
 def parse_args(argv):
+    if "--help" in argv or "-h" in argv:
+        print(USAGE)
+        raise SystemExit(0)
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
