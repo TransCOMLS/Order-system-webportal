@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS status_history (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id    INTEGER NOT NULL REFERENCES orders(id),
     status      TEXT NOT NULL,
+    event       TEXT NOT NULL DEFAULT 'status' CHECK (event IN ('status','note')),
     changed_by  INTEGER REFERENCES users(id),
     note        TEXT,
     changed_at  TEXT NOT NULL DEFAULT (datetime('now'))
@@ -230,6 +231,9 @@ COLUMN_ADDITIONS = {
     "payments": [
         ("recorded_by", "INTEGER REFERENCES users(id)"),
         ("reference", "TEXT"),
+    ],
+    "status_history": [
+        ("event", "TEXT NOT NULL DEFAULT 'status'"),
     ],
 }
 
@@ -1143,8 +1147,7 @@ def create_order():
     )
     order_id = cur.lastrowid
     conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)", (order_id, json.dumps(attributes)))
-    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'requested', ?, ?)",
-                 (order_id, user["sub"], "Order submitted"))
+    log_event(conn, order_id, "requested", user["sub"], "Order submitted")
     notify(conn, staff_user_ids(conn), "new_order",
            f"New {service_label(service_type).lower()} request — order #{order_id}", order_id, exclude=user["sub"])
     if is_staff(user):
@@ -1210,17 +1213,24 @@ def update_order(order_id):
     if assigned_staff_id != row["assigned_staff_id"]:
         staff = conn.execute("SELECT name FROM users WHERE id = ?", (assigned_staff_id,)).fetchone() if assigned_staff_id else None
         note = f"Reassigned to {staff['name']}" if staff else "Unassigned"
-        conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-                     (order_id, row["status"], user["sub"], note))
+        log_event(conn, order_id, row["status"], user["sub"], note, event="note")
         if assigned_staff_id:
             notify(conn, [assigned_staff_id], "assignment", f"Order #{order_id} was assigned to you",
                    order_id, exclude=user["sub"])
     if total_amount != row["total_amount"]:
-        conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-                     (order_id, row["status"], user["sub"],
-                      f"Amount set to {fmt_money(total_amount, row['currency'])}"))
+        log_event(conn, order_id, row["status"], user["sub"],
+                  f"Amount set to {fmt_money(total_amount, row['currency'])}", event="note")
     conn.commit()
     return jsonify(row_to_order(conn, load_order(conn, order_id), user))
+
+
+def log_event(conn, order_id, status, user_id, note, event="status"):
+    """Append to the audit trail. event='note' marks a row that records an
+    assignment or a price change rather than a move through the lifecycle, so
+    the timeline doesn't headline it with a status the order never entered."""
+    conn.execute(
+        "INSERT INTO status_history (order_id, status, event, changed_by, note) VALUES (?,?,?,?,?)",
+        (order_id, status, event, user_id, note))
 
 
 def refresh_payment_status(conn, order_id, total_amount=None):
@@ -1247,8 +1257,7 @@ def claim_order(order_id):
         raise ApiError(f"Already claimed by {holder['name'] if holder else 'another staff member'}", 409)
     conn.execute("UPDATE orders SET assigned_staff_id = ?, updated_at = datetime('now') WHERE id = ?",
                  (user["sub"], order_id))
-    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-                 (order_id, row["status"], user["sub"], f"Claimed by {user['name']}"))
+    log_event(conn, order_id, row["status"], user["sub"], f"Claimed by {user['name']}", event="note")
     conn.commit()
     return jsonify(row_to_order(conn, load_order(conn, order_id), user))
 
@@ -1276,8 +1285,7 @@ def quote_order(order_id):
         (amount, vendor_cost, user["sub"], order_id),
     )
     refresh_payment_status(conn, order_id, amount)
-    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'quoted', ?, ?)",
-                 (order_id, user["sub"], note or f"Quoted at {fmt_money(amount, row['currency'])}"))
+    log_event(conn, order_id, "quoted", user["sub"], note or f"Quoted at {fmt_money(amount, row['currency'])}")
     notify(conn, order_customer_ids(conn, row), "quote",
            f"Order #{order_id} has been quoted at {fmt_money(amount, row['currency'])} — accept it to get started.",
            order_id, exclude=user["sub"])
@@ -1307,8 +1315,7 @@ def change_status(order_id):
         raise ApiError(f"Can't move from '{row['status']}' to '{new_status}'.{hint}")
 
     conn.execute("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?", (new_status, order_id))
-    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-                 (order_id, new_status, user["sub"], note))
+    log_event(conn, order_id, new_status, user["sub"], note)
 
     label = new_status.replace("_", " ")
     if is_staff(user):
@@ -1988,9 +1995,10 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .timeline li { padding: 10px 0 10px 20px; border-left: 2px solid var(--border); margin-left: 6px; position: relative; }
 .timeline li::before { content: ""; position: absolute; left: -6px; top: 14px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
 .timeline li:last-child { border-left-color: transparent; }
+.timeline li.note::before { background: var(--border); width: 7px; height: 7px; left: -5px; top: 16px; }
 .timeline .ts-status { font-weight: 600; }
 .timeline .ts-meta { color: var(--muted); font-size: 13px; }
-.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr)); gap: 12px; }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
@@ -2747,7 +2755,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
   <script>
     const params = new URLSearchParams(window.location.search);
     const orderId = params.get("id");
-    let currentUser = null, currentOrder = null, vendors = [];
+    let currentUser = null, currentOrder = null, vendors = [], staffList = [];
 
     function renderOrder(order) {
       currentOrder = order;
@@ -2838,7 +2846,17 @@ ORDER_TEMPLATE = r'''<!doctype html>
         ? order.next_statuses.map((s) => `<option value="${s}">${STATUS_LABELS[s] || s}</option>`).join("")
         : `<option disabled selected>No further transitions</option>`;
       $("update-status-btn").disabled = order.next_statuses.length === 0;
+      renderAssignSelect(order);
       renderVendorSelect(order);
+    }
+
+    function renderAssignSelect(order) {
+      // Re-rendered on every change: a stale selection here used to un-assign
+      // the order the next time someone pressed Save.
+      const select = $("assign-select");
+      select.innerHTML = `<option value="">Unassigned</option>` +
+        staffList.map((s) => `<option value="${s.id}">${esc(s.name)} (${s.open_orders} open)</option>`).join("");
+      select.value = order.assigned_staff ? String(order.assigned_staff.id) : "";
     }
 
     function renderVendorSelect(order) {
@@ -2851,11 +2869,8 @@ ORDER_TEMPLATE = r'''<!doctype html>
     }
 
     async function loadStaffList() {
-      const staff = await api("/api/users");
-      const select = $("assign-select");
-      select.innerHTML = `<option value="">Unassigned</option>` +
-        staff.map((s) => `<option value="${s.id}">${esc(s.name)} (${s.open_orders} open)</option>`).join("");
-      select.value = currentOrder.assigned_staff ? String(currentOrder.assigned_staff.id) : "";
+      staffList = (await api("/api/users")) || [];
+      if (currentOrder) renderAssignSelect(currentOrder);
     }
 
     async function loadVendors() {
@@ -2895,10 +2910,14 @@ ORDER_TEMPLATE = r'''<!doctype html>
     async function loadHistory() {
       const history = await api(`/api/orders/${orderId}/history`);
       if (!history) return;
-      $("history-list").innerHTML = history.map((h) => `
-        <li><div class="ts-status">${STATUS_LABELS[h.status] || fieldLabel(h.status)}</div>
-          <div class="ts-meta">${formatDateTime(h.changed_at)}${h.changed_by_name ? " &middot; " + esc(h.changed_by_name) : ""}${h.note ? " &middot; " + esc(h.note) : ""}</div>
-        </li>`).join("");
+      $("history-list").innerHTML = history.map((h) => {
+        const who = h.changed_by_name ? " &middot; " + esc(h.changed_by_name) : "";
+        if (h.event === "note") {
+          return `<li class="note"><div class="ts-meta">${esc(h.note || "Updated")} &middot; ${formatDateTime(h.changed_at)}${who}</div></li>`;
+        }
+        return `<li><div class="ts-status">${STATUS_LABELS[h.status] || fieldLabel(h.status)}</div>
+          <div class="ts-meta">${formatDateTime(h.changed_at)}${who}${h.note ? " &middot; " + esc(h.note) : ""}</div></li>`;
+      }).join("");
     }
 
     /* ---------- handlers ---------- */
@@ -3389,6 +3408,9 @@ def run_selftest():
         check("staff can claim an order", status == 200 and data["assigned_staff"]["name"] == "Ploy", data)
         status, data = call("POST", f"/api/orders/{order_id}/claim", staff2_token)
         check("a claimed order can't be stolen", status == 409, status)
+        status, data = call("PATCH", f"/api/orders/{order_id}", staff_token, {"po_number": "PO-1"})
+        check("an edit that omits the assignee keeps it",
+              status == 200 and data["assigned_staff"] and data["assigned_staff"]["name"] == "Ploy", data)
 
         # --- quoting and acceptance -------------------------------------------
         status, data = call("POST", f"/api/orders/{order_id}/quote", customer_token, {"amount": 1})
@@ -3445,6 +3467,10 @@ def run_selftest():
 
         status, history = call("GET", f"/api/orders/{order_id}/history", customer_token)
         check("the audit trail is complete", status == 200 and len(history) >= 6, len(history))
+        check("lifecycle moves are logged as status events",
+              any(h["event"] == "status" and h["status"] == "closed" for h in history), history)
+        check("a claim is logged as a note, not a status change",
+              any(h["event"] == "note" and "Claimed by" in (h["note"] or "") for h in history), history)
 
         # --- refunds ------------------------------------------------------------
         status, refund_order = call("POST", "/api/orders", staff_token, {
@@ -3550,6 +3576,8 @@ def run_selftest():
         ensure_schema(conn)
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
         check("an older database gains new columns", {"is_active", "last_login_at"} <= columns, columns)
+        history_columns = {r["name"] for r in conn.execute("PRAGMA table_info(status_history)")}
+        check("the audit trail gains its event column", "event" in history_columns, history_columns)
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         check("an older database gains new tables", {"vendors", "messages", "notifications"} <= tables, tables)
         conn.close()
