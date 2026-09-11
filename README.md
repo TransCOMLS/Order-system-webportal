@@ -14,13 +14,13 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (144 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (167 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
 Environment overrides: `PORTAL_SECRET_KEY` (set this in production — the
 built-in dev key is printed as a warning on start), `PORTAL_DB`,
-`PORTAL_TOKEN_TTL`, `PORTAL_USD_THB` (the indicative USD→THB display rate).
+`PORTAL_TOKEN_TTL`, and the exchange-rate settings below.
 
 ### Demo accounts
 
@@ -107,6 +107,7 @@ frontend and test suite in one file, in that order. The sections are:
 | Auth + database | hashing, JWT, request-scoped connections, `ensure_schema` |
 | Seed data | the price list, one org, six users, three vendors, an order per lifecycle stage plus a worked price-list order |
 | Catalogue | pricing units, the published price list, line-total maths |
+| Exchange rates | fetching, caching, the daily updater, conversion |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
 | Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
@@ -118,12 +119,40 @@ Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
 `/catalogue.html` (price list), `/team.html` (accounts), `/account.html`.
 
-### Currency
+### Currency and exchange rates
 
-The price list is published in USD, so price-list orders are priced, quoted
-and billed in USD. Screens show an indicative THB figure beside USD totals,
-converted at `PORTAL_USD_THB` (default 36.0) — display only, never charged and
-never stored. Older single-service orders remain in THB.
+The price list is published in USD, so price-list orders are priced, quoted and
+billed in USD, while customers here transfer THB. Every THB figure therefore
+says which rate produced it and when.
+
+- **The day's rate is fetched automatically.** On startup and every
+  `PORTAL_FX_REFRESH_HOURS` (default 12) a background thread pulls the current
+  rate and caches it in `exchange_rates`, one row per day. Nothing is fetched
+  per page — the first lookup of a day would fetch it anyway, the updater just
+  means it's already there.
+- **A payment stores the rate that applied the day the money moved**, so the
+  record never drifts when rates change. Staff can type what the bank actually
+  credited in THB, and that figure wins — the stored rate is derived from it
+  and marked `bank`, because no reference rate includes a bank's spread.
+- **An invoice pins its rate at issue**, so its THB figure never moves.
+- **An administrator can set the rate by hand** on the Price list page (the
+  rate your bank quoted, say); a manual rate beats the fetched one for that day.
+- **If the source can't be reached**, the most recent cached rate is used and
+  flagged (shown with a `*`), falling back to `PORTAL_USD_THB` only when there
+  is no cached rate at all. A failed fetch backs off for five minutes rather
+  than slowing every page.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PORTAL_FX_PROVIDER` | `frankfurter` | Rate source: `frankfurter` (ECB reference rates), `erapi`, or `none` to disable fetching |
+| `PORTAL_FX_URL` | — | A URL template of your own, e.g. your bank's feed: `https://…/{date}?from={base}&to={quote}`; must return `{"rates": {"THB": 32.7}}` |
+| `PORTAL_FX_REFRESH_HOURS` | `12` | How often the background updater pulls a rate |
+| `PORTAL_FX_SPREAD` | `0` | Percent added to the reference rate, if you want estimates to land nearer what the bank charges |
+| `PORTAL_FX_TIMEOUT` | `6` | Seconds to wait on the rate source |
+| `PORTAL_USD_THB` | `36.0` | Last-resort rate when there is no live or cached one |
+
+`--no-fx` starts the server without the background updater. Older
+single-service orders remain priced in THB and are unaffected.
 
 ### `work-order-portal/`
 
@@ -137,7 +166,9 @@ current one.
 - File attachments on orders (source documents, signed quotes).
 - Translation and interpreting rates: they aren't on the published price list,
   so staff add them as a custom priced line on the order.
-- Live FX: the USD→THB hint is a fixed configured rate, not a market rate.
+- A bank feed: the fetched rate is a mid-market reference rate, which is never
+  exactly what a bank gives. Point `PORTAL_FX_URL` at your bank if it publishes
+  one, set `PORTAL_FX_SPREAD`, or have staff record the credited THB amount.
 - Email/SMS delivery — notifications are in-app only; `notify()` is the one
   place a provider would hook in.
 - A real payment gateway: `POST /api/orders/:id/pay` simulates a successful
@@ -148,10 +179,12 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 144 checks: signup for both account types (and that signup
+database and runs 167 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
 notes, vendors, invoice generation and settlement, notifications, stats, every
-page rendering, and the schema upgrade path — including rebuilding an older
-`orders` table in place. Run it after any change in here.
+page rendering, exchange rates (including the HTTP fetch itself, against a
+local stand-in source, and what happens when that source is unreachable), and
+the schema upgrade path — including rebuilding an older `orders` table in
+place. It makes no network calls. Run it after any change in here.

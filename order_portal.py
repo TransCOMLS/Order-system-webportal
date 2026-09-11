@@ -48,12 +48,16 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
 import jwt
-from flask import Flask, Response, g, jsonify, request
+from flask import Flask, Response, g, has_app_context, jsonify, request
 
 # --------------------------------------------------------------------------
 # Config
@@ -68,9 +72,27 @@ PBKDF2_ITERATIONS = 200_000
 
 DEFAULT_CURRENCY = "THB"          # legacy single-service orders
 CATALOGUE_CURRENCY = "USD"        # the published service price list is in USD
-# Indicative only, for the "≈ THB" hint next to USD totals. Set the real rate
-# you bill at with PORTAL_USD_THB; nothing is charged in THB on this rate.
-USD_THB_RATE = float(os.environ.get("PORTAL_USD_THB") or 36.0)
+LOCAL_CURRENCY = "THB"            # what customers here actually transfer in
+
+# Exchange rates are fetched once a day from a reference source and cached in
+# the database, so a figure shown on the day of a transfer is that day's rate
+# and never moves afterwards. PORTAL_USD_THB is only the last-resort fallback
+# for when there is no live rate and none cached.
+FX_FALLBACK_RATE = float(os.environ.get("PORTAL_USD_THB") or 36.0)
+FX_PROVIDER = (os.environ.get("PORTAL_FX_PROVIDER") or "frankfurter").strip().lower()
+FX_URL_TEMPLATE = os.environ.get("PORTAL_FX_URL") or ""
+FX_TIMEOUT_SECONDS = float(os.environ.get("PORTAL_FX_TIMEOUT") or 6)
+# Your bank's spread, as a percentage, if you want the estimate to land nearer
+# what actually arrives. 0 means show the clean reference rate.
+FX_SPREAD_PERCENT = float(os.environ.get("PORTAL_FX_SPREAD") or 0)
+# How often the background updater pulls a fresh rate while the server runs.
+FX_REFRESH_HOURS = float(os.environ.get("PORTAL_FX_REFRESH_HOURS") or 12)
+
+FX_PROVIDERS = {
+    # European Central Bank reference rates, published each working day.
+    "frankfurter": "https://api.frankfurter.app/{date}?from={base}&to={quote}",
+    "erapi": "https://open.er-api.com/v6/latest/{base}",
+}
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 100
 MAX_TEXT_LENGTH = 2000
@@ -145,6 +167,9 @@ CREATE TABLE IF NOT EXISTS invoices (
     due_date      TEXT,
     reference     TEXT,
     paid_at       TEXT,
+    fx_rate       REAL,
+    fx_as_of      TEXT,
+    fx_source     TEXT,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -231,6 +256,17 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS exchange_rates (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    base        TEXT NOT NULL,
+    quote       TEXT NOT NULL,
+    as_of       TEXT NOT NULL,
+    rate        REAL NOT NULL,
+    source      TEXT NOT NULL,
+    fetched_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (base, quote, as_of)
+);
+
 CREATE TABLE IF NOT EXISTS payments (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id    INTEGER NOT NULL REFERENCES orders(id),
@@ -240,6 +276,11 @@ CREATE TABLE IF NOT EXISTS payments (
     status      TEXT NOT NULL DEFAULT 'succeeded' CHECK (status IN ('succeeded','failed','refunded')),
     recorded_by INTEGER REFERENCES users(id),
     reference   TEXT,
+    fx_rate     REAL,
+    fx_currency TEXT,
+    fx_amount   REAL,
+    fx_source   TEXT,
+    fx_as_of    TEXT,
     paid_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -282,10 +323,18 @@ COLUMN_ADDITIONS = {
         ("reference", "TEXT"),
         ("paid_at", "TEXT"),
         ("currency", "TEXT NOT NULL DEFAULT 'THB'"),
+        ("fx_rate", "REAL"),
+        ("fx_as_of", "TEXT"),
+        ("fx_source", "TEXT"),
     ],
     "payments": [
         ("recorded_by", "INTEGER REFERENCES users(id)"),
         ("reference", "TEXT"),
+        ("fx_rate", "REAL"),
+        ("fx_currency", "TEXT"),
+        ("fx_amount", "REAL"),
+        ("fx_source", "TEXT"),
+        ("fx_as_of", "TEXT"),
     ],
     "status_history": [
         ("event", "TEXT NOT NULL DEFAULT 'status'"),
@@ -560,11 +609,175 @@ def line_calculation(item):
     return " x ".join(parts)
 
 
-def approx_thb(amount, currency):
-    """Indicative THB figure for a USD total — display only, never charged."""
-    if currency != "USD" or not USD_THB_RATE:
+# --------------------------------------------------------------------------
+# Exchange rates
+#
+# Work is priced in USD but customers here transfer THB, so every THB figure
+# has to say which rate it used and when. Rates are fetched once a day from a
+# reference source and cached; a payment stores the rate that applied on the
+# day the money moved, and staff can replace it with what the bank actually
+# gave, because no reference rate includes a bank's spread.
+# --------------------------------------------------------------------------
+
+_fx_retry_after = 0.0  # a dead endpoint must not slow every page down
+
+
+def fx_provider_url(base, quote, as_of=None):
+    template = FX_URL_TEMPLATE or FX_PROVIDERS.get(FX_PROVIDER)
+    if not template:
         return None
-    return round(float(amount or 0) * USD_THB_RATE, 2)
+    return template.format(base=base, quote=quote, date=as_of or "latest")
+
+
+def fetch_fx_rate(base, quote, as_of=None):
+    """Ask the configured source for one rate.
+
+    Returns (rate, as_of, source) or None. Never raises: no network, a bad
+    payload or a timeout all just mean the caller falls back to the cache.
+    """
+    global _fx_retry_after
+    if FX_PROVIDER in ("none", "manual") and not FX_URL_TEMPLATE:
+        return None
+    url = fx_provider_url(base, quote, as_of)
+    if not url or time.monotonic() < _fx_retry_after:
+        return None
+    try:
+        request_obj = urllib.request.Request(url, headers={"User-Agent": "order-portal/1.0"})
+        with urllib.request.urlopen(request_obj, timeout=FX_TIMEOUT_SECONDS) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        _fx_retry_after = time.monotonic() + 300
+        return None
+
+    rates = payload.get("rates") or payload.get("conversion_rates") or {}
+    rate = rates.get(quote) or rates.get(quote.upper())
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if rate <= 0:
+        return None
+    published = str(payload.get("date") or "")[:10]
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", published):
+        published = as_of or date.today().isoformat()
+    return rate, published, FX_PROVIDER
+
+
+def store_fx_rate(conn, base, quote, as_of, rate, source):
+    conn.execute(
+        """INSERT INTO exchange_rates (base, quote, as_of, rate, source) VALUES (?,?,?,?,?)
+           ON CONFLICT (base, quote, as_of)
+           DO UPDATE SET rate = excluded.rate, source = excluded.source, fetched_at = datetime('now')""",
+        (base, quote, as_of, rate, source))
+
+
+def apply_spread(rate):
+    """Nudge the estimate the payer's way, so a quote is never under what the
+    bank ends up charging. PORTAL_FX_SPREAD = 0 shows the clean rate."""
+    return round(rate * (1 + FX_SPREAD_PERCENT / 100.0), 6)
+
+
+def lookup_fx(conn, base=CATALOGUE_CURRENCY, quote=LOCAL_CURRENCY, on_date=None, allow_fetch=True):
+    """The rate to use for a day: that day's cached rate, then a fresh fetch,
+    then the most recent rate we have, then the configured fallback. Anything
+    that isn't the requested day's own rate is flagged stale."""
+    wanted = on_date or date.today().isoformat()
+    if base == quote:
+        return {"base": base, "quote": quote, "rate": 1.0, "as_of": wanted,
+                "source": "identity", "stale": False, "spread_percent": 0.0}
+
+    row = conn.execute("SELECT * FROM exchange_rates WHERE base = ? AND quote = ? AND as_of = ?",
+                       (base, quote, wanted)).fetchone()
+    if not row and allow_fetch:
+        fetched = fetch_fx_rate(base, quote, None if wanted == date.today().isoformat() else wanted)
+        if fetched:
+            rate, published, source = fetched
+            store_fx_rate(conn, base, quote, published, rate, source)
+            conn.commit()
+            row = conn.execute("SELECT * FROM exchange_rates WHERE base = ? AND quote = ? AND as_of = ?",
+                               (base, quote, published)).fetchone()
+    if not row:
+        row = conn.execute(
+            """SELECT * FROM exchange_rates WHERE base = ? AND quote = ? AND as_of <= ?
+               ORDER BY as_of DESC LIMIT 1""", (base, quote, wanted)).fetchone()
+    if not row:
+        return {"base": base, "quote": quote, "rate": apply_spread(FX_FALLBACK_RATE), "as_of": None,
+                "source": "fallback", "stale": True, "spread_percent": FX_SPREAD_PERCENT,
+                "reference_rate": FX_FALLBACK_RATE}
+    return {"base": base, "quote": quote, "rate": apply_spread(row["rate"]), "as_of": row["as_of"],
+            "source": row["source"], "stale": row["as_of"] != wanted,
+            "spread_percent": FX_SPREAD_PERCENT, "reference_rate": row["rate"]}
+
+
+def refresh_fx_cache(conn, base=CATALOGUE_CURRENCY, quote=LOCAL_CURRENCY):
+    """Pull the current rate and cache it. Returns the stored row, or None if
+    the source couldn't be reached."""
+    fetched = fetch_fx_rate(base, quote)
+    if not fetched:
+        return None
+    rate, published, source = fetched
+    store_fx_rate(conn, base, quote, published, rate, source)
+    conn.commit()
+    return {"base": base, "quote": quote, "rate": rate, "as_of": published, "source": source}
+
+
+def fx_updater_enabled():
+    return bool(FX_URL_TEMPLATE or FX_PROVIDERS.get(FX_PROVIDER))
+
+
+def start_fx_updater(interval_hours=None, once=False):
+    """Keep the rate fresh in the background.
+
+    Rates are already fetched on first use each day, so the portal is never
+    wrong for want of this; the updater just means the day's rate is in place
+    before anyone opens a page, and that a machine left running picks up each
+    new publication on its own. Failures are ignored — the cached rate stands.
+    """
+    if not fx_updater_enabled():
+        return None
+    interval = max(float(interval_hours or FX_REFRESH_HOURS), 0.25) * 3600
+
+    def loop():
+        while True:
+            conn = None
+            try:
+                conn = connect_db()
+                refresh_fx_cache(conn)
+            except Exception:
+                pass  # a rate we couldn't fetch is not worth taking the server down for
+            finally:
+                if conn is not None:
+                    conn.close()
+            if once:
+                return
+            time.sleep(interval)
+
+    thread = threading.Thread(target=loop, name="fx-updater", daemon=True)
+    thread.start()
+    return thread
+
+
+def request_fx(conn=None):
+    """One rate lookup per request, reused by everything that renders money."""
+    if has_app_context():
+        if "fx" not in g:
+            g.fx = lookup_fx(conn if conn is not None else db())
+        return g.fx
+    return lookup_fx(conn)
+
+
+def convert_amount(amount, rate):
+    return round(float(amount or 0) * float(rate or 0), 2)
+
+
+def approx_thb(amount, currency, fx=None):
+    """Indicative THB figure for a USD total — an estimate until money moves."""
+    if currency == LOCAL_CURRENCY or not amount:
+        return None
+    fx = fx or request_fx()
+    if not fx or fx["base"] != currency:
+        return None
+    return convert_amount(amount, fx["rate"])
 
 
 def service_label(service_type):
@@ -1132,6 +1345,7 @@ def serialize_orders(conn, rows, user=None, with_items=False):
     rows = list(rows)
     if not rows:
         return []
+    fx = request_fx(conn)
     staff_view = bool(user and is_staff(user))
     ids = [r["id"] for r in rows]
     marks = ",".join("?" * len(ids))
@@ -1191,7 +1405,7 @@ def serialize_orders(conn, rows, user=None, with_items=False):
             "organization": orgs.get(row["org_id"]) if row["org_id"] else None,
             "message_count": message_counts.get(row["id"], 0),
             "item_count": item_counts.get(row["id"], 0),
-            "approx_thb": approx_thb(row["total_amount"], row["currency"]),
+            "approx_thb": approx_thb(row["total_amount"], row["currency"], fx),
             "next_statuses": next_statuses(row["status"], user["role"] if user else "staff"),
         }
         if with_items:
@@ -1853,13 +2067,13 @@ def delete_order_item(order_id, item_id):
 # Service catalogue — the published price list
 # --------------------------------------------------------------------------
 
-def catalogue_to_json(row):
+def catalogue_to_json(row, fx=None):
     return {"id": row["id"], "code": row["code"], "category": row["category"],
             "category_label": CATALOGUE_CATEGORIES.get(row["category"], row["category"].title()),
             "description": row["description"], "unit_price": row["unit_price"], "currency": row["currency"],
             "pricing_unit": row["pricing_unit"], "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
             "notes": row["notes"], "is_active": bool(row["is_active"]),
-            "approx_thb": approx_thb(row["unit_price"], row["currency"])}
+            "approx_thb": approx_thb(row["unit_price"], row["currency"], fx)}
 
 
 @app.get("/api/catalogue")
@@ -1873,12 +2087,13 @@ def list_catalogue():
         clauses.append("category = ?"); params.append(category)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(f"SELECT * FROM catalogue_items {where} ORDER BY sort_order, code", params).fetchall()
+    fx = request_fx(conn)
     return jsonify({
-        "items": [catalogue_to_json(r) for r in rows],
+        "items": [catalogue_to_json(r, fx) for r in rows],
         "categories": CATALOGUE_CATEGORIES,
         "pricing_units": PRICING_UNITS,
         "currency": CATALOGUE_CURRENCY,
-        "usd_thb_rate": USD_THB_RATE,
+        "fx": fx,
     })
 
 
@@ -2179,11 +2394,32 @@ def list_payments(order_id):
     return jsonify([dict(r) for r in rows])
 
 
-def record_payment_row(conn, order_row, amount, method, user_id, reference=None):
+def record_payment_row(conn, order_row, amount, method, user_id, reference=None, local_amount=None):
+    """Store the payment together with the rate that applied the day it moved.
+
+    local_amount is what actually landed in the bank: when staff give it, that
+    is the truth and the stored rate is derived from it, because a bank's rate
+    includes a spread no reference source knows about.
+    """
+    fx_rate = fx_source = fx_as_of = fx_currency = None
+    converted = None
+    if order_row["currency"] != LOCAL_CURRENCY:
+        fx = lookup_fx(conn, base=order_row["currency"], quote=LOCAL_CURRENCY)
+        fx_currency = LOCAL_CURRENCY
+        fx_rate, fx_source, fx_as_of = fx["rate"], fx["source"], fx["as_of"]
+        converted = convert_amount(amount, fx_rate)
+    if local_amount not in (None, ""):
+        converted = round(float(local_amount), 2)
+        fx_currency = LOCAL_CURRENCY
+        fx_rate = round(converted / amount, 6) if amount else fx_rate
+        fx_source, fx_as_of = "bank", date.today().isoformat()
+
     conn.execute(
-        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference)
-           VALUES (?, ?, ?, ?, 'succeeded', ?, ?)""",
-        (order_row["id"], amount, order_row["currency"], method, user_id, reference or None),
+        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference,
+                                 fx_rate, fx_currency, fx_amount, fx_source, fx_as_of)
+           VALUES (?, ?, ?, ?, 'succeeded', ?, ?, ?, ?, ?, ?, ?)""",
+        (order_row["id"], amount, order_row["currency"], method, user_id, reference or None,
+         fx_rate, fx_currency, converted, fx_source, fx_as_of),
     )
     status = refresh_payment_status(conn, order_row["id"])
     conn.execute("UPDATE orders SET updated_at = datetime('now') WHERE id = ?", (order_row["id"],))
@@ -2208,7 +2444,9 @@ def record_payment(order_id):
     if method not in PAYMENT_METHODS:
         raise ApiError(f"method must be one of: {', '.join(PAYMENT_METHODS)}")
 
-    status = record_payment_row(conn, row, amount, method, user["sub"], clean_text(data.get("reference"), max_length=60))
+    status = record_payment_row(conn, row, amount, method, user["sub"],
+                                clean_text(data.get("reference"), max_length=60),
+                                local_amount=data.get("local_amount"))
     verb = "Refund of" if amount < 0 else "Payment of"
     notify(conn, order_customer_ids(conn, row), "payment",
            f"{verb} {fmt_money(abs(amount), row['currency'])} recorded on order #{order_id} ({status.replace('_', ' ')})",
@@ -2576,6 +2814,9 @@ def invoice_to_json(conn, row):
     data = dict(row)
     data["display_status"] = invoice_display_status(row)
     data["organization"] = dict(org) if org else None
+    data["approx_local"] = (convert_amount(row["total_amount"], row["fx_rate"])
+                            if row["fx_rate"] else None)
+    data["local_currency"] = LOCAL_CURRENCY
     # Each billed order carries its priced lines, so the invoice shows the
     # arithmetic (unit price x quantities) rather than one opaque figure.
     data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"]),
@@ -2655,10 +2896,14 @@ def generate_invoice(org_id):
         date.fromisoformat(period_end) + timedelta(days=org["billing_terms_days"] or 30)).isoformat()
     sequence = conn.execute("SELECT COUNT(*) + 1 AS n FROM invoices WHERE org_id = ?", (org_id,)).fetchone()["n"]
     reference = f"INV-{period_start[:7].replace('-', '')}-{org_id}-{sequence}"
+    # Pin the rate at issue, so the THB figure on this invoice never moves.
+    fx = lookup_fx(conn, base=currency, quote=LOCAL_CURRENCY) if currency != LOCAL_CURRENCY else None
     cur = conn.execute(
-        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, currency, status, due_date, reference)
-           VALUES (?, ?, ?, ?, ?, 'sent', ?, ?)""",
-        (org_id, period_start, period_end, total, currency, due_date, reference))
+        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, currency, status,
+                                 due_date, reference, fx_rate, fx_as_of, fx_source)
+           VALUES (?, ?, ?, ?, ?, 'sent', ?, ?, ?, ?, ?)""",
+        (org_id, period_start, period_end, total, currency, due_date, reference,
+         fx["rate"] if fx else None, fx["as_of"] if fx else None, fx["source"] if fx else None))
     invoice_id = cur.lastrowid
     for o in orders:
         conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o["id"]))
@@ -2846,6 +3091,66 @@ def service_types():
     return jsonify(SERVICE_TYPES)
 
 
+# --------------------------------------------------------------------------
+# Exchange rate endpoints
+# --------------------------------------------------------------------------
+
+@app.get("/api/fx")
+@require_auth
+def get_fx():
+    conn = db()
+    base = (request.args.get("base") or CATALOGUE_CURRENCY).upper()[:3]
+    quote = (request.args.get("quote") or LOCAL_CURRENCY).upper()[:3]
+    on_date = clean_text(request.args.get("date"), max_length=10) or None
+    fx = lookup_fx(conn, base, quote, on_date)
+    history = conn.execute(
+        """SELECT as_of, rate, source FROM exchange_rates WHERE base = ? AND quote = ?
+           ORDER BY as_of DESC LIMIT 30""", (base, quote)).fetchall()
+    return jsonify({**fx, "provider": FX_PROVIDER, "can_refresh": g.current_user["role"] == "admin",
+                    "history": [dict(r) for r in history]})
+
+
+@app.post("/api/fx/refresh")
+@require_auth
+@require_role("admin")
+def refresh_fx():
+    """Pull today's rate now, rather than waiting for the daily lookup."""
+    global _fx_retry_after
+    _fx_retry_after = 0.0  # an explicit ask clears any backoff from a failure
+    data = body()
+    base = (data.get("base") or CATALOGUE_CURRENCY).upper()[:3]
+    quote = (data.get("quote") or LOCAL_CURRENCY).upper()[:3]
+    conn = db()
+    if not refresh_fx_cache(conn, base, quote):
+        raise ApiError(
+            f"Couldn't reach the rate source ({FX_PROVIDER}). The last rate on file is still in use — "
+            "check the machine's internet access, or set today's rate by hand.", 502)
+    g.pop("fx", None)
+    return jsonify(lookup_fx(conn, base, quote, allow_fetch=False))
+
+
+@app.post("/api/fx")
+@require_auth
+@require_role("admin")
+def set_fx():
+    """Set a rate by hand — the one your bank actually quoted, say. A rate set
+    here wins over the fetched one for that day."""
+    data = body()
+    base = (data.get("base") or CATALOGUE_CURRENCY).upper()[:3]
+    quote = (data.get("quote") or LOCAL_CURRENCY).upper()[:3]
+    rate = parse_money(data.get("rate"), "rate")
+    if rate <= 0:
+        raise ApiError("A rate has to be above zero")
+    as_of = clean_text(data.get("as_of"), max_length=10) or date.today().isoformat()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", as_of):
+        raise ApiError("as_of must be a date like 2026-09-11")
+    conn = db()
+    store_fx_rate(conn, base, quote, as_of, rate, "manual")
+    conn.commit()
+    g.pop("fx", None)
+    return jsonify(lookup_fx(conn, base, quote, allow_fetch=False))
+
+
 @app.get("/api/meta/registration")
 def registration_fields():
     """Public: the signup form renders itself from this. Note there is no role
@@ -2863,7 +3168,8 @@ def lifecycle():
         "vendor_service_types": list(VENDOR_SERVICE_TYPES),
         "currency": DEFAULT_CURRENCY,
         "catalogue_currency": CATALOGUE_CURRENCY,
-        "usd_thb_rate": USD_THB_RATE,
+        "local_currency": LOCAL_CURRENCY,
+        "fx": request_fx(db()),
         "pricing_units": PRICING_UNITS,
         "roles": ROLE_LABELS,
     })
@@ -3201,7 +3507,7 @@ const Catalogue = {
   items() { return (this.meta && this.meta.items) || []; },
   byCode(code) { return this.items().find((i) => i.code === code); },
   unitSpec(unit) { return (this.meta.pricing_units || {})[unit] || { dimensions: [], detail_fields: [] }; },
-  rate() { return (this.meta && this.meta.usd_thb_rate) || 0; },
+  fx() { return this.meta && this.meta.fx; },
 
   optionsHtml() {
     const groups = new Map();
@@ -3287,14 +3593,26 @@ const Catalogue = {
   },
 };
 
-function approxThbLabel(amount, currency, rate) {
-  if (currency !== "USD" || !rate) return "";
-  return `<span class="muted">≈ THB ${Number(amount * rate).toLocaleString(undefined, { maximumFractionDigits: 0 })}</span>`;
+function fxSentence(fx) {
+  if (!fx) return "";
+  if (fx.source === "fallback") {
+    return `No live rate available — falling back to ${fx.rate.toFixed(4)} ${fx.quote} per ${fx.base}.`;
+  }
+  const when = fx.as_of ? formatDate(fx.as_of) : "unknown date";
+  const how = fx.source === "manual" ? "set by hand" : (fx.source === "bank" ? "bank rate" : `${fx.source} reference rate`);
+  const spread = fx.spread_percent ? `, plus a ${fx.spread_percent}% spread` : "";
+  return `${fx.rate.toFixed(4)} ${fx.quote} per ${fx.base} — ${how}, ${when}${spread}` +
+         (fx.stale ? ". No rate published for today yet, so this is the most recent one." : ".");
+}
+
+function approxLabel(amount, currency, fx) {
+  if (!fx || !amount || !currency || currency !== fx.base || fx.base === fx.quote) return "";
+  const converted = Number(amount) * fx.rate;
+  return `<span class="muted" title="${esc(fxSentence(fx))}">≈ ${fx.quote} ${converted.toLocaleString(undefined, { maximumFractionDigits: 0 })}${fx.stale ? "*" : ""}</span>`;
 }
 
 function itemsTableHtml(items, options = {}) {
   if (!items || items.length === 0) return `<div class="muted">No services on this order yet.</div>`;
-  const rate = options.rate || 0;
   const currency = items[0].currency;
   const total = items.reduce((sum, i) => sum + i.line_total, 0);
   const rows = items.map((item) => {
@@ -3315,7 +3633,7 @@ function itemsTableHtml(items, options = {}) {
     </tr></thead><tbody>${rows}</tbody>
     <tfoot><tr>
       <th colspan="2" class="num">Total</th>
-      <th class="num">${formatMoney(total, currency)}<div>${approxThbLabel(total, currency, rate)}</div></th>
+      <th class="num">${formatMoney(total, currency)}<div>${approxLabel(total, currency, options.fx)}</div></th>
       ${options.editable ? "<th></th>" : ""}
     </tr></tfoot></table>`;
 }
@@ -3552,7 +3870,7 @@ ORDERS_TEMPLATE = r'''<!doctype html>
             <td class="num"><button class="small danger" onclick="removeBasketLine(${index})">Remove</button></td></tr>`;
         }).join("") +
         `</tbody><tfoot><tr><th colspan="2" class="num">Estimated total</th>
-           <th class="num">${formatMoney(total, currency)}<div>${approxThbLabel(total, currency, Catalogue.rate())}</div></th><th></th>
+           <th class="num">${formatMoney(total, currency)}<div>${approxLabel(total, currency, Catalogue.fx())}</div></th><th></th>
          </tr></tfoot></table>`;
     }
 
@@ -4001,6 +4319,11 @@ ORDER_TEMPLATE = r'''<!doctype html>
             </select></div>
           <div><label for="payment-reference">Reference</label><input id="payment-reference" type="text" /></div>
         </div>
+        <div id="payment-local-wrap" style="display:none;">
+          <label for="payment-local">Amount received in THB <span class="muted">(optional)</span></label>
+          <input id="payment-local" type="number" step="0.01" />
+          <p class="muted" style="font-size:13px;margin:4px 0 0;" id="payment-local-hint"></p>
+        </div>
         <div class="actions"><button class="small" id="record-payment-btn">Record payment</button></div>
         <div id="payment-error" class="field-error" style="display:none"></div>
       </div>
@@ -4043,7 +4366,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
             <div>Assigned to: ${order.assigned_staff ? esc(order.assigned_staff.name) : "Unassigned"}</div>
             ${order.due_at ? `<div>Due: ${formatDate(order.due_at)}</div>` : ""}
             <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}
-              ${order.total_amount > 0 ? approxThbLabel(order.total_amount, order.currency, Catalogue.rate()) : ""}</div>
+              ${order.total_amount > 0 ? approxLabel(order.total_amount, order.currency, Catalogue.fx()) : ""}</div>
             ${order.amount_due > 0 ? `<div>Outstanding: ${formatMoney(order.amount_due, order.currency)}</div>` : ""}
             ${order.po_number ? `<div>PO: ${esc(order.po_number)}</div>` : ""}
             ${order.invoice_id ? `<div>Billed on <a href="/invoices.html">invoice #${order.invoice_id}</a></div>` : ""}
@@ -4067,7 +4390,9 @@ ORDER_TEMPLATE = r'''<!doctype html>
       const invoiceBilled = order.organization && order.organization.billing_type === "invoice";
       let payBox = "";
       if (order.amount_due > 0 && !invoiceBilled && !["requested", "cancelled"].includes(order.status)) {
-        payBox = `<div class="subcard"><h3>Pay ${formatMoney(order.amount_due, order.currency)}</h3>
+        const payFx = approxLabel(order.amount_due, order.currency, Catalogue.fx());
+        payBox = `<div class="subcard"><h3>Pay ${formatMoney(order.amount_due, order.currency)} ${payFx}</h3>
+          ${payFx ? `<p class="muted" style="font-size:13px;margin-top:-4px;">${esc(fxSentence(Catalogue.fx()))} Your bank's own rate on the day will decide the exact THB figure.</p>` : ""}
           <div class="grid-2">
             <div><label for="pay-amount">Amount</label><input id="pay-amount" type="number" step="0.01" value="${order.amount_due}" /></div>
             <div><label for="pay-method">Method</label><select id="pay-method">
@@ -4108,6 +4433,13 @@ ORDER_TEMPLATE = r'''<!doctype html>
       $("quote-amount-label").textContent = (priced ? "Price, from the lines above" : "Price") + money;
       $("total-amount-label").textContent = "Total amount" + money;
       $("vendor-cost-label").textContent = "Vendor cost" + money;
+      const fx = Catalogue.fx();
+      const foreign = !!fx && order.currency === fx.base && fx.base !== fx.quote;
+      show("payment-local-wrap", foreign);
+      if (foreign) {
+        $("payment-local-hint").textContent =
+          `Leave blank and we'll convert at ${fxSentence(fx)} Fill it in with what the bank actually credited and we'll store that rate instead.`;
+      }
       $("quote-amount").value = order.total_amount || "";
       $("quote-amount").readOnly = priced;
       $("quote-amount").title = priced ? "Priced from the line items above" : "";
@@ -4167,7 +4499,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       const relevant = orderItems.length > 0 || itemsEditable;
       show("items-card", relevant);
       if (!relevant) return;
-      $("items-table").innerHTML = itemsTableHtml(orderItems, { editable: itemsEditable, rate: Catalogue.rate() });
+      $("items-table").innerHTML = itemsTableHtml(orderItems, { editable: itemsEditable, fx: Catalogue.fx() });
       $("items-note").innerHTML = itemsEditable
         ? "Prices come from the published price list and multiply by the quantities."
         : (orderItems.length ? "Quoted from the published price list." : "");
@@ -4271,12 +4603,15 @@ ORDER_TEMPLATE = r'''<!doctype html>
       if (!payments) return;
       $("payments-list").innerHTML = payments.length === 0
         ? `<div class="muted">No payments recorded yet.</div>`
-        : `<table class="data"><thead><tr><th>Method</th><th>Reference</th><th>When</th><th class="num">Amount</th></tr></thead><tbody>` +
+        : `<table class="data"><thead><tr><th>Method</th><th>Reference</th><th>When</th>
+             <th class="num">Amount</th><th class="num">Converted</th></tr></thead><tbody>` +
           payments.map((p) => `<tr>
             <td>${fieldLabel(p.method)}</td>
             <td class="muted">${esc(p.reference || "")}${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}</td>
             <td class="muted nowrap">${formatDate(p.paid_at)}</td>
             <td class="num" style="${p.amount < 0 ? "color:var(--danger)" : ""}">${formatMoney(p.amount, p.currency)}</td>
+            <td class="num muted">${p.fx_amount ? `${formatMoney(p.fx_amount, p.fx_currency)}
+              <div style="font-size:12px;">at ${Number(p.fx_rate).toFixed(4)}${p.fx_source ? ` · ${esc(p.fx_source === "bank" ? "bank" : p.fx_source)}` : ""}${p.fx_as_of ? ` · ${formatDate(p.fx_as_of)}` : ""}</div>` : "&mdash;"}</td>
           </tr>`).join("") + `</tbody></table>`;
     }
 
@@ -4322,9 +4657,12 @@ ORDER_TEMPLATE = r'''<!doctype html>
     $("record-payment-btn").addEventListener("click", () => guard("payment-error", async () => {
       const amount = Number($("payment-amount").value);
       if (!amount) throw new Error("Enter a non-zero amount first");
+      const local = $("payment-local").value;
       const updated = await api(`/api/orders/${orderId}/payments`, { method: "POST", body: JSON.stringify({
-        amount, method: $("payment-method").value, reference: $("payment-reference").value }) });
-      renderOrder(updated); $("payment-amount").value = ""; $("payment-reference").value = "";
+        amount, method: $("payment-method").value, reference: $("payment-reference").value,
+        local_amount: local === "" ? null : Number(local) }) });
+      renderOrder(updated);
+      ["payment-amount", "payment-reference", "payment-local"].forEach((id) => { $(id).value = ""; });
       await loadPayments();
     }));
 
@@ -4412,6 +4750,7 @@ INVOICES_TEMPLATE = r'''<!doctype html>
           <div style="text-align:right;">
             <div>${invoiceBadge(inv.display_status)}</div>
             <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount, inv.currency)}</div>
+            ${inv.approx_local ? `<div class="muted" style="font-size:12.5px;">≈ ${formatMoney(inv.approx_local, inv.local_currency)} at ${Number(inv.fx_rate).toFixed(4)}${inv.fx_as_of ? `, ${formatDate(inv.fx_as_of)}` : ""}</div>` : ""}
             <div class="muted" style="font-size:12.5px;">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
           </div>
         </div>
@@ -4580,6 +4919,24 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
     <p class="muted" style="margin-top:-12px;">TransCOM Language Service — published rates. Order codes here are the ones that appear on your quotes and invoices.</p>
     <div id="error" class="error-banner" style="display:none"></div>
 
+    <div class="card" id="fx-card">
+      <div class="card-head"><h2>Exchange rate</h2><span class="muted" id="fx-updated"></span></div>
+      <div id="fx-line" class="muted">Loading&hellip;</div>
+      <div id="fx-admin" style="display:none;">
+        <div class="grid-3" style="margin-top:10px;">
+          <div><label for="fx-rate">Set today's rate by hand</label>
+            <input id="fx-rate" type="number" step="0.0001" min="0" placeholder="e.g. 32.7500" /></div>
+          <div style="display:flex;align-items:flex-end;gap:8px;">
+            <button class="small primary" id="fx-set-btn">Use this rate</button>
+            <button class="small" id="fx-refresh-btn">Fetch today's rate</button>
+          </div>
+        </div>
+        <p class="muted" style="font-size:13px;margin-bottom:0;">Set it by hand when you know what your bank actually quoted — that beats any reference rate.</p>
+        <div id="fx-error" class="field-error" style="display:none"></div>
+        <div id="fx-ok" class="field-ok" style="display:none"></div>
+      </div>
+    </div>
+
     <div class="card" id="form-card" style="display:none;">
       <h2 id="form-title">Add a service</h2>
       <div class="grid-3">
@@ -4596,7 +4953,9 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
     </div>
 
     <div class="card section-title"><div id="list">Loading&hellip;</div></div>
-    <p class="muted" id="fx-note" style="font-size:13px;"></p>
+    <p class="muted" style="font-size:13px;">Orders are priced and billed in USD. THB figures are an estimate
+      at the rate shown above, marked * when that rate isn't today's; what finally matters is the rate your
+      bank applies on the day of the transfer, which staff record against the payment.</p>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
@@ -4618,12 +4977,10 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
           <td>${esc(item.description)}${item.notes ? `<div class="muted">${esc(item.notes)}</div>` : ""}</td>
           <td class="muted">${esc(item.pricing_unit_label)}</td>
           <td class="num">${formatMoney(item.unit_price, item.currency)}
-            <div>${approxThbLabel(item.unit_price, item.currency, meta.usd_thb_rate)}</div></td>
+            <div>${approxLabel(item.unit_price, item.currency, meta.fx)}</div></td>
           ${user.role === "admin" ? `<td class="num"><button class="small" onclick="editItem(${item.id})">Edit</button></td>` : ""}
         </tr>`).join("") + `</tbody></table>`).join("");
-      $("fx-note").textContent = meta.usd_thb_rate
-        ? `THB figures are indicative only, converted at ${meta.usd_thb_rate.toFixed(2)} THB per USD (PORTAL_USD_THB). Orders are priced and billed in ${meta.currency}.`
-        : "";
+      renderFx();
     }
 
     function openForm(item) {
@@ -4644,6 +5001,41 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
     }
 
     function editItem(id) { openForm(meta.items.find((i) => i.id === id)); }
+
+    function renderFx() {
+      const fx = meta.fx;
+      $("fx-line").textContent = fxSentence(fx);
+      $("fx-updated").textContent = fx && fx.stale ? "Not today's rate" : "";
+      if (fx) $("fx-rate").placeholder = `e.g. ${fx.rate.toFixed(4)}`;
+    }
+
+    async function reloadFx() {
+      meta.fx = await api("/api/fx");
+      Catalogue.meta = meta;
+      renderFx();
+      render();
+    }
+
+    $("fx-refresh-btn").addEventListener("click", () => guard("fx-error", async () => {
+      show("fx-ok", false);
+      meta.fx = await api("/api/fx/refresh", { method: "POST", body: JSON.stringify({}) });
+      Catalogue.meta = meta;
+      renderFx(); render();
+      $("fx-ok").textContent = `Fetched: ${fxSentence(meta.fx)}`;
+      show("fx-ok", true);
+    }));
+
+    $("fx-set-btn").addEventListener("click", () => guard("fx-error", async () => {
+      show("fx-ok", false);
+      const rate = Number($("fx-rate").value);
+      if (!rate) throw new Error("Enter the rate first");
+      meta.fx = await api("/api/fx", { method: "POST", body: JSON.stringify({ rate }) });
+      Catalogue.meta = meta;
+      $("fx-rate").value = "";
+      renderFx(); render();
+      $("fx-ok").textContent = `Saved: ${fxSentence(meta.fx)}`;
+      show("fx-ok", true);
+    }));
 
     async function load() {
       Catalogue.meta = null;
@@ -4674,6 +5066,7 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
       renderTopbar(user, "/catalogue.html");
       await load();
       if (user.role === "admin") {
+        show("fx-admin", true);
         $("add-btn").style.display = "inline-block";
         $("c-category").innerHTML = Object.entries(meta.categories)
           .map(([key, label]) => `<option value="${key}">${esc(label)}</option>`).join("");
@@ -4954,9 +5347,11 @@ def run_selftest():
     import shutil
     import tempfile
 
+    global FX_PROVIDER, fetch_fx_rate
     workdir = Path(tempfile.mkdtemp(prefix="order-portal-selftest-"))
     DB_PATH = workdir / "selftest.db"
     PBKDF2_ITERATIONS = 10_000  # the suite hashes a lot; production keeps the real cost
+    FX_PROVIDER = "none"        # no network in the suite; the stub below stands in
     passed, failures = 0, []
 
     def check(name, condition, detail=""):
@@ -5407,6 +5802,165 @@ def run_selftest():
               usd_invoice["orders"][0]["items"][0]["calculation"].startswith("USD 85.00 x 2 rooms"),
               usd_invoice["orders"][0]["items"])
 
+        # --- exchange rates -------------------------------------------------------
+        # The real HTTP path, against a local stand-in for the rate source, so
+        # the only thing left untested on a real machine is its internet access.
+        import http.server
+
+        class RateHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload = json.dumps({"amount": 1.0, "base": "USD", "date": "2026-09-10",
+                                      "rates": {"THB": 31.9876}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RateHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        os.environ["no_proxy"] = "127.0.0.1,localhost"
+        FX_URL_TEMPLATE = f"http://127.0.0.1:{server.server_address[1]}/{{date}}?from={{base}}&to={{quote}}"
+        globals()["FX_URL_TEMPLATE"] = FX_URL_TEMPLATE
+        globals()["_fx_retry_after"] = 0.0
+        fetched = fetch_fx_rate("USD", "THB")
+        check("a live rate source is read over HTTP",
+              fetched is not None and round(fetched[0], 4) == 31.9876 and fetched[1] == "2026-09-10", fetched)
+        globals()["FX_URL_TEMPLATE"] = ""
+        server.shutdown()
+
+        # and an unreachable source degrades instead of raising
+        globals()["FX_URL_TEMPLATE"] = "http://127.0.0.1:9/{date}?from={base}&to={quote}"
+        globals()["_fx_retry_after"] = 0.0
+        check("an unreachable source just returns nothing", fetch_fx_rate("USD", "THB") is None)
+        globals()["FX_URL_TEMPLATE"] = ""
+        globals()["_fx_retry_after"] = 0.0
+
+        status, fx = call("GET", "/api/fx", staff_token)
+        check("with no rate source there's an honest fallback",
+              status == 200 and fx["source"] == "fallback" and fx["stale"] is True, fx)
+
+        original_fetch, fetch_calls = fetch_fx_rate, {"n": 0}
+
+        def stub_fetch(base, quote, as_of=None):
+            fetch_calls["n"] += 1
+            return 32.4567, as_of or date.today().isoformat(), "stub-source"
+
+        fetch_fx_rate = stub_fetch
+        try:
+            status, fx = call("POST", "/api/fx/refresh", admin_token, {})
+            check("an administrator can pull today's rate",
+                  status == 200 and round(fx["rate"], 4) == 32.4567 and fx["stale"] is False, fx)
+            status, _ = call("POST", "/api/fx/refresh", staff_token, {})
+            check("ordinary staff can't", status == 403, status)
+
+            before = fetch_calls["n"]
+            call("GET", "/api/catalogue", customer_token)
+            call("GET", "/api/catalogue", customer_token)
+            check("a rate is fetched once a day, not once a page", fetch_calls["n"] == before, fetch_calls["n"])
+
+            status, catalogue = call("GET", "/api/catalogue", customer_token)
+            room = [i for i in catalogue["items"] if i["code"] == "ACC-03A"][0]
+            check("the price list converts at that rate",
+                  room["approx_thb"] == round(85 * 32.4567, 2), room["approx_thb"])
+            check("and says which rate it used",
+                  catalogue["fx"]["source"] == "stub-source" and catalogue["fx"]["as_of"] == date.today().isoformat(),
+                  catalogue["fx"])
+
+            # a payment records the rate of the day it moved
+            status, usd_order = call("POST", "/api/orders", customer_token, {
+                "service_type": "package",
+                "items": [{"code": "ACC-03A", "quantities": {"rooms": 1, "nights": 2}}]})
+            usd_order_id = usd_order["id"]
+            call("POST", f"/api/orders/{usd_order_id}/quote", staff_token, {})
+            call("POST", f"/api/orders/{usd_order_id}/status", customer_token, {"status": "confirmed"})
+            status, _ = call("POST", f"/api/orders/{usd_order_id}/payments", staff_token,
+                             {"amount": 100, "method": "bank_transfer"})
+            status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
+            recorded = payments[0]
+            check("a payment stores the rate that applied",
+                  round(recorded["fx_rate"], 4) == 32.4567 and recorded["fx_amount"] == 3245.67
+                  and recorded["fx_currency"] == "THB", recorded)
+            check("and where that rate came from",
+                  recorded["fx_source"] == "stub-source" and recorded["fx_as_of"] == date.today().isoformat(),
+                  recorded)
+
+            # what the bank actually gave wins over any reference rate
+            status, _ = call("POST", f"/api/orders/{usd_order_id}/payments", staff_token,
+                             {"amount": 70, "method": "bank_transfer", "local_amount": 2226.00})
+            status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
+            banked = payments[-1]
+            check("staff can record what the bank actually credited",
+                  banked["fx_amount"] == 2226.00 and banked["fx_source"] == "bank"
+                  and round(banked["fx_rate"], 4) == 31.8, banked)
+
+            # an invoice pins its rate at issue
+            status, inv_order = call("POST", "/api/orders", staff_token, {
+                "service_type": "package", "customer_id": 5,
+                "items": [{"code": "ACC-01A", "quantities": {"rooms": 1, "nights": 1}}]})
+            call("POST", f"/api/orders/{inv_order['id']}/quote", staff_token, {})
+            call("POST", f"/api/orders/{inv_order['id']}/status", biz_admin_token, {"status": "confirmed"})
+            for target in ("in_progress", "completed"):
+                call("POST", f"/api/orders/{inv_order['id']}/status", staff_token, {"status": target})
+            status, invoice = call("POST", "/api/organizations/1/invoices/generate", staff_token,
+                                   {"period_start": period_start, "period_end": period_end, "currency": "USD"})
+            check("an invoice pins the rate it was issued at",
+                  status == 201 and round(invoice["fx_rate"], 4) == 32.4567
+                  and invoice["approx_local"] == round(invoice["total_amount"] * 32.4567, 2), invoice)
+
+            status, data = call("POST", "/api/fx", admin_token, {"rate": 35.0})
+            check("an administrator can set the rate by hand",
+                  status == 200 and data["rate"] == 35.0 and data["source"] == "manual", data)
+            status, data = call("POST", "/api/fx", customer_token, {"rate": 1})
+            check("customers can't touch the rate", status == 403, status)
+            status, data = call("POST", "/api/fx", admin_token, {"rate": 0})
+            check("a rate of zero is refused", status == 400, status)
+
+            status, reread = call("GET", f"/api/invoices/{invoice['id']}", staff_token)
+            check("a later rate change doesn't move an issued invoice",
+                  round(reread["fx_rate"], 4) == 32.4567 and reread["approx_local"] == invoice["approx_local"],
+                  reread)
+            status, payments = call("GET", f"/api/orders/{usd_order_id}/payments", staff_token)
+            check("nor a payment already recorded", round(payments[0]["fx_rate"], 4) == 32.4567, payments[0])
+
+            status, data = call("GET", "/api/orders/" + str(usd_order_id), customer_token)
+            check("today's figures do follow the new rate",
+                  data["approx_thb"] == round(data["total_amount"] * 35.0, 2), data["approx_thb"])
+
+            status, fx = call("GET", "/api/fx", staff_token)
+            check("the rate history is kept", status == 200 and len(fx["history"]) >= 1, fx.get("history"))
+            status, fx = call("GET", "/api/fx?date=2026-01-05", staff_token)
+            check("a past day is looked up at that day's rate",
+                  fx["as_of"] == "2026-01-05" and fx["stale"] is False, fx)
+
+            # the background updater, run once inline so the test is deterministic
+            conn = connect_db()
+            conn.execute("DELETE FROM exchange_rates WHERE as_of = ?", (date.today().isoformat(),))
+            conn.commit()
+            FX_PROVIDER = "stub"
+            FX_PROVIDERS["stub"] = "https://example.invalid/{base}{quote}{date}"
+            start_fx_updater(once=True).join(timeout=5)
+            cached = conn.execute("SELECT * FROM exchange_rates WHERE as_of = ?",
+                                  (date.today().isoformat(),)).fetchone()
+            check("the daily updater caches a rate on its own",
+                  cached is not None and round(cached["rate"], 4) == 32.4567, dict(cached) if cached else None)
+            FX_PROVIDERS.pop("stub", None)
+            FX_PROVIDER = "none"
+            check("with no source configured the updater stays out of the way",
+                  start_fx_updater(once=True) is None)
+            conn.close()
+        finally:
+            fetch_fx_rate = original_fetch
+
+        # With the source unreachable, an uncached day falls back to the most
+        # recent rate we do have — and says so rather than pretending.
+        status, fx = call("GET", "/api/fx?date=2026-02-20", staff_token)
+        check("an unreachable source falls back to the last known rate",
+              fx["stale"] is True and fx["as_of"] == "2026-01-05", fx)
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -5481,7 +6035,8 @@ def run_selftest():
 
 def parse_args(argv):
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
-               "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv}
+               "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
+               "fx_updater": "--no-fx" not in argv}
     for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
         if flag in argv:
             index = argv.index(flag)
@@ -5498,5 +6053,13 @@ if __name__ == "__main__":
     init_db(reset=opts["reset"])
     if JWT_SECRET_KEY == DEV_SECRET_KEY:
         print("! Using the built-in development signing key — set PORTAL_SECRET_KEY before deploying.")
+    # Flask's reloader runs this file twice; only the serving process polls.
+    if opts["fx_updater"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+        if start_fx_updater():
+            print(f"Exchange rates: {FX_PROVIDER}, refreshed every {FX_REFRESH_HOURS:g}h "
+                  f"({CATALOGUE_CURRENCY}->{LOCAL_CURRENCY})")
+        else:
+            print(f"Exchange rates: no source configured — falling back to {FX_FALLBACK_RATE:g} "
+                  f"{LOCAL_CURRENCY}/{CATALOGUE_CURRENCY} until an administrator sets one.")
     print(f"Order Portal on http://{opts['host']}:{opts['port']}  (database: {DB_PATH})")
     app.run(debug=opts["debug"], host=opts["host"], port=opts["port"])
