@@ -84,10 +84,54 @@ separately and carries what a sanctioned event needs:
   already round someone's neck. `/gate.html` checks a card by scanning or
   typing its number, without signing in, and shows only who it is, what it
   opens and whether it's still valid.
+- **Results come out of the scoring system.** Whatever the discipline was
+  scored on, its export loads straight in — see below.
 - **The team's booking and their entries are one engagement.** Redeeming the
   code opens a booking order, so rooming, transport, invoicing and payment all
   work exactly as they do for a camp — and entry fees land on that order when
   the registration is submitted.
+
+### Results, medals and records
+
+`/results.html` is the scoreboard, and the place staff load results from
+whatever software the discipline was scored on:
+
+| Discipline | Scored on | Load it as |
+|---|---|---|
+| Swimming, masters, open water | Hy-Tek Meet Manager, Splash Swim Meet | Lenex `.lef` or `.lxf` |
+| Artistic swimming | ISS | CSV export |
+| Diving | DiveRecorder | CSV export |
+| Water polo | scored by hand | CSV, pasted table, or typed in one at a time |
+
+Hy-Tek's own `.hy3` is a proprietary fixed-offset format and is not parsed:
+Meet Manager exports Lenex from **File › Export › Results for Team Manager**,
+and that is what the importer asks for — it says so if a `.hy3` is uploaded.
+
+- **Lenex is read properly.** Events, sessions, clubs, athletes, relays,
+  results, statuses and the rankings a file carries; zipped `.lxf` files are
+  unwrapped first.
+- **CSV columns are recognised by their heading** — event, athlete, club,
+  place, time, score, round, heat, lane, status, and a good many spellings of
+  each. Odd exports can pass a column mapping. Rows that don't fit are
+  reported rather than dropped silently.
+- **Everything is matched back.** Races onto the programme by code or by
+  distance, stroke, gender and relay count; swimmers onto the athletes their
+  federation registered, by name and date of birth. What can't be matched is
+  kept exactly as it was typed, so a result nobody can match is still a
+  result.
+- **Races the file didn't rank get ranked** — fastest time, or highest score
+  for the judged disciplines — dead heats share a place, and a DNS, DNF or
+  DSQ never gets one.
+- **Medals come from the deciding round** of each event and age group: the
+  final if there was one, otherwise whatever round decided it. The tally
+  orders teams by golds, then silvers, then bronzes.
+- **Records are flagged automatically.** Put the marks the organisers publish
+  on file — world, Asian, championship, meet, national — and any swim that
+  goes under one is marked on the scoreboard and listed as a highlight.
+- **Nothing is public until staff publish it.** Until then only staff see
+  results; publishing emails every team contact. Re-importing a corrected
+  file replaces that race rather than doubling it, and any import can be
+  taken back out again in one click.
 
 ## What it does
 
@@ -169,9 +213,9 @@ separately and carries what a sanctioned event needs:
   transport runs with their route, sessions starting and ending, every
   arrival and departure with flight number and time — grouped by day and
   printable.
-- **Exports for the back office.** Rooming lists and movements per order, and
-  every payment with the rate it went through at and the receipt it was issued
-  under, all as CSV.
+- **Exports for the back office.** Rooming lists and movements per order,
+  competition entries and results, and every payment with the rate it went
+  through at and the receipt it was issued under, all as CSV.
 - **Staff queue** with search, filters, sorting and pagination, plus a
   dashboard: open work, what's due, revenue, margin, outstanding money, team
   load and what needs attention.
@@ -197,6 +241,7 @@ frontend and test suite in one file, in that order. The sections are:
 | Competitions | events, regulation, prices, invitation codes |
 | Delegations | a team's registration: people, entries, submission and review |
 | Accreditation | card stock sizes, Code 128, issuing and the gate check |
+| Results | the Lenex and CSV importers, ranking, medals and records |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
 | Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
@@ -217,7 +262,8 @@ sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day
 sheet), `/competitions.html` and `/competition.html` (competition setup),
 `/join.html` and `/team.html` (a federation's own registration),
 `/cards.html` (accreditation design and printing), `/gate.html` (card check),
-`/accounts.html` (user accounts).
+`/results.html` (results, medal tally and records), `/accounts.html`
+(user accounts).
 
 ### Currency and exchange rates
 
@@ -289,11 +335,13 @@ current one.
   charge rather than redirecting and waiting on a webhook.
 - Emailing a customer their temporary password: an administrator reads it off
   the screen once and passes it on.
+- A standing records database across meets: records are held per competition
+  (plus any marked as applying everywhere), not accumulated from past results.
 
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 336 checks: signup for both account types (and that signup
+database and runs 376 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -302,6 +350,9 @@ page rendering, rosters and rooming, payment verification and receipts,
 tamper detection on the payment ledger, the signed gateway webhook, upload
 type rejection, login throttling, exchange rates (including the HTTP fetch
 itself, against a local stand-in source, and what happens when that source is
-unreachable), and
-the schema upgrade path — including rebuilding an older `orders` table in
+unreachable), competitions end to end — programme, prices, reference codes, a
+federation registering, entries, accreditation cards and the gate — results
+imported from a Lenex file and from CSV (including the ranking, the medal
+tally, record flagging, replacing a re-imported race and undoing an import),
+and the schema upgrade path — including rebuilding an older `orders` table in
 place. It makes no network calls. Run it after any change in here.

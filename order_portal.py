@@ -41,8 +41,10 @@ Demo accounts (password shown) — see seed_demo_data() below for the full list:
     alex@globex.example / password123      (business admin, Globex)
 """
 
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -52,8 +54,11 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ElementTree
+import zipfile
 from email.message import EmailMessage
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
@@ -218,6 +223,7 @@ CREATE TABLE IF NOT EXISTS competitions (
                       CHECK (status IN ('draft','open','entries_closed','running','complete','cancelled')),
     contact_email     TEXT,
     notes             TEXT,
+    results_published INTEGER NOT NULL DEFAULT 0,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
@@ -326,6 +332,72 @@ CREATE TABLE IF NOT EXISTS athlete_entries (
                          CHECK (status IN ('entered','accepted','withdrawn','rejected')),
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (participant_id, competition_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS competition_results (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id       INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    delegation_id        INTEGER REFERENCES delegations(id),
+    participant_id       INTEGER REFERENCES participants(id),
+    discipline           TEXT,
+    event_code           TEXT,
+    event_name           TEXT,
+    age_group            TEXT,
+    athlete_name         TEXT,
+    team_name            TEXT,
+    country              TEXT,
+    round                TEXT,
+    heat                 INTEGER,
+    lane                 INTEGER,
+    place                INTEGER,
+    result_time          TEXT,
+    result_seconds       REAL,
+    score                REAL,
+    points               REAL,
+    status               TEXT NOT NULL DEFAULT 'OK',
+    medal                TEXT,
+    record_flag          TEXT,
+    note                 TEXT,
+    source               TEXT,
+    import_id            INTEGER,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS result_imports (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    filename       TEXT,
+    format         TEXT,
+    rows_read      INTEGER NOT NULL DEFAULT 0,
+    rows_saved     INTEGER NOT NULL DEFAULT 0,
+    warnings       TEXT,
+    created_by     INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS competition_records (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER REFERENCES competitions(id),
+    record_type    TEXT NOT NULL DEFAULT 'MR',
+    discipline     TEXT NOT NULL DEFAULT 'swimming',
+    gender         TEXT NOT NULL DEFAULT 'X' CHECK (gender IN ('M','F','X')),
+    distance       INTEGER,
+    stroke         TEXT,
+    relay_count    INTEGER NOT NULL DEFAULT 1,
+    course         TEXT,
+    age_group      TEXT,
+    event_code     TEXT,
+    holder         TEXT,
+    country        TEXT,
+    record_time    TEXT,
+    record_seconds REAL,
+    record_score   REAL,
+    set_on         TEXT,
+    set_at         TEXT,
+    note           TEXT,
+    created_by     INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS accreditation_templates (
@@ -564,6 +636,10 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 # column additions and table rebuilds below — an index on a column an older
 # database hasn't gained yet would fail on startup.
 SCHEMA_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_results_competition ON competition_results(competition_id);
+CREATE INDEX IF NOT EXISTS idx_results_event ON competition_results(competition_event_id);
+CREATE INDEX IF NOT EXISTS idx_results_import ON competition_results(import_id);
+CREATE INDEX IF NOT EXISTS idx_records_competition ON competition_records(competition_id);
 CREATE INDEX IF NOT EXISTS idx_accreditations_competition ON accreditations(competition_id);
 CREATE INDEX IF NOT EXISTS idx_accreditations_participant ON accreditations(participant_id);
 CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competition_id);
@@ -610,11 +686,6 @@ COLUMN_ADDITIONS = {
         ("phone", "TEXT"),
         ("country", "TEXT"),
     ],
-    "orders": [
-        ("vendor_id", "INTEGER REFERENCES vendors(id)"),
-        ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
-        ("due_at", "TEXT"),
-    ],
     "invoices": [
         ("reference", "TEXT"),
         ("paid_at", "TEXT"),
@@ -652,8 +723,14 @@ COLUMN_ADDITIONS = {
         ("competition_rate_id", "INTEGER REFERENCES competition_rates(id)"),
     ],
     "orders": [
+        ("vendor_id", "INTEGER REFERENCES vendors(id)"),
+        ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
+        ("due_at", "TEXT"),
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
         ("delegation_id", "INTEGER REFERENCES delegations(id)"),
+    ],
+    "competitions": [
+        ("results_published", "INTEGER NOT NULL DEFAULT 0"),
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
@@ -6306,6 +6383,1191 @@ def accreditation_barcode(accreditation_id):
 
 
 # --------------------------------------------------------------------------
+# Results — what the scoring system produced
+#
+# Every discipline scores on different software, and none of them talk to each
+# other. What they do all have is an export:
+#
+#   Swimming / masters / open water  Hy-Tek Meet Manager and Splash Swim Meet
+#                                    both export Lenex (.lef, or .lxf zipped).
+#                                    Lenex is the World Aquatics interchange
+#                                    format, so it is the one we read.
+#   Artistic swimming (ISS)          Results export to CSV.
+#   Diving (DiveRecorder)            Results export to CSV.
+#   Water polo                       Scored by hand; typed in or pasted as CSV.
+#
+# Hy-Tek's own .hy3 is a proprietary fixed-offset format we will not guess at:
+# Meet Manager exports Lenex from the same menu, and that is what we ask for.
+#
+# Anything imported is matched back onto the programme and the registered
+# athletes where it can be, and kept as plain text where it can't — a result
+# nobody can match is still a result, and staff can fix the spelling later.
+# --------------------------------------------------------------------------
+
+RESULT_ROUNDS = {
+    "TIM": "Timed final",
+    "FIN": "Final",
+    "SEM": "Semi-final",
+    "QUA": "Quarter-final",
+    "PRE": "Preliminary",
+    "FHT": "Fastest heat",
+    "SOP": "Swim-off",
+}
+# When the same event has more than one round, the medals come from the first
+# of these that is actually present.
+DECIDING_ROUNDS = ["FIN", "TIM", "FHT", "SEM", "PRE", "QUA", "SOP"]
+
+_ROUND_WORDS = {
+    "FINAL": "FIN", "FINALS": "FIN", "F": "FIN", "A FINAL": "FIN", "A-FINAL": "FIN",
+    "GRAND FINAL": "FIN", "FREE FINAL": "FIN", "TECHNICAL FINAL": "FIN",
+    "TIMED FINAL": "TIM", "TIMED FINALS": "TIM", "TF": "TIM", "T": "TIM", "HEATS": "TIM",
+    "SEMI": "SEM", "SEMIFINAL": "SEM", "SEMI-FINAL": "SEM", "SEMI FINAL": "SEM", "S": "SEM",
+    "QUARTER": "QUA", "QUARTERFINAL": "QUA", "QUARTER-FINAL": "QUA",
+    "PRELIM": "PRE", "PRELIMS": "PRE", "PRELIMINARY": "PRE", "P": "PRE", "HEAT": "PRE",
+    "FASTEST HEAT": "FHT", "SWIM-OFF": "SOP", "SWIMOFF": "SOP", "SOS": "SOP", "SOF": "SOP",
+}
+
+RESULT_STATUS_LABELS = {
+    "OK": "Placed",
+    "DNS": "Did not start",
+    "DNF": "Did not finish",
+    "DSQ": "Disqualified",
+    "WDR": "Withdrawn",
+    "EXH": "Exhibition (not ranked)",
+    "SICK": "Withdrawn — medical",
+}
+_STATUS_WORDS = {
+    "": "OK", "OK": "OK", "FINISHED": "OK", "COMPLETED": "OK", "RANKED": "OK",
+    "DNS": "DNS", "NS": "DNS", "DID NOT START": "DNS", "NO SHOW": "DNS", "SCR": "DNS", "SCRATCH": "DNS",
+    "DNF": "DNF", "NF": "DNF", "DID NOT FINISH": "DNF",
+    "DQ": "DSQ", "DSQ": "DSQ", "DISQUALIFIED": "DSQ",
+    "WDR": "WDR", "WD": "WDR", "WITHDRAWN": "WDR",
+    "EXH": "EXH", "EXHIBITION": "EXH",
+    "SICK": "SICK",
+}
+RANKED_STATUSES = ("OK",)
+
+MEDAL_BY_PLACE = {1: "gold", 2: "silver", 3: "bronze"}
+MEDAL_LABELS = {"gold": "Gold", "silver": "Silver", "bronze": "Bronze"}
+
+# Strongest first — a swim can break several records at once and we show the
+# biggest one.
+RECORD_TYPES = {
+    "WR": "World record",
+    "WJR": "World junior record",
+    "AR": "Asian record",
+    "SEA": "SEA Games record",
+    "CR": "Championship record",
+    "MR": "Meet record",
+    "NR": "National record",
+}
+RECORD_ORDER = ["WR", "WJR", "AR", "SEA", "CR", "MR", "NR"]
+
+# Disciplines where a higher score wins rather than a lower time.
+JUDGED_DISCIPLINES = ("diving", "artistic")
+
+
+def normalise_key(value):
+    """Fold a name down to something two spellings of it can agree on."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"[^a-z0-9 ]+", " ", text.lower())
+    return " ".join(text.split())
+
+
+def result_round(value, default="FIN"):
+    text = str(value or "").strip().upper()
+    if not text:
+        return default
+    if text in RESULT_ROUNDS:
+        return text
+    return _ROUND_WORDS.get(text, text[:3] if text[:3] in RESULT_ROUNDS else default)
+
+
+def result_status(value):
+    text = str(value or "").strip().upper()
+    return _STATUS_WORDS.get(text, "OK")
+
+
+def parse_result_time(value):
+    """Times as they come out of a scoring system. Returns (text, seconds).
+
+    Anything that isn't a time — an empty cell, 'NT', 'DNS' — comes back as
+    (None, None) rather than blowing up a 400-row import over one cell.
+    """
+    text = str(value or "").strip()
+    if not text or text.upper() in ("NT", "N/A", "-", "--", "0", "00:00:00.00"):
+        return None, None
+    try:
+        stored = normalise_swim_time(text)
+    except ApiError:
+        return None, None
+    return stored, swim_time_to_seconds(stored)
+
+
+def parse_number(value):
+    text = str(value or "").strip().replace(",", ".")
+    if not text:
+        return None
+    match = re.search(r"-?\d+(?:\.\d+)?", text)
+    return float(match.group()) if match else None
+
+
+def parse_place(value):
+    """'1', '1.', 'T1', '=2' — all mean a place. Anything else means none."""
+    text = str(value or "").strip().upper().lstrip("T=").rstrip(".")
+    if not text.isdigit():
+        return None
+    place = int(text)
+    return place if 0 < place < 10000 else None
+
+
+# ---- Lenex (.lef / .lxf) ------------------------------------------------------
+
+def _tag(element):
+    return element.tag.split("}")[-1].upper()
+
+
+def _kids(element, name):
+    if element is None:
+        return []
+    return [child for child in element if _tag(child) == name]
+
+
+def _descendants(element, name):
+    if element is None:
+        return []
+    return [node for node in element.iter() if _tag(node) == name]
+
+
+def _attr(element, name, default=None):
+    if element is None:
+        return default
+    for key, value in element.attrib.items():
+        if key.split("}")[-1].lower() == name:
+            return value
+    return default
+
+
+def lenex_root(data):
+    """Unwrap .lxf (a zipped .lef) and hand back the parsed XML."""
+    if data[:2] == b"PK":
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+                names = [n for n in bundle.namelist() if n.lower().endswith((".lef", ".xml"))]
+                if not names:
+                    names = [n for n in bundle.namelist() if not n.endswith("/")]
+                if not names:
+                    raise ApiError("That .lxf file is empty")
+                if any(n.lower().endswith(".hy3") for n in bundle.namelist()):
+                    raise ApiError(HYTEK_ADVICE)
+                data = bundle.read(names[0])
+        except zipfile.BadZipFile:
+            raise ApiError("That file looks like a zip but couldn't be opened")
+    try:
+        return ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        raise ApiError(f"That doesn't read as Lenex XML ({exc})")
+
+
+HYTEK_ADVICE = ("Hy-Tek's own .hy3 file can't be read here. In Meet Manager choose "
+                "File › Export › Results for Team Manager and pick Lenex (.lef or .lxf) — "
+                "that's the World Aquatics format and it imports straight in.")
+
+
+def parse_lenex(data):
+    """Pull results out of a Lenex file.
+
+    Returns (meta, rows, warnings). Each row is a plain dict; nothing is
+    matched to our own programme or people yet.
+    """
+    root = lenex_root(data)
+    rows, warnings = [], []
+    meta = {"format": "lenex"}
+    meets = _descendants(root, "MEET")
+    if not meets:
+        raise ApiError("No meet was found in that Lenex file")
+    for meet in meets:
+        meta.setdefault("meet_name", _attr(meet, "name"))
+        meta.setdefault("course", _attr(meet, "course"))
+        meta.setdefault("city", _attr(meet, "city"))
+
+        events, places, age_groups = {}, {}, {}
+        for event in _descendants(meet, "EVENT"):
+            event_id = _attr(event, "eventid")
+            if not event_id:
+                continue
+            style = _kids(event, "SWIMSTYLE")
+            style = style[0] if style else None
+            events[event_id] = {
+                "number": _attr(event, "number"),
+                "round": result_round(_attr(event, "round"), default="TIM"),
+                "gender": (_attr(event, "gender") or "").upper() or None,
+                "distance": int(parse_number(_attr(style, "distance")) or 0) or None,
+                "stroke": (_attr(style, "stroke") or "").upper() or None,
+                "relay_count": int(parse_number(_attr(style, "relaycount")) or 1) or 1,
+                "name": _attr(style, "name"),
+                "code": _attr(style, "code"),
+            }
+            for group in _descendants(event, "AGEGROUP"):
+                label = _attr(group, "name") or _age_band(_attr(group, "agemin"), _attr(group, "agemax"))
+                for ranking in _descendants(group, "RANKING"):
+                    result_id = _attr(ranking, "resultid")
+                    if not result_id:
+                        continue
+                    place = parse_place(_attr(ranking, "place") or _attr(ranking, "order"))
+                    if place:
+                        places[result_id] = place
+                    if label:
+                        age_groups[result_id] = label
+
+        for club in _descendants(meet, "CLUB"):
+            team = _attr(club, "name") or _attr(club, "shortname")
+            nation = _attr(club, "nation")
+            for athlete in _descendants(club, "ATHLETE"):
+                name = " ".join(p for p in (_attr(athlete, "firstname"), _attr(athlete, "lastname")) if p)
+                for result in _descendants(athlete, "RESULT"):
+                    row = _lenex_result(result, events, places, age_groups, warnings)
+                    if row:
+                        row.update({"athlete_name": name.strip(), "team_name": team,
+                                    "country": _attr(athlete, "nation") or nation,
+                                    "date_of_birth": _attr(athlete, "birthdate"),
+                                    "gender": (_attr(athlete, "gender") or "").upper() or None})
+                        rows.append(row)
+            for relay in _descendants(club, "RELAY"):
+                relay_name = _attr(relay, "name") or team
+                for result in _kids(_kids(relay, "RESULTS")[0] if _kids(relay, "RESULTS") else None, "RESULT"):
+                    row = _lenex_result(result, events, places, age_groups, warnings)
+                    if row:
+                        row.update({"athlete_name": None, "team_name": relay_name or team,
+                                    "country": nation, "relay": True})
+                        rows.append(row)
+    if not rows:
+        warnings.append("The file parsed, but it holds no results — it may be an entries-only export.")
+    return meta, rows, warnings
+
+
+def _age_band(low, high):
+    low, high = parse_number(low), parse_number(high)
+    if low and low > 0 and high and high > 0:
+        return f"{int(low)}-{int(high)}"
+    if low and low > 0:
+        return f"{int(low)}+"
+    return None
+
+
+def _lenex_result(result, events, places, age_groups, warnings):
+    event_id = _attr(result, "eventid")
+    event = events.get(event_id)
+    if not event:
+        warnings.append(f"A result pointed at event {event_id}, which the file doesn't describe")
+        return None
+    result_id = _attr(result, "resultid")
+    time_text, seconds = parse_result_time(_attr(result, "swimtime"))
+    return {
+        "event_number": event["number"], "distance": event["distance"], "stroke": event["stroke"],
+        "relay_count": event["relay_count"], "gender": event["gender"], "event_name": event["name"],
+        "event_code": event["code"],
+        "round": result_round(_attr(result, "round"), default=event["round"]),
+        "age_group": age_groups.get(result_id),
+        "heat": int(parse_number(_attr(result, "heat") or _attr(result, "heatid")) or 0) or None,
+        "lane": int(parse_number(_attr(result, "lane")) or 0) or None,
+        "place": places.get(result_id) or parse_place(_attr(result, "place")),
+        "result_time": time_text, "result_seconds": seconds,
+        "points": parse_number(_attr(result, "points")),
+        "status": result_status(_attr(result, "status")),
+        "note": _attr(result, "comment"),
+    }
+
+
+# ---- CSV (ISS, DiveRecorder, water polo, anything typed by hand) ---------------
+
+# Header spellings we have met in the wild, folded to one meaning.
+CSV_FIELDS = {
+    "event": ["event", "event name", "eventname", "race", "discipline event", "competition"],
+    "event_code": ["event code", "eventcode", "code", "event no", "event number", "eventno"],
+    "discipline": ["discipline", "sport"],
+    "athlete_name": ["athlete", "name", "full name", "fullname", "swimmer", "diver", "competitor",
+                     "participant", "athlete name", "surname first name"],
+    "team_name": ["team", "club", "delegation", "team name", "club name", "federation", "noc"],
+    "country": ["country", "nation", "nat", "country code"],
+    "round": ["round", "phase", "stage", "session"],
+    "heat": ["heat", "flight", "group"],
+    "lane": ["lane", "position", "order"],
+    "place": ["place", "rank", "ranking", "pos", "placing", "final rank"],
+    "result_time": ["time", "result", "swim time", "swimtime", "final time", "result time"],
+    "score": ["score", "points total", "total", "total score", "final score", "goals"],
+    "points": ["points", "fina points", "world aquatics points", "difficulty"],
+    "status": ["status", "result status", "dq", "remark"],
+    "medal": ["medal"],
+    "age_group": ["age group", "agegroup", "category", "age"],
+    "gender": ["gender", "sex"],
+    "date_of_birth": ["date of birth", "dob", "birthdate", "birth date", "yob"],
+    "note": ["note", "notes", "comment", "comments"],
+}
+_CSV_LOOKUP = {normalise_key(spelling): field
+               for field, spellings in CSV_FIELDS.items() for spelling in spellings}
+
+
+def sniff_csv(text):
+    """Work out the delimiter — ISS exports semicolons, most others commas."""
+    head = text[:4096]
+    counts = {d: head.count(d) for d in (",", ";", "\t", "|")}
+    return max(counts, key=counts.get) if max(counts.values()) else ","
+
+
+def parse_results_csv(text, mapping=None):
+    """Read a results table. Columns are recognised by their heading; a
+    mapping of {column heading: field} overrides that for odd exports."""
+    text = text.lstrip("﻿")
+    reader = csv.reader(io.StringIO(text), delimiter=sniff_csv(text))
+    table = [row for row in reader if any(str(cell).strip() for cell in row)]
+    if not table:
+        raise ApiError("That file has no rows in it")
+    override = {normalise_key(k): v for k, v in (mapping or {}).items()}
+    headers = [normalise_key(cell) for cell in table[0]]
+    columns = {}
+    for index, header in enumerate(headers):
+        field = override.get(header) or _CSV_LOOKUP.get(header)
+        if field and field not in columns:
+            columns[field] = index
+    if not columns:
+        raise ApiError("None of those column headings were recognised — the first row should name the "
+                       "columns, e.g. Event, Athlete, Team, Place, Time")
+    warnings, rows = [], []
+    unknown = [table[0][i] for i, header in enumerate(headers)
+               if header and not (override.get(header) or _CSV_LOOKUP.get(header))]
+    if unknown:
+        warnings.append("Ignored columns: " + ", ".join(str(u) for u in unknown[:8]))
+
+    def cell(row, field):
+        index = columns.get(field)
+        return row[index].strip() if index is not None and index < len(row) and row[index] is not None else ""
+
+    for line_no, row in enumerate(table[1:], start=2):
+        name = cell(row, "athlete_name")
+        team = cell(row, "team_name")
+        if not name and not team:
+            warnings.append(f"Row {line_no} has neither an athlete nor a team — skipped")
+            continue
+        time_text, seconds = parse_result_time(cell(row, "result_time"))
+        status = result_status(cell(row, "status"))
+        raw_time = cell(row, "result_time").upper()
+        if raw_time in _STATUS_WORDS and _STATUS_WORDS[raw_time] != "OK":
+            status = _STATUS_WORDS[raw_time]
+        rows.append({
+            "event_name": cell(row, "event"), "event_code": cell(row, "event_code"),
+            "discipline": cell(row, "discipline") or None,
+            "athlete_name": name or None, "team_name": team or None,
+            "country": cell(row, "country") or None,
+            "gender": (cell(row, "gender") or "")[:1].upper() or None,
+            "date_of_birth": cell(row, "date_of_birth") or None,
+            "age_group": cell(row, "age_group") or None,
+            "round": result_round(cell(row, "round")),
+            "heat": int(parse_number(cell(row, "heat")) or 0) or None,
+            "lane": int(parse_number(cell(row, "lane")) or 0) or None,
+            "place": parse_place(cell(row, "place")),
+            "result_time": time_text, "result_seconds": seconds,
+            "score": parse_number(cell(row, "score")),
+            "points": parse_number(cell(row, "points")),
+            "medal": (cell(row, "medal") or "").lower() or None,
+            "status": status,
+            "note": cell(row, "note") or None,
+        })
+    return {"format": "csv", "columns": sorted(columns)}, rows, warnings
+
+
+def parse_results_file(filename, data, mapping=None, fmt="auto"):
+    name = (filename or "").lower()
+    if name.endswith((".hy3", ".hyv", ".cl2", ".zip")) and data[:2] != b"PK":
+        raise ApiError(HYTEK_ADVICE)
+    if fmt == "lenex" or (fmt == "auto" and (name.endswith((".lef", ".lxf", ".xml")) or data[:2] == b"PK"
+                                             or data.lstrip()[:5] == b"<?xml" or data.lstrip()[:6] == b"<LENEX")):
+        return parse_lenex(data)
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1")
+    return parse_results_csv(text, mapping)
+
+
+# ---- matching what came in onto the programme and the people -------------------
+
+def match_event(events, row):
+    """Find the programme event a result belongs to. Code first, then the
+    shape of the race, then the name."""
+    code = normalise_key(row.get("event_code"))
+    if code:
+        for event in events:
+            if normalise_key(event["code"]) == code:
+                return event
+    distance = row.get("distance")
+    stroke = (row.get("stroke") or "").upper()
+    if distance and stroke:
+        relay = int(row.get("relay_count") or 1)
+        gender = (row.get("gender") or "").upper()
+        band = normalise_key(row.get("age_group"))
+        shape = [e for e in events
+                 if e["distance"] == distance and (e["stroke"] or "").upper() == stroke
+                 and int(e["relay_count"] or 1) == relay
+                 and (not gender or e["gender"] == gender)]
+        if shape:
+            exact = [e for e in shape if normalise_key(e["age_group"]) == band]
+            return (exact or shape)[0]
+    name = normalise_key(row.get("event_name"))
+    if name:
+        for event in events:
+            if normalise_key(event["name"]) == name:
+                return event
+        for event in events:
+            if name and (name in normalise_key(event["name"]) or normalise_key(event["name"]) in name):
+                return event
+    return None
+
+
+def name_keys(full_name):
+    """A name and its reversal, so 'Somchai Prasert' finds 'Prasert Somchai'."""
+    key = normalise_key(full_name)
+    if not key:
+        return []
+    parts = key.split()
+    keys = {key}
+    if len(parts) > 1:
+        keys.add(" ".join(reversed(parts)))
+        keys.add(" ".join(parts[1:] + parts[:1]))
+    return list(keys)
+
+
+def build_people_index(conn, competition_id):
+    rows = conn.execute(
+        """SELECT p.id, p.full_name, p.date_of_birth, p.gender, p.delegation_id,
+                  d.name AS team, d.noc_code, d.country
+           FROM participants p JOIN delegations d ON d.id = p.delegation_id
+           WHERE d.competition_id = ?""", (competition_id,)).fetchall()
+    index = {}
+    for row in rows:
+        for key in name_keys(row["full_name"]):
+            index.setdefault(key, []).append(row)
+    return index
+
+
+def build_team_index(conn, competition_id):
+    rows = conn.execute("SELECT id, name, noc_code, country FROM delegations WHERE competition_id = ?",
+                        (competition_id,)).fetchall()
+    index = {}
+    for row in rows:
+        for key in (normalise_key(row["name"]), normalise_key(row["noc_code"]), normalise_key(row["country"])):
+            if key:
+                index.setdefault(key, row)
+    return index
+
+
+def match_person(index, row):
+    candidates = []
+    for key in name_keys(row.get("athlete_name")):
+        candidates += index.get(key, [])
+    if not candidates:
+        return None
+    if len(candidates) > 1 and row.get("date_of_birth"):
+        born = str(row["date_of_birth"])[:10]
+        narrowed = [c for c in candidates if (c["date_of_birth"] or "")[:10] == born]
+        if narrowed:
+            candidates = narrowed
+    if len({c["id"] for c in candidates}) > 1:
+        return None  # two people with the same name: leave it to a human
+    return candidates[0]
+
+
+def match_team(index, row):
+    for value in (row.get("team_name"), row.get("country")):
+        found = index.get(normalise_key(value))
+        if found:
+            return found
+    return None
+
+
+# ---- saving, placing, medals and records --------------------------------------
+
+def competition_events_list(conn, competition_id):
+    return conn.execute(
+        "SELECT * FROM competition_events WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition_id,)).fetchall()
+
+
+def is_judged(discipline):
+    return (discipline or "") in JUDGED_DISCIPLINES
+
+
+def save_results(conn, competition, meta, rows, filename, user_id, mapping=None, replace=True):
+    """Write an import to the results table, matching what can be matched."""
+    competition_id = competition["id"]
+    events = competition_events_list(conn, competition_id)
+    people = build_people_index(conn, competition_id)
+    teams = build_team_index(conn, competition_id)
+    cur = conn.execute(
+        """INSERT INTO result_imports (competition_id, filename, format, rows_read, created_by)
+           VALUES (?,?,?,?,?)""",
+        (competition_id, filename, meta.get("format"), len(rows), user_id))
+    import_id = cur.lastrowid
+
+    warnings, prepared = [], []
+    unmatched_events, unmatched_people = set(), set()
+    for row in rows:
+        event = match_event(events, row)
+        person = match_person(people, row) if row.get("athlete_name") else None
+        team = match_team(teams, row)
+        if not event:
+            label = row.get("event_name") or row.get("event_code") or "(unnamed event)"
+            unmatched_events.add(str(label))
+        if row.get("athlete_name") and not person:
+            unmatched_people.add(str(row["athlete_name"]))
+        discipline = (event["discipline"] if event else None) or row.get("discipline")
+        prepared.append({
+            "competition_event_id": event["id"] if event else None,
+            "delegation_id": (person["delegation_id"] if person else None) or (team["id"] if team else None),
+            "participant_id": person["id"] if person else None,
+            "discipline": discipline,
+            "event_code": (event["code"] if event else None) or row.get("event_code"),
+            "event_name": (event["name"] if event else None) or row.get("event_name"),
+            "age_group": row.get("age_group") or (event["age_group"] if event else None),
+            "athlete_name": row.get("athlete_name") or (person["full_name"] if person else None),
+            "team_name": row.get("team_name") or (person["team"] if person else None)
+                         or (team["name"] if team else None),
+            "country": row.get("country") or (team["noc_code"] if team else None),
+            "round": row.get("round") or "FIN",
+            "heat": row.get("heat"), "lane": row.get("lane"), "place": row.get("place"),
+            "result_time": row.get("result_time"), "result_seconds": row.get("result_seconds"),
+            "score": row.get("score"), "points": row.get("points"),
+            "status": row.get("status") or "OK",
+            "medal": row.get("medal") if row.get("medal") in MEDAL_LABELS else None,
+            "note": row.get("note"),
+        })
+
+    if replace:
+        # Re-importing a corrected file should replace that race, not double it.
+        for key in {(p["competition_event_id"], p["event_name"], p["round"]) for p in prepared}:
+            event_id, event_name, round_code = key
+            if event_id:
+                conn.execute("DELETE FROM competition_results WHERE competition_id = ? AND "
+                             "competition_event_id = ? AND round = ?", (competition_id, event_id, round_code))
+            else:
+                conn.execute("DELETE FROM competition_results WHERE competition_id = ? AND "
+                             "competition_event_id IS NULL AND IFNULL(event_name,'') = IFNULL(?,'') AND round = ?",
+                             (competition_id, event_name, round_code))
+
+    for item in prepared:
+        conn.execute(
+            """INSERT INTO competition_results
+               (competition_id, competition_event_id, delegation_id, participant_id, discipline,
+                event_code, event_name, age_group, athlete_name, team_name, country, round, heat, lane,
+                place, result_time, result_seconds, score, points, status, medal, note, source, import_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, item["competition_event_id"], item["delegation_id"], item["participant_id"],
+             item["discipline"], item["event_code"], item["event_name"], item["age_group"],
+             item["athlete_name"], item["team_name"], item["country"], item["round"], item["heat"],
+             item["lane"], item["place"], item["result_time"], item["result_seconds"], item["score"],
+             item["points"], item["status"], item["medal"], item["note"], meta.get("format"), import_id))
+
+    if unmatched_events:
+        warnings.append(f"{len(unmatched_events)} event(s) aren't on this programme and were kept as typed: "
+                        + ", ".join(sorted(unmatched_events)[:6]))
+    if unmatched_people:
+        warnings.append(f"{len(unmatched_people)} name(s) didn't match a registered athlete: "
+                        + ", ".join(sorted(unmatched_people)[:6]))
+
+    fill_missing_places(conn, competition_id, import_id)
+    recompute_medals(conn, competition_id)
+    broken = flag_records(conn, competition_id)
+    conn.execute("UPDATE result_imports SET rows_saved = ?, warnings = ? WHERE id = ?",
+                 (len(prepared), json.dumps(warnings), import_id))
+    return {
+        "import_id": import_id, "format": meta.get("format"), "rows_read": len(rows),
+        "rows_saved": len(prepared), "warnings": warnings,
+        "matched_events": sum(1 for p in prepared if p["competition_event_id"]),
+        "matched_athletes": sum(1 for p in prepared if p["participant_id"]),
+        "unmatched_events": sorted(unmatched_events), "unmatched_athletes": sorted(unmatched_people),
+        "records_broken": broken,
+    }
+
+
+def fill_missing_places(conn, competition_id, import_id):
+    """Some exports rank for you and some don't. Where a race came in with no
+    places at all, order it ourselves — fastest time, or highest score."""
+    rows = conn.execute("SELECT * FROM competition_results WHERE competition_id = ? AND import_id = ?",
+                        (competition_id, import_id)).fetchall()
+    groups = {}
+    for row in rows:
+        key = (row["competition_event_id"], row["event_name"], row["round"], row["age_group"])
+        groups.setdefault(key, []).append(row)
+    for (_event_id, _name, _round, _band), members in groups.items():
+        if any(m["place"] for m in members):
+            continue
+        judged = is_judged(members[0]["discipline"])
+        rankable = [m for m in members if m["status"] in RANKED_STATUSES
+                    and (m["score"] is not None if judged else m["result_seconds"] is not None)]
+        if not rankable:
+            continue
+        rankable.sort(key=lambda m: -m["score"] if judged else m["result_seconds"])
+        place, previous, shown = 0, None, 0
+        for index, member in enumerate(rankable, start=1):
+            value = member["score"] if judged else member["result_seconds"]
+            if previous is not None and abs(value - previous) < 1e-9:
+                place = shown  # a dead heat shares the place
+            else:
+                place, shown = index, index
+            previous = value
+            conn.execute("UPDATE competition_results SET place = ? WHERE id = ?", (place, member["id"]))
+
+
+def recompute_medals(conn, competition_id):
+    """Medals come from the deciding round of each event — the final if there
+    was one, otherwise whatever round decided it."""
+    rows = conn.execute(
+        "SELECT * FROM competition_results WHERE competition_id = ?", (competition_id,)).fetchall()
+    conn.execute("UPDATE competition_results SET medal = NULL WHERE competition_id = ? AND place IS NOT NULL",
+                 (competition_id,))
+    groups = {}
+    for row in rows:
+        key = (row["competition_event_id"], row["event_name"], row["age_group"])
+        groups.setdefault(key, []).append(row)
+    for members in groups.values():
+        rounds = {m["round"] for m in members}
+        deciding = next((r for r in DECIDING_ROUNDS if r in rounds), None)
+        if not deciding:
+            continue
+        for member in members:
+            if member["round"] != deciding or member["status"] not in RANKED_STATUSES:
+                continue
+            medal = MEDAL_BY_PLACE.get(member["place"] or 0)
+            if medal:
+                conn.execute("UPDATE competition_results SET medal = ? WHERE id = ?", (medal, member["id"]))
+
+
+def record_matches(record, result, event, course):
+    if record["course"] and course and record["course"] != course:
+        return False
+    if record["age_group"] and normalise_key(record["age_group"]) != normalise_key(result["age_group"]):
+        return False
+    if record["event_code"] and result["event_code"]:
+        return normalise_key(record["event_code"]) == normalise_key(result["event_code"])
+    if not event:
+        return False
+    if record["distance"] and event["distance"] != record["distance"]:
+        return False
+    if record["stroke"] and (event["stroke"] or "").upper() != record["stroke"].upper():
+        return False
+    if int(record["relay_count"] or 1) != int(event["relay_count"] or 1):
+        return False
+    if record["gender"] != "X" and record["gender"] != event["gender"]:
+        return False
+    return bool(record["distance"] or record["event_code"])
+
+
+def flag_records(conn, competition_id):
+    """Mark every swim that went under a record we hold on file."""
+    competition = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
+    records = conn.execute(
+        "SELECT * FROM competition_records WHERE competition_id IS NULL OR competition_id = ?",
+        (competition_id,)).fetchall()
+    results = conn.execute(
+        """SELECT r.*, e.distance AS e_distance, e.stroke AS e_stroke, e.gender AS e_gender,
+                  e.relay_count AS e_relay
+           FROM competition_results r LEFT JOIN competition_events e ON e.id = r.competition_event_id
+           WHERE r.competition_id = ?""", (competition_id,)).fetchall()
+    broken = []
+    for result in results:
+        flags = []
+        if result["status"] in RANKED_STATUSES and records:
+            event = ({"distance": result["e_distance"], "stroke": result["e_stroke"],
+                      "gender": result["e_gender"], "relay_count": result["e_relay"]}
+                     if result["competition_event_id"] else None)
+            for record in records:
+                if not record_matches(record, result, event, competition["course"]):
+                    continue
+                if (record["record_seconds"] and result["result_seconds"]
+                        and result["result_seconds"] < record["record_seconds"] - 1e-9):
+                    flags.append(record["record_type"])
+                elif (record["record_score"] and result["score"]
+                        and result["score"] > record["record_score"] + 1e-9):
+                    flags.append(record["record_type"])
+        flags = [code for code in RECORD_ORDER if code in flags] or sorted(set(flags))
+        value = ",".join(flags) or None
+        if value != result["record_flag"]:
+            conn.execute("UPDATE competition_results SET record_flag = ? WHERE id = ?", (value, result["id"]))
+        if value:
+            broken.append({"result_id": result["id"], "athlete": result["athlete_name"] or result["team_name"],
+                           "event": result["event_name"], "time": result["result_time"], "records": flags})
+    return broken
+
+
+# ---- the API -------------------------------------------------------------------
+
+def result_to_json(row):
+    return {
+        "id": row["id"], "competition_event_id": row["competition_event_id"],
+        "event_code": row["event_code"], "event_name": row["event_name"],
+        "discipline": row["discipline"], "age_group": row["age_group"],
+        "delegation_id": row["delegation_id"], "participant_id": row["participant_id"],
+        "athlete_name": row["athlete_name"], "team_name": row["team_name"], "country": row["country"],
+        "round": row["round"], "round_label": RESULT_ROUNDS.get(row["round"], row["round"]),
+        "heat": row["heat"], "lane": row["lane"], "place": row["place"],
+        "result_time": row["result_time"], "result_seconds": row["result_seconds"],
+        "score": row["score"], "points": row["points"],
+        "status": row["status"], "status_label": RESULT_STATUS_LABELS.get(row["status"], row["status"]),
+        "medal": row["medal"], "medal_label": MEDAL_LABELS.get(row["medal"] or ""),
+        "record_flag": row["record_flag"],
+        "records": [{"code": c, "label": RECORD_TYPES.get(c, c)} for c in (row["record_flag"] or "").split(",") if c],
+        "note": row["note"], "source": row["source"], "import_id": row["import_id"],
+    }
+
+
+def results_are_visible(conn, competition, user):
+    """Staff always; everyone else once results are published."""
+    if is_staff(user):
+        return True
+    return bool(competition["results_published"])
+
+
+def require_results_access(conn, competition, user):
+    if not results_are_visible(conn, competition, user):
+        raise Forbidden("Results for this competition haven't been published yet")
+
+
+@app.post("/api/competitions/<int:competition_id>/results/import")
+@require_auth
+@require_role(*STAFF_ROLES)
+def import_results(competition_id):
+    """Take a file straight out of the scoring system.
+
+    Lenex from Meet Manager or Swim Meet; CSV from ISS, DiveRecorder or a
+    hand-kept water polo sheet. Send it as a file upload, or paste the table
+    as JSON {"text": "..."}.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    upload = request.files.get("file")
+    mapping, fmt = None, "auto"
+    if upload is not None:
+        data = upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+        filename = clean_text(upload.filename, "File name", max_length=120) or "results"
+        fmt = clean_text(request.form.get("format"), max_length=10) or "auto"
+        if request.form.get("mapping"):
+            try:
+                mapping = json.loads(request.form["mapping"])
+            except ValueError:
+                raise ApiError("The column mapping wasn't valid JSON")
+    else:
+        data = body()
+        text = data.get("text")
+        if not text or not str(text).strip():
+            raise ApiError("Upload a results file, or paste the table into the box")
+        filename = clean_text(data.get("filename"), "File name", max_length=120) or "pasted.csv"
+        fmt = clean_text(data.get("format"), max_length=10) or "auto"
+        mapping = data.get("mapping") if isinstance(data.get("mapping"), dict) else None
+        data = str(text).encode("utf-8")
+    if not data:
+        raise ApiError("That file is empty")
+
+    meta, rows, warnings = parse_results_file(filename, data, mapping, fmt)
+    if not rows:
+        raise ApiError("No results were found in that file. " + (" ".join(warnings) if warnings else ""))
+    summary = save_results(conn, competition, meta, rows, filename, g.current_user["sub"], mapping)
+    summary["warnings"] = warnings + summary["warnings"]
+    conn.execute("UPDATE result_imports SET warnings = ? WHERE id = ?",
+                 (json.dumps(summary["warnings"]), summary["import_id"]))
+    audit(conn, "results.import", "competition", competition_id,
+          f"{filename}: {summary['rows_saved']} of {summary['rows_read']} rows ({meta.get('format')})")
+    conn.commit()
+    return jsonify(summary), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/results")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_result(competition_id):
+    """One result, typed in — a water polo match, or a correction."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    event = None
+    if data.get("competition_event_id"):
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (data["competition_event_id"], competition_id)).fetchone()
+        if not event:
+            raise NotFound("That event isn't on this competition's programme")
+    name = clean_text(data.get("athlete_name"), "Athlete", max_length=120)
+    team = clean_text(data.get("team_name"), "Team", max_length=120)
+    if not name and not team:
+        raise ApiError("A result needs an athlete or a team")
+    time_text, seconds = parse_result_time(data.get("result_time"))
+    participant_id, delegation_id = data.get("participant_id"), data.get("delegation_id")
+    if participant_id:
+        person = conn.execute(
+            """SELECT p.*, d.name AS team FROM participants p JOIN delegations d ON d.id = p.delegation_id
+               WHERE p.id = ? AND d.competition_id = ?""", (participant_id, competition_id)).fetchone()
+        if not person:
+            raise NotFound("That athlete isn't registered for this competition")
+        name, delegation_id = name or person["full_name"], delegation_id or person["delegation_id"]
+    cur = conn.execute(
+        """INSERT INTO competition_results
+           (competition_id, competition_event_id, delegation_id, participant_id, discipline, event_code,
+            event_name, age_group, athlete_name, team_name, country, round, heat, lane, place,
+            result_time, result_seconds, score, points, status, note, source)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'manual')""",
+        (competition_id, event["id"] if event else None, delegation_id, participant_id,
+         (event["discipline"] if event else None) or clean_text(data.get("discipline"), max_length=30),
+         (event["code"] if event else None) or clean_text(data.get("event_code"), max_length=40),
+         (event["name"] if event else None) or clean_text(data.get("event_name"), "Event", max_length=160),
+         clean_text(data.get("age_group"), max_length=40) or (event["age_group"] if event else None),
+         name, team, clean_text(data.get("country"), max_length=60),
+         result_round(data.get("round")), data.get("heat"), data.get("lane"), parse_place(data.get("place")),
+         time_text, seconds, parse_number(data.get("score")), parse_number(data.get("points")),
+         result_status(data.get("status")), clean_text(data.get("note"), max_length=400)))
+    recompute_medals(conn, competition_id)
+    flag_records(conn, competition_id)
+    audit(conn, "results.add", "competition", competition_id, f"{name or team} — {data.get('event_name') or ''}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_results WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(result_to_json(row)), 201
+
+
+@app.patch("/api/results/<int:result_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_result(result_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_results WHERE id = ?", (result_id,)).fetchone()
+    if not row:
+        raise NotFound("Result not found")
+    data = body()
+    fields, params = [], []
+    if "place" in data:
+        fields.append("place = ?"); params.append(parse_place(data["place"]))
+    if "status" in data:
+        fields.append("status = ?"); params.append(result_status(data["status"]))
+    if "result_time" in data:
+        time_text, seconds = parse_result_time(data["result_time"])
+        fields += ["result_time = ?", "result_seconds = ?"]; params += [time_text, seconds]
+    if "score" in data:
+        fields.append("score = ?"); params.append(parse_number(data["score"]))
+    if "note" in data:
+        fields.append("note = ?"); params.append(clean_text(data["note"], max_length=400))
+    if "athlete_name" in data:
+        fields.append("athlete_name = ?"); params.append(clean_text(data["athlete_name"], max_length=120))
+    if "team_name" in data:
+        fields.append("team_name = ?"); params.append(clean_text(data["team_name"], max_length=120))
+    if not fields:
+        raise ApiError("Nothing to update")
+    params.append(result_id)
+    conn.execute(f"UPDATE competition_results SET {', '.join(fields)} WHERE id = ?", params)
+    recompute_medals(conn, row["competition_id"])
+    flag_records(conn, row["competition_id"])
+    audit(conn, "results.update", "result", result_id, ", ".join(f.split(" =")[0] for f in fields))
+    conn.commit()
+    updated = conn.execute("SELECT * FROM competition_results WHERE id = ?", (result_id,)).fetchone()
+    return jsonify(result_to_json(updated))
+
+
+@app.delete("/api/results/<int:result_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_result(result_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_results WHERE id = ?", (result_id,)).fetchone()
+    if not row:
+        raise NotFound("Result not found")
+    conn.execute("DELETE FROM competition_results WHERE id = ?", (result_id,))
+    recompute_medals(conn, row["competition_id"])
+    audit(conn, "results.delete", "result", result_id, row["athlete_name"] or row["team_name"] or "")
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/competitions/<int:competition_id>/results/imports")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_result_imports(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT i.*, u.name AS created_by_name,
+                  (SELECT COUNT(*) FROM competition_results r WHERE r.import_id = i.id) AS rows_kept
+           FROM result_imports i LEFT JOIN users u ON u.id = i.created_by
+           WHERE i.competition_id = ? ORDER BY i.id DESC""", (competition_id,)).fetchall()
+    return jsonify({"items": [{
+        "id": r["id"], "filename": r["filename"], "format": r["format"], "rows_read": r["rows_read"],
+        "rows_saved": r["rows_saved"], "rows_kept": r["rows_kept"], "created_at": r["created_at"],
+        "created_by": r["created_by_name"],
+        "warnings": json.loads(r["warnings"] or "[]"),
+    } for r in rows]})
+
+
+@app.delete("/api/competitions/<int:competition_id>/results/imports/<int:import_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def undo_result_import(competition_id, import_id):
+    """Wrong file, wrong meet, wrong day — take it back out again."""
+    conn = db()
+    load_competition(conn, competition_id)
+    row = conn.execute("SELECT * FROM result_imports WHERE id = ? AND competition_id = ?",
+                       (import_id, competition_id)).fetchone()
+    if not row:
+        raise NotFound("Import not found")
+    removed = conn.execute("DELETE FROM competition_results WHERE import_id = ?", (import_id,)).rowcount
+    conn.execute("DELETE FROM result_imports WHERE id = ?", (import_id,))
+    recompute_medals(conn, competition_id)
+    audit(conn, "results.undo_import", "competition", competition_id,
+          f"{row['filename']}: {removed} rows removed")
+    conn.commit()
+    return jsonify({"deleted": True, "removed": removed})
+
+
+@app.post("/api/competitions/<int:competition_id>/results/publish")
+@require_auth
+@require_role(*STAFF_ROLES)
+def publish_results(competition_id):
+    """Until this is on, only staff can see results."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    published = 1 if body().get("published", True) else 0
+    conn.execute("UPDATE competitions SET results_published = ?, updated_at = datetime('now') WHERE id = ?",
+                 (published, competition_id))
+    audit(conn, "results.publish", "competition", competition_id, "published" if published else "hidden")
+    if published and not competition["results_published"]:
+        contacts = conn.execute(
+            "SELECT DISTINCT contact_user_id AS id FROM delegations WHERE competition_id = ? "
+            "AND contact_user_id IS NOT NULL", (competition_id,)).fetchall()
+        notify_email(conn, [c["id"] for c in contacts], f"Results published — {competition['name']}",
+                     f"The results for {competition['name']} are now on the portal: "
+                     f"{portal_link(f'/results.html?id={competition_id}')}", kind="results")
+    conn.commit()
+    return jsonify({"results_published": bool(published)})
+
+
+@app.get("/api/competitions/<int:competition_id>/results")
+@require_auth
+def list_results(competition_id):
+    """Every result, grouped the way a scoreboard shows them."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    require_results_access(conn, competition, g.current_user)
+    clauses, params = ["r.competition_id = ?"], [competition_id]
+    if request.args.get("discipline"):
+        clauses.append("r.discipline = ?"); params.append(request.args["discipline"])
+    if request.args.get("event_id"):
+        clauses.append("r.competition_event_id = ?"); params.append(request.args["event_id"])
+    if request.args.get("delegation_id"):
+        clauses.append("r.delegation_id = ?"); params.append(request.args["delegation_id"])
+    if request.args.get("medals"):
+        clauses.append("r.medal IS NOT NULL")
+    search = clean_text(request.args.get("q"), max_length=60)
+    if search:
+        clauses.append("(r.athlete_name LIKE ? OR r.team_name LIKE ? OR r.event_name LIKE ?)")
+        params += [f"%{search}%"] * 3
+    rows = conn.execute(
+        f"""SELECT r.*, e.sort_order, e.session_no, e.session_date
+            FROM competition_results r LEFT JOIN competition_events e ON e.id = r.competition_event_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY IFNULL(e.sort_order, 9999), r.event_name, r.round, r.place IS NULL, r.place, r.id""",
+        params).fetchall()
+    groups, order = {}, []
+    for row in rows:
+        key = (row["competition_event_id"], row["event_name"], row["round"], row["age_group"])
+        if key not in groups:
+            groups[key] = {
+                "competition_event_id": row["competition_event_id"], "event_name": row["event_name"],
+                "event_code": row["event_code"], "discipline": row["discipline"],
+                "age_group": row["age_group"], "round": row["round"],
+                "round_label": RESULT_ROUNDS.get(row["round"], row["round"]),
+                "session_date": row["session_date"], "results": [],
+            }
+            order.append(key)
+        groups[key]["results"].append(result_to_json(row))
+    disciplines = sorted({r["discipline"] for r in rows if r["discipline"]})
+    return jsonify({
+        "competition": {"id": competition["id"], "name": competition["name"],
+                        "course": competition["course"], "status": competition["status"],
+                        "results_published": bool(competition["results_published"])},
+        "can_edit": is_staff(g.current_user),
+        "disciplines": [{"key": d, "label": DISCIPLINES.get(d, {}).get("label", humanise(d))} for d in disciplines],
+        "count": len(rows), "events": [groups[k] for k in order],
+    })
+
+
+@app.get("/api/competitions/<int:competition_id>/medals")
+@require_auth
+def medal_tally(competition_id):
+    """Golds first, then silvers, then bronzes — the table everyone looks at."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    require_results_access(conn, competition, g.current_user)
+    rows = conn.execute(
+        """SELECT r.*, d.name AS delegation_name, d.noc_code
+           FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
+           WHERE r.competition_id = ? AND r.medal IS NOT NULL
+           ORDER BY r.event_name, r.place""", (competition_id,)).fetchall()
+    tally = {}
+    for row in rows:
+        team = row["delegation_name"] or row["team_name"] or row["country"] or "Unattached"
+        entry = tally.setdefault(team, {"team": team, "noc_code": row["noc_code"] or row["country"],
+                                        "delegation_id": row["delegation_id"],
+                                        "gold": 0, "silver": 0, "bronze": 0, "total": 0})
+        entry[row["medal"]] += 1
+        entry["total"] += 1
+    table = sorted(tally.values(), key=lambda e: (-e["gold"], -e["silver"], -e["bronze"], e["team"]))
+    for index, entry in enumerate(table, start=1):
+        entry["rank"] = index if index == 1 or (entry["gold"], entry["silver"], entry["bronze"]) != (
+            table[index - 2]["gold"], table[index - 2]["silver"], table[index - 2]["bronze"]) else table[index - 2]["rank"]
+    records = conn.execute(
+        """SELECT r.*, d.name AS delegation_name FROM competition_results r
+           LEFT JOIN delegations d ON d.id = r.delegation_id
+           WHERE r.competition_id = ? AND r.record_flag IS NOT NULL AND r.record_flag <> ''
+           ORDER BY r.event_name, r.place""", (competition_id,)).fetchall()
+    return jsonify({
+        "competition": {"id": competition["id"], "name": competition["name"],
+                        "results_published": bool(competition["results_published"])},
+        "tally": table,
+        "medallists": [dict(result_to_json(r), delegation_name=r["delegation_name"]) for r in rows],
+        "records": [dict(result_to_json(r), delegation_name=r["delegation_name"]) for r in records],
+    })
+
+
+@app.get("/api/competitions/<int:competition_id>/results.csv")
+@require_auth
+def results_csv(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    require_results_access(conn, competition, g.current_user)
+    rows = conn.execute(
+        """SELECT r.*, e.sort_order FROM competition_results r
+           LEFT JOIN competition_events e ON e.id = r.competition_event_id
+           WHERE r.competition_id = ?
+           ORDER BY IFNULL(e.sort_order, 9999), r.event_name, r.round, r.place IS NULL, r.place""",
+        (competition_id,)).fetchall()
+    return csv_response(
+        [[r["event_code"] or "", r["event_name"] or "", r["discipline"] or "", r["age_group"] or "",
+          RESULT_ROUNDS.get(r["round"], r["round"] or ""), r["heat"] or "", r["lane"] or "",
+          r["place"] or "", r["athlete_name"] or "", r["team_name"] or "", r["country"] or "",
+          r["result_time"] or "", r["score"] if r["score"] is not None else "",
+          r["points"] if r["points"] is not None else "", r["status"],
+          MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or ""] for r in rows],
+        ["Event code", "Event", "Discipline", "Age group", "Round", "Heat", "Lane", "Place", "Athlete",
+         "Team", "Country", "Time", "Score", "Points", "Status", "Medal", "Records"],
+        f"competition-{competition_id}-results.csv")
+
+
+# ---- records we measure results against ----------------------------------------
+
+def record_to_json(row):
+    return {
+        "id": row["id"], "record_type": row["record_type"],
+        "record_label": RECORD_TYPES.get(row["record_type"], row["record_type"]),
+        "discipline": row["discipline"], "gender": row["gender"], "distance": row["distance"],
+        "stroke": row["stroke"], "stroke_label": STROKES.get(row["stroke"] or "", row["stroke"]),
+        "relay_count": row["relay_count"], "course": row["course"], "age_group": row["age_group"],
+        "event_code": row["event_code"], "holder": row["holder"], "country": row["country"],
+        "record_time": row["record_time"], "record_seconds": row["record_seconds"],
+        "record_score": row["record_score"], "set_on": row["set_on"], "set_at": row["set_at"],
+        "note": row["note"],
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/records")
+@require_auth
+def list_records(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    require_results_access(conn, competition, g.current_user)
+    rows = conn.execute(
+        """SELECT * FROM competition_records WHERE competition_id IS NULL OR competition_id = ?
+           ORDER BY discipline, gender, distance, stroke""", (competition_id,)).fetchall()
+    return jsonify({"items": [record_to_json(r) for r in rows],
+                    "types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER]})
+
+
+@app.post("/api/competitions/<int:competition_id>/records")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_record(competition_id):
+    """The mark a swim has to beat. Meet records, national records, whatever
+    the organisers publish — a result faster than one of these gets flagged."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    record_type = (clean_text(data.get("record_type"), max_length=8) or "MR").upper()
+    if record_type not in RECORD_TYPES:
+        raise ApiError(f"Record type must be one of {', '.join(RECORD_ORDER)}")
+    event = None
+    if data.get("competition_event_id"):
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (data["competition_event_id"], competition_id)).fetchone()
+        if not event:
+            raise NotFound("That event isn't on this competition's programme")
+    time_text, seconds = parse_result_time(data.get("record_time"))
+    score = parse_number(data.get("record_score"))
+    if seconds is None and score is None:
+        raise ApiError("A record needs a time or a score")
+    gender = (clean_text(data.get("gender"), max_length=1) or (event["gender"] if event else "X")).upper()
+    if gender not in ("M", "F", "X"):
+        raise ApiError("Gender must be M, F or X")
+    cur = conn.execute(
+        """INSERT INTO competition_records
+           (competition_id, record_type, discipline, gender, distance, stroke, relay_count, course,
+            age_group, event_code, holder, country, record_time, record_seconds, record_score,
+            set_on, set_at, note, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, record_type,
+         (event["discipline"] if event else None) or clean_text(data.get("discipline"), max_length=30) or "swimming",
+         gender,
+         int(parse_number(data.get("distance")) or (event["distance"] if event else 0) or 0) or None,
+         ((clean_text(data.get("stroke"), max_length=10) or (event["stroke"] if event else "")) or "").upper() or None,
+         int(parse_number(data.get("relay_count")) or (event["relay_count"] if event else 1) or 1),
+         clean_text(data.get("course"), max_length=4) or None,
+         clean_text(data.get("age_group"), max_length=40) or (event["age_group"] if event else None),
+         (event["code"] if event else None) or clean_text(data.get("event_code"), max_length=40),
+         clean_text(data.get("holder"), "Holder", max_length=120),
+         clean_text(data.get("country"), max_length=60), time_text, seconds, score,
+         clean_text(data.get("set_on"), max_length=10), clean_text(data.get("set_at"), max_length=120),
+         clean_text(data.get("note"), max_length=300), g.current_user["sub"]))
+    flag_records(conn, competition_id)
+    audit(conn, "record.add", "competition", competition_id, f"{record_type} {time_text or score}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_records WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(record_to_json(row)), 201
+
+
+@app.delete("/api/records/<int:record_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_record(record_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_records WHERE id = ?", (record_id,)).fetchone()
+    if not row:
+        raise NotFound("Record not found")
+    conn.execute("DELETE FROM competition_records WHERE id = ?", (record_id,))
+    if row["competition_id"]:
+        flag_records(conn, row["competition_id"])
+    audit(conn, "record.delete", "record", record_id, row["record_type"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/meta/results")
+@require_auth
+def results_meta():
+    return jsonify({
+        "rounds": [{"code": c, "label": l} for c, l in RESULT_ROUNDS.items()],
+        "statuses": [{"code": c, "label": l} for c, l in RESULT_STATUS_LABELS.items()],
+        "record_types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER],
+        "csv_fields": {field: spellings[0] for field, spellings in CSV_FIELDS.items()},
+        "scoring_systems": {key: DISCIPLINES[key]["scoring"] for key in DISCIPLINES},
+        "hytek_advice": HYTEK_ADVICE,
+    })
+
+
+# --------------------------------------------------------------------------
 # Operations — what is actually happening today, across every order
 # --------------------------------------------------------------------------
 
@@ -6764,6 +8026,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .tabs button.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
 .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
 .toolbar input, .toolbar select { width: auto; min-width: 150px; flex: 0 1 auto; }
+.toolbar input[type="checkbox"], .toolbar input[type="radio"] { min-width: 0; width: auto; }
+.toolbar label.inline { margin: 0; }
 .toolbar .grow { flex: 1 1 220px; }
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--muted); font-size: 13px; }
 .timeline { list-style: none; margin: 0; padding: 0; }
@@ -6895,6 +8159,37 @@ async function apiUpload(path, file) {
   return body;
 }
 
+async function downloadFile(path, filename) {
+  // A plain <a href> can't carry the bearer token, so fetch it and hand the
+  // browser the bytes.
+  const headers = {};
+  const token = getToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(path, { headers });
+  if (res.status === 401) { clearToken(); window.location.href = "/login.html"; return; }
+  if (!res.ok) {
+    let message = `Download failed (${res.status})`;
+    try { const body = await res.json(); if (body.error) message = body.error; } catch (e) { /* not JSON */ }
+    throw new Error(message);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename || path.split("/").pop().split("?")[0];
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function downloadOnClick(id, path, filename) {
+  const el = $(id);
+  if (!el) return;
+  el.setAttribute("href", "#");
+  el.onclick = (event) => { event.preventDefault(); downloadFile(path, filename).catch((e) => alert(e.message)); };
+}
+
 function formatBytes(size) {
   if (!size) return "";
   if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
@@ -6983,13 +8278,13 @@ async function guard(id, fn) {
 function navLinksFor(user) {
   if (isStaff(user)) {
     const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
-                   ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"],
-                   ["/catalogue.html", "Price list"]];
+                   ["/results.html", "Results"], ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"],
+                   ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
     if (user.role === "admin") links.push(["/accounts.html", "Accounts"]);
     return links;
   }
   const links = [["/orders.html", "My orders"], ["/competitions.html", "Competitions"],
-                 ["/catalogue.html", "Price list"]];
+                 ["/results.html", "Results"], ["/catalogue.html", "Price list"]];
   if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"], ["/accounts.html", "My people"]);
   return links;
 }
@@ -7791,7 +9086,7 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
           <div class="stat"><div class="stat-label">Payments to check</div><div class="stat-value">${t.payments_to_check}</div>
             <div class="stat-note">${t.payments_to_check ? `<a href="/staff.html?awaiting_payment_check=1">declared, not yet matched</a>` : "nothing waiting"}</div></div>
           <div class="stat"><div class="stat-label">Collected</div>
-            <div class="stat-value"><a href="/api/payments.csv" style="color:inherit;" title="Export every payment as CSV">${formatMoney(t.collected)}</a></div>
+            <div class="stat-value"><a href="#" id="payments-csv" style="color:inherit;" title="Export every payment as CSV">${formatMoney(t.collected)}</a></div>
             <div class="stat-note">${data.ledger && data.ledger.intact
               ? `ledger intact · ${data.ledger.checked} payment(s)`
               : `<span style="color:var(--danger)">ledger broken: ${(data.ledger && data.ledger.broken || []).join(", ")}</span>`}</div></div>
@@ -7810,6 +9105,7 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
         $("staff-load").innerHTML = data.staff_load.length
           ? bars(data.staff_load.map((s) => [s.name, s.open_orders || 0]))
           : `<div class="empty-state">No staff accounts yet.</div>`;
+        downloadOnClick("payments-csv", "/api/payments.csv", "payments.csv");
       } catch (e) { showError("error", e.message); }
     })();
   </script>
@@ -8394,8 +9690,8 @@ ORDER_TEMPLATE = r'''<!doctype html>
       if (!relevant) return;
       renderRoster(); renderRooming(); renderMovements(); loadSchedule();
       show("people-exports", isStaff(currentUser));
-      $("rooming-csv").href = `/api/orders/${orderId}/rooming.csv`;
-      $("movements-csv").href = `/api/orders/${orderId}/movements.csv`;
+      downloadOnClick("rooming-csv", `/api/orders/${orderId}/rooming.csv`, `order-${orderId}-rooming.csv`);
+      downloadOnClick("movements-csv", `/api/orders/${orderId}/movements.csv`, `order-${orderId}-movements.csv`);
       $("sheet-link").href = `/sheet.html?id=${orderId}`;
     }
 
@@ -9677,7 +10973,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 <body>
   <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
-    <p><a href="/competitions.html">&larr; All competitions</a></p>
+    <p><a href="/competitions.html">&larr; All competitions</a>
+      <span class="muted"> · </span><a id="results-link" href="#">Results &amp; medals</a></p>
     <div class="page-head"><div><h1 id="title">Loading&hellip;</h1><div class="muted" id="subtitle"></div></div>
       <div id="status-box"></div></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -10081,8 +11378,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("title").textContent = competition.name;
       $("subtitle").textContent = [competition.venue, competition.city, competition.sanctioning_body]
         .filter(Boolean).join(" · ");
-      $("entries-csv").href = `/api/competitions/${competitionId}/entries.csv`;
+      downloadOnClick("entries-csv", `/api/competitions/${competitionId}/entries.csv`,
+                      `competition-${competitionId}-entries.csv`);
       $("cards-link").href = `/cards.html?competition=${competitionId}`;
+      $("results-link").href = `/results.html?id=${competitionId}`;
       renderOverview();
     }
 
@@ -10105,7 +11404,8 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
 <body>
   <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
-    <p><a href="/competitions.html">&larr; Competitions</a></p>
+    <p><a href="/competitions.html">&larr; Competitions</a>
+      <span class="muted"> · </span><a id="team-results-link" href="#">Results &amp; medals</a></p>
     <div class="page-head"><div><h1 id="title">Loading&hellip;</h1><div class="muted" id="subtitle"></div></div>
       <div id="status-box"></div></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -10195,6 +11495,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
     function renderHeader() {
       const comp = delegation.competition || {};
       $("title").textContent = delegation.name;
+      $("team-results-link").href = `/results.html?id=${comp.id}`;
       $("subtitle").innerHTML = `${esc(comp.name || "")}${comp.start_date ? ` · ${formatDate(comp.start_date)}` : ""}
         ${comp.entry_deadline ? ` · entries close ${formatDate(comp.entry_deadline)}` : ""}
         ${delegation.order_id ? ` · <a href="/order.html?id=${delegation.order_id}">booking &amp; invoice</a>` : ""}`;
@@ -10698,6 +11999,453 @@ VERIFY_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+RESULTS_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Results — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+  .medal { display:inline-block; width:18px; height:18px; border-radius:50%; vertical-align:-3px; margin-right:6px;
+           border:1px solid rgba(0,0,0,.18); }
+  .medal.gold { background:linear-gradient(160deg,#f7d774,#c9a227); }
+  .medal.silver { background:linear-gradient(160deg,#e8e8e8,#a9a9a9); }
+  .medal.bronze { background:linear-gradient(160deg,#e0b088,#a4632b); }
+  .record-flag { font-weight:700; font-size:11px; letter-spacing:.04em; color:#8a1c1c; background:#fdeaea;
+                 border-radius:4px; padding:1px 5px; margin-left:6px; }
+  .event-head { display:flex; flex-wrap:wrap; gap:8px; align-items:baseline; justify-content:space-between; }
+  .event-head h3 { margin:0; }
+  .lane-num { font-variant-numeric:tabular-nums; }
+  @media (max-width: 760px) {
+    /* the scoreboard fits a phone if heat and lane step out of the way */
+    #results-list table.data { min-width: 0; }
+    #results-list .col-extra { display: none; }
+  }
+</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <p id="back"><a href="/competitions.html">&larr; All competitions</a></p>
+    <div class="page-head"><div><h1 id="title">Results</h1><div class="muted" id="subtitle"></div></div>
+      <div id="publish-box"></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="card" id="picker-card" style="display:none;">
+      <h2>Pick a competition</h2>
+      <div id="picker-list">Loading&hellip;</div>
+    </div>
+
+    <div id="main" style="display:none;">
+      <div class="tabs" id="tabs">
+        <button data-pane="results" class="active">Results</button>
+        <button data-pane="medals">Medal tally</button>
+        <button data-pane="records">Records</button>
+        <button data-pane="imports" id="tab-imports" style="display:none;">Imports</button>
+      </div>
+
+      <div id="pane-results">
+        <div class="card" id="import-card" style="display:none;">
+          <div class="card-head"><h2>Load results from the scoring system</h2>
+            <span class="muted" id="scoring-note"></span></div>
+          <p class="muted" style="margin-top:-6px;" id="import-help"></p>
+          <div class="grid-3">
+            <div><label for="file">Results file</label><input type="file" id="file"
+              accept=".lef,.lxf,.xml,.csv,.txt,text/csv,text/plain,application/xml" /></div>
+            <div><label for="format">Format</label><select id="format">
+              <option value="auto">Work it out from the file</option>
+              <option value="lenex">Lenex (.lef / .lxf)</option>
+              <option value="csv">CSV table</option></select></div>
+            <div style="display:flex;align-items:flex-end;"><button class="primary small" id="import-btn">Import file</button></div>
+          </div>
+          <label for="paste" style="margin-top:10px;">&hellip;or paste the table</label>
+          <textarea id="paste" rows="4" placeholder="Event code,Athlete,Club,Place,Time
+SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
+          <div class="actions"><button class="small" id="paste-btn">Import pasted table</button>
+            <button class="small" id="manual-btn">Enter one result by hand</button></div>
+          <div id="import-error" class="field-error" style="display:none"></div>
+          <div id="import-summary" style="display:none;"></div>
+
+          <div class="subcard" id="manual-card" style="display:none;">
+            <h3>One result</h3>
+            <div class="grid-3">
+              <div><label for="m-event">Event</label><select id="m-event"></select></div>
+              <div><label for="m-name">Athlete</label><input id="m-name" type="text" /></div>
+              <div><label for="m-team">Team</label><input id="m-team" type="text" /></div>
+              <div><label for="m-round">Round</label><select id="m-round"></select></div>
+              <div><label for="m-place">Place</label><input id="m-place" type="number" min="1" /></div>
+              <div><label for="m-status">Status</label><select id="m-status"></select></div>
+              <div><label for="m-time">Time <span class="muted">(1:52.45)</span></label><input id="m-time" type="text" /></div>
+              <div><label for="m-score">Score</label><input id="m-score" type="number" step="0.01" /></div>
+              <div><label for="m-event-name">Event name <span class="muted">(if not on the programme)</span></label>
+                <input id="m-event-name" type="text" /></div>
+            </div>
+            <div class="actions"><button class="small primary" id="save-manual-btn">Save result</button>
+              <button class="small" id="cancel-manual-btn">Cancel</button></div>
+            <div id="manual-error" class="field-error" style="display:none"></div>
+          </div>
+        </div>
+
+        <div class="card section-title">
+          <div class="card-head"><h2>Results</h2><span class="muted" id="results-note"></span></div>
+          <div class="toolbar">
+            <select id="discipline-filter"><option value="">All disciplines</option></select>
+            <input id="search" type="search" placeholder="Athlete, team or event" />
+            <label class="inline" for="medals-only"><input type="checkbox" id="medals-only" /> Medals only</label>
+            <button class="small" id="results-csv">Download CSV</button>
+          </div>
+          <div id="results-list">Loading&hellip;</div>
+        </div>
+      </div>
+
+      <div id="pane-medals" style="display:none;">
+        <div class="card"><div class="card-head"><h2>Medal tally</h2><span class="muted" id="tally-note"></span></div>
+          <div id="tally">Loading&hellip;</div></div>
+        <div class="card section-title"><h2>Record highlights</h2><div id="record-highlights"></div></div>
+        <div class="card section-title"><h2>Medallists</h2><div id="medallists"></div></div>
+      </div>
+
+      <div id="pane-records" style="display:none;">
+        <div class="card" id="record-form-card" style="display:none;">
+          <h2>Records to measure against</h2>
+          <p class="muted" style="margin-top:-6px;">Put the marks the organisers publish on file — meet, national,
+            Asian, world. Any result that goes under one is flagged on the scoreboard automatically.</p>
+          <div class="grid-3">
+            <div><label for="rec-type">Record</label><select id="rec-type"></select></div>
+            <div><label for="rec-event">Event</label><select id="rec-event"></select></div>
+            <div><label for="rec-holder">Held by</label><input id="rec-holder" type="text" /></div>
+            <div><label for="rec-country">Country</label><input id="rec-country" type="text" /></div>
+            <div><label for="rec-time">Time <span class="muted">(or leave blank)</span></label><input id="rec-time" type="text" placeholder="22.87" /></div>
+            <div><label for="rec-score">Score</label><input id="rec-score" type="number" step="0.01" /></div>
+            <div><label for="rec-date">Set on</label><input id="rec-date" type="date" /></div>
+            <div><label for="rec-at">Set at</label><input id="rec-at" type="text" placeholder="Asian Games, Hangzhou" /></div>
+            <div style="display:flex;align-items:flex-end;"><button class="small primary" id="add-record-btn">Add record</button></div>
+          </div>
+          <div id="record-error" class="field-error" style="display:none"></div>
+        </div>
+        <div class="card section-title"><h2>On file</h2><div id="records-list">Loading&hellip;</div></div>
+      </div>
+
+      <div id="pane-imports" style="display:none;">
+        <div class="card"><div class="card-head"><h2>Imports</h2>
+          <span class="muted">Every file that has been loaded, and what it did</span></div>
+          <div id="imports-list">Loading&hellip;</div></div>
+      </div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let user = null, competitionId = null, competition = null, meta = null;
+    let events = [], results = null, records = null;
+
+    function medalDot(medal) { return medal ? `<span class="medal ${medal}" title="${fieldLabel(medal)}"></span>` : ""; }
+
+    function recordChip(row) {
+      return (row.records || []).map((r) => `<span class="record-flag" title="${esc(r.label)}">${esc(r.code)}</span>`).join("");
+    }
+
+    function markOf(row) {
+      if (row.result_time) return row.result_time.replace(/^00:0?/, "").replace(/^0:/, "");
+      if (row.score !== null && row.score !== undefined) return Number(row.score).toFixed(2);
+      return "";
+    }
+
+    function resultRow(row) {
+      const who = row.athlete_name || row.team_name || "";
+      const sub = row.athlete_name && row.team_name ? esc(row.team_name) : esc(row.country || "");
+      return `<tr>
+        <td class="num lane-num">${row.place || ""}</td>
+        <td>${medalDot(row.medal)}<strong>${esc(who)}</strong>${recordChip(row)}
+          <div class="muted">${sub}</div></td>
+        <td class="num nowrap">${esc(markOf(row))}</td>
+        <td class="muted nowrap">${row.status === "OK" ? (row.points ? `${Math.round(row.points)} pts` : "")
+            : esc(row.status_label)}</td>
+        <td class="muted nowrap col-extra">${row.heat ? `H${row.heat}` : ""}${row.lane ? ` L${row.lane}` : ""}</td>
+        ${results && results.can_edit ? `<td class="num"><button class="link" data-del="${row.id}">Remove</button></td>` : ""}
+      </tr>`;
+    }
+
+    function renderResults() {
+      const note = `${results.count} result${results.count === 1 ? "" : "s"}`;
+      $("results-note").textContent = results.count ? note : "";
+      if (!results.events.length) {
+        $("results-list").innerHTML = `<div class="empty-state">Nothing here yet.${
+          results.can_edit ? " Import a file from the scoring system above." : ""}</div>`;
+        return;
+      }
+      $("results-list").innerHTML = results.events.map((group) => `
+        <div class="subcard">
+          <div class="event-head">
+            <h3>${esc(group.event_name || "Event")}${group.age_group ? ` <span class="muted">${esc(group.age_group)}</span>` : ""}</h3>
+            <span class="muted">${esc(group.round_label || "")}${group.event_code ? ` · ${esc(group.event_code)}` : ""}</span>
+          </div>
+          <table class="data"><thead><tr><th class="num">#</th><th>Who</th><th class="num">Mark</th>
+            <th></th><th class="col-extra"></th>${results.can_edit ? "<th></th>" : ""}</tr></thead>
+            <tbody>${group.results.map(resultRow).join("")}</tbody></table>
+        </div>`).join("");
+      document.querySelectorAll("[data-del]").forEach((btn) => {
+        btn.addEventListener("click", () => guard("error", async () => {
+          if (!window.confirm("Remove this result?")) return;
+          await api(`/api/results/${btn.dataset.del}`, { method: "DELETE" });
+          await loadResults();
+        }));
+      });
+    }
+
+    function query() {
+      const params = new URLSearchParams();
+      if ($("discipline-filter").value) params.set("discipline", $("discipline-filter").value);
+      if ($("search").value.trim()) params.set("q", $("search").value.trim());
+      if ($("medals-only").checked) params.set("medals", "1");
+      return params.toString() ? `?${params}` : "";
+    }
+
+    async function loadResults() {
+      results = await api(`/api/competitions/${competitionId}/results${query()}`);
+      if (!results) return;
+      competition = results.competition;
+      $("title").textContent = `${competition.name} — results`;
+      renderPublish();
+      const picker = $("discipline-filter");
+      if (picker.options.length <= 1) {
+        results.disciplines.forEach((d) => picker.add(new Option(d.label, d.key)));
+      }
+      renderResults();
+    }
+
+    function renderPublish() {
+      const published = competition.results_published;
+      $("subtitle").textContent = published
+        ? "Published — every team can see these."
+        : "Not published yet — only staff can see these.";
+      $("publish-box").innerHTML = isStaff(user)
+        ? `<button class="${published ? "small" : "primary"}" id="publish-btn">${
+            published ? "Unpublish" : "Publish results"}</button>`
+        : "";
+      const btn = $("publish-btn");
+      if (btn) btn.addEventListener("click", () => guard("error", async () => {
+        await api(`/api/competitions/${competitionId}/results/publish`,
+                  { method: "POST", body: JSON.stringify({ published: !published }) });
+        await loadResults();
+      }));
+    }
+
+    function summarise(summary) {
+      const lines = [`<strong>${summary.rows_saved}</strong> of ${summary.rows_read} rows saved`,
+                     `${summary.matched_events} matched to the programme`,
+                     `${summary.matched_athletes} matched to registered athletes`];
+      if ((summary.records_broken || []).length) {
+        lines.push(`<strong>${summary.records_broken.length} record(s) broken</strong>`);
+      }
+      const warnings = (summary.warnings || []).map((w) => `<li>${esc(w)}</li>`).join("");
+      $("import-summary").innerHTML = `<div class="subcard"><div>${lines.join(" · ")}</div>
+        ${warnings ? `<ul class="muted" style="margin:6px 0 0 18px;">${warnings}</ul>` : ""}</div>`;
+      show("import-summary", true);
+    }
+
+    async function afterImport(summary) {
+      summarise(summary);
+      await loadResults();
+      if ($("tab-imports").classList.contains("active")) await loadImports();
+    }
+
+    $("import-btn").addEventListener("click", () => guard("import-error", async () => {
+      const file = $("file").files[0];
+      if (!file) throw new Error("Choose the file the scoring system exported");
+      const form = new FormData();
+      form.append("file", file);
+      form.append("format", $("format").value);
+      const headers = {};
+      const token = getToken();
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const res = await fetch(`/api/competitions/${competitionId}/results/import`,
+                              { method: "POST", headers, body: form });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || `Import failed (${res.status})`);
+      $("file").value = "";
+      await afterImport(payload);
+    }));
+
+    $("paste-btn").addEventListener("click", () => guard("import-error", async () => {
+      const text = $("paste").value;
+      if (!text.trim()) throw new Error("Paste the table first");
+      const summary = await api(`/api/competitions/${competitionId}/results/import`, {
+        method: "POST", body: JSON.stringify({ text, filename: "pasted.csv", format: $("format").value }) });
+      $("paste").value = "";
+      await afterImport(summary);
+    }));
+
+    $("manual-btn").addEventListener("click", () => show("manual-card", true));
+    $("cancel-manual-btn").addEventListener("click", () => show("manual-card", false));
+    $("save-manual-btn").addEventListener("click", () => guard("manual-error", async () => {
+      const payload = {
+        competition_event_id: $("m-event").value || null,
+        event_name: $("m-event-name").value || null,
+        athlete_name: $("m-name").value, team_name: $("m-team").value,
+        round: $("m-round").value, status: $("m-status").value,
+        place: $("m-place").value || null, result_time: $("m-time").value || null,
+        score: $("m-score").value || null };
+      await api(`/api/competitions/${competitionId}/results`, { method: "POST", body: JSON.stringify(payload) });
+      ["m-name", "m-team", "m-place", "m-time", "m-score", "m-event-name"].forEach((id) => { $(id).value = ""; });
+      await loadResults();
+    }));
+
+    async function loadMedals() {
+      const data = await api(`/api/competitions/${competitionId}/medals`);
+      if (!data) return;
+      $("tally-note").textContent = data.tally.length ? `${data.tally.length} team(s) on the board` : "";
+      $("tally").innerHTML = data.tally.length === 0
+        ? `<div class="empty-state">No medals decided yet.</div>`
+        : `<table class="data"><thead><tr><th class="num">#</th><th>Team</th><th class="num">Gold</th>
+             <th class="num">Silver</th><th class="num">Bronze</th><th class="num">Total</th></tr></thead><tbody>` +
+          data.tally.map((t) => `<tr><td class="num">${t.rank}</td>
+            <td><strong>${esc(t.team)}</strong>${t.noc_code ? ` <span class="muted">${esc(t.noc_code)}</span>` : ""}</td>
+            <td class="num">${t.gold}</td><td class="num">${t.silver}</td><td class="num">${t.bronze}</td>
+            <td class="num"><strong>${t.total}</strong></td></tr>`).join("") + `</tbody></table>`;
+      $("record-highlights").innerHTML = data.records.length === 0
+        ? `<div class="empty-state">No records broken.</div>`
+        : data.records.map((r) => `<div class="order-row"><div>
+            <strong>${esc(r.athlete_name || r.team_name || "")}</strong> ${recordChip(r)}
+            <div class="muted">${esc(r.event_name || "")} · ${esc(markOf(r))}${
+              r.delegation_name ? ` · ${esc(r.delegation_name)}` : ""}</div></div></div>`).join("");
+      $("medallists").innerHTML = data.medallists.length === 0
+        ? `<div class="empty-state">Nothing decided yet.</div>`
+        : `<table class="data"><thead><tr><th>Event</th><th>Who</th><th>Team</th><th class="num">Mark</th>
+             <th>Medal</th></tr></thead><tbody>` +
+          data.medallists.map((m) => `<tr><td>${esc(m.event_name || "")}</td>
+            <td>${esc(m.athlete_name || m.team_name || "")}</td>
+            <td class="muted">${esc(m.delegation_name || m.team_name || "")}</td>
+            <td class="num nowrap">${esc(markOf(m))}</td>
+            <td>${medalDot(m.medal)}${esc(m.medal_label || "")}</td></tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function loadRecords() {
+      records = await api(`/api/competitions/${competitionId}/records`);
+      if (!records) return;
+      $("records-list").innerHTML = records.items.length === 0
+        ? `<div class="empty-state">No records on file. Results are still ranked and given medals without them.</div>`
+        : `<table class="data"><thead><tr><th>Record</th><th>Event</th><th class="num">Mark</th><th>Held by</th>
+             <th>When</th>${isStaff(user) ? "<th></th>" : ""}</tr></thead><tbody>` +
+          records.items.map((r) => `<tr>
+            <td><span class="badge">${esc(r.record_type)}</span> <span class="muted">${esc(r.record_label)}</span></td>
+            <td>${esc(r.event_code || "")}<div class="muted">${[r.distance ? `${r.distance}m` : "",
+                 r.stroke_label || "", r.gender === "X" ? "" : (r.gender === "M" ? "Men" : "Women")]
+                 .filter(Boolean).join(" · ")}</div></td>
+            <td class="num nowrap">${esc(r.record_time || (r.record_score !== null && r.record_score !== undefined
+                 ? Number(r.record_score).toFixed(2) : ""))}</td>
+            <td>${esc(r.holder || "")}<div class="muted">${esc(r.country || "")}</div></td>
+            <td class="muted nowrap">${r.set_on ? formatDate(r.set_on) : ""}<div>${esc(r.set_at || "")}</div></td>
+            ${isStaff(user) ? `<td class="num"><button class="link" data-rec="${r.id}">Remove</button></td>` : ""}
+          </tr>`).join("") + `</tbody></table>`;
+      document.querySelectorAll("[data-rec]").forEach((btn) => {
+        btn.addEventListener("click", () => guard("error", async () => {
+          await api(`/api/records/${btn.dataset.rec}`, { method: "DELETE" });
+          await loadRecords(); await loadResults();
+        }));
+      });
+    }
+
+    $("add-record-btn").addEventListener("click", () => guard("record-error", async () => {
+      await api(`/api/competitions/${competitionId}/records`, { method: "POST", body: JSON.stringify({
+        record_type: $("rec-type").value, competition_event_id: $("rec-event").value || null,
+        holder: $("rec-holder").value, country: $("rec-country").value,
+        record_time: $("rec-time").value || null, record_score: $("rec-score").value || null,
+        set_on: $("rec-date").value || null, set_at: $("rec-at").value || null }) });
+      ["rec-holder", "rec-country", "rec-time", "rec-score", "rec-at"].forEach((id) => { $(id).value = ""; });
+      await loadRecords(); await loadResults();
+    }));
+
+    async function loadImports() {
+      const data = await api(`/api/competitions/${competitionId}/results/imports`);
+      if (!data) return;
+      $("imports-list").innerHTML = data.items.length === 0
+        ? `<div class="empty-state">Nothing imported yet.</div>`
+        : `<table class="data"><thead><tr><th>File</th><th>Format</th><th class="num">Rows</th><th>When</th>
+             <th></th></tr></thead><tbody>` +
+          data.items.map((i) => `<tr>
+            <td><strong>${esc(i.filename || "")}</strong>${i.warnings.length
+              ? `<div class="muted">${i.warnings.map(esc).join("<br />")}</div>` : ""}</td>
+            <td class="muted">${esc(i.format || "")}</td>
+            <td class="num">${i.rows_kept} <span class="muted">of ${i.rows_read}</span></td>
+            <td class="muted nowrap">${formatDateTime(i.created_at)}<div>${esc(i.created_by || "")}</div></td>
+            <td class="num">${i.rows_kept ? `<button class="link" data-undo="${i.id}">Undo</button>` : ""}</td>
+          </tr>`).join("") + `</tbody></table>`;
+      document.querySelectorAll("[data-undo]").forEach((btn) => {
+        btn.addEventListener("click", () => guard("error", async () => {
+          if (!window.confirm("Take this import back out?")) return;
+          await api(`/api/competitions/${competitionId}/results/imports/${btn.dataset.undo}`, { method: "DELETE" });
+          await loadImports(); await loadResults();
+        }));
+      });
+    }
+
+    async function loadEvents() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/events`);
+        events = (data && data.items) || [];
+      } catch (e) { events = []; }  // teams can't read the programme; the page still works
+      [["m-event", "— not on the programme —"], ["rec-event", "— by distance and stroke —"]].forEach(([id, blank]) => {
+        const select = $(id);
+        if (!select) return;
+        select.innerHTML = `<option value="">${blank}</option>`;
+        events.forEach((e) => select.add(new Option(`${e.code} · ${e.name}`, e.id)));
+      });
+    }
+
+    async function pickCompetition() {
+      const data = await api("/api/competitions");
+      if (!data) return;
+      show("picker-card", true);
+      $("picker-list").innerHTML = data.items.length === 0
+        ? `<div class="empty-state">No competitions yet.</div>`
+        : data.items.map((c) => `<div class="order-row"><div>
+            <a href="/results.html?id=${c.id}"><strong>${esc(c.name)}</strong></a>
+            <div class="muted">${esc(c.venue || "")}${c.start_date ? ` · ${formatDate(c.start_date)}` : ""}</div>
+          </div></div>`).join("");
+    }
+
+    document.querySelectorAll("#tabs button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        ["results", "medals", "records", "imports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "medals") await loadMedals();
+        if (btn.dataset.pane === "records" && !records) await loadRecords();
+        if (btn.dataset.pane === "imports") await loadImports();
+      });
+    });
+
+    ["discipline-filter", "medals-only"].forEach((id) =>
+      $(id).addEventListener("change", () => guard("error", loadResults)));
+    let searchTimer = null;
+    $("search").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => guard("error", loadResults), 250);
+    });
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/results.html");
+      competitionId = new URLSearchParams(window.location.search).get("id");
+      if (!competitionId) { await pickCompetition(); return; }
+      show("main", true);
+      show("import-card", isStaff(user));
+      show("record-form-card", isStaff(user));
+      $("tab-imports").style.display = isStaff(user) ? "" : "none";
+      downloadOnClick("results-csv", `/api/competitions/${competitionId}/results.csv`,
+                      `competition-${competitionId}-results.csv`);
+      try {
+        meta = await api("/api/meta/results");
+        $("import-help").textContent = meta.hytek_advice;
+        $("scoring-note").textContent = Object.values(meta.scoring_systems)
+          .filter((v, i, all) => all.indexOf(v) === i).join(" · ");
+        meta.rounds.forEach((r) => $("m-round").add(new Option(r.label, r.code)));
+        meta.statuses.forEach((s) => $("m-status").add(new Option(s.label, s.code)));
+        meta.record_types.forEach((r) => $("rec-type").add(new Option(r.label, r.code)));
+        $("m-round").value = "FIN";
+      } catch (e) { /* meta is staff-flavoured detail; the page works without it */ }
+      if (isStaff(user)) await loadEvents();
+      await guard("error", loadResults);
+    })();
+  </script>
+</body></html>'''
+
+
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -10808,6 +12556,7 @@ PAGES = {
     "/team.html": render_page(DELEGATION_TEMPLATE),
     "/cards.html": render_page(CARDS_TEMPLATE),
     "/gate.html": render_page(GATE_TEMPLATE),
+    "/results.html": render_page(RESULTS_TEMPLATE),
 }
 
 
@@ -12119,6 +13868,201 @@ def run_selftest():
         status, _ = call("GET", f"/api/competitions/{comp_id}/accreditations", customer_token)
         check("an outside customer can't list cards", status == 403, status)
 
+        # --- results out of the scoring systems ---------------------------------------
+        lenex_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<LENEX version="3.0">
+ <MEETS>
+  <MEET name="Thailand Aquatics Open 2027" city="Pathum Thani" nation="THA" course="LCM">
+   <SESSIONS><SESSION number="1" date="2027-03-10"><EVENTS>
+     <EVENT eventid="1" number="1" gender="M" round="FIN">
+       <SWIMSTYLE distance="50" relaycount="1" stroke="FREE" name="50 Free"/>
+       <AGEGROUPS><AGEGROUP agegroupid="1" agemin="-1" agemax="-1"><RANKINGS>
+         <RANKING place="1" resultid="101"/><RANKING place="2" resultid="102"/>
+         <RANKING place="3" resultid="103"/>
+       </RANKINGS></AGEGROUP></AGEGROUPS>
+     </EVENT>
+     <EVENT eventid="2" number="2" gender="M" round="FIN">
+       <SWIMSTYLE distance="100" relaycount="1" stroke="FREE" name="100 Free"/>
+     </EVENT>
+   </EVENTS></SESSION></SESSIONS>
+   <CLUBS>
+    <CLUB name="Singapore Aquatics" code="SGA" nation="SGP"><ATHLETES>
+      <ATHLETE athleteid="1" firstname="Jonas" lastname="Lee" birthdate="2004-05-02" gender="M" nation="SGP">
+        <RESULTS>
+          <RESULT resultid="101" eventid="1" swimtime="00:00:22.98" heat="3" lane="4" points="812"/>
+          <RESULT resultid="201" eventid="2" swimtime="00:00:50.31"/>
+        </RESULTS>
+      </ATHLETE>
+    </ATHLETES></CLUB>
+    <CLUB name="Thailand Aquatics" code="THA" nation="THA"><ATHLETES>
+      <ATHLETE athleteid="2" firstname="Arun" lastname="Chai" birthdate="2003-01-11" gender="M" nation="THA">
+        <RESULTS><RESULT resultid="102" eventid="1" swimtime="00:00:23.55"/></RESULTS>
+      </ATHLETE>
+      <ATHLETE athleteid="3" firstname="Ken" lastname="Ito" birthdate="2005-02-20" gender="M" nation="JPN">
+        <RESULTS><RESULT resultid="103" eventid="1" swimtime="00:00:24.02"/>
+                 <RESULT resultid="202" eventid="2" swimtime="00:00:51.80" status="DSQ"/></RESULTS>
+      </ATHLETE>
+    </ATHLETES></CLUB>
+   </CLUBS>
+  </MEET>
+ </MEETS>
+</LENEX>"""
+        response = client.post(f"/api/competitions/{comp_id}/results/import",
+                               data={"file": (io.BytesIO(lenex_xml), "tao2027.lef")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        imported = response.get_json() or {}
+        check("a Lenex file out of Meet Manager imports",
+              response.status_code == 201 and imported.get("rows_saved") == 5, imported)
+        check("its races are matched onto our programme", imported.get("matched_events") == 5, imported)
+        check("and its swimmers onto the athletes we registered",
+              imported.get("matched_athletes") == 2 and imported.get("unmatched_athletes")
+              and "Arun Chai" in imported["unmatched_athletes"], imported)
+        lenex_import_id = imported.get("import_id")
+
+        status, results = call("GET", f"/api/competitions/{comp_id}/results", staff_token)
+        fifty = [e for e in results["events"] if e["event_code"] == "SW-50FR-M"][0]
+        check("the race comes back in finishing order",
+              [r["athlete_name"] for r in fifty["results"]] == ["Jonas Lee", "Arun Chai", "Ken Ito"],
+              [r["athlete_name"] for r in fifty["results"]])
+        check("times are kept as swum", fifty["results"][0]["result_time"] == "00:00:22.98",
+              fifty["results"][0]["result_time"])
+        check("heat and lane come across too",
+              fifty["results"][0]["heat"] == 3 and fifty["results"][0]["lane"] == 4, fifty["results"][0])
+        check("a matched swimmer is tied to their registration",
+              fifty["results"][0]["participant_id"] == swimmer["id"], fifty["results"][0]["participant_id"])
+        hundred = [e for e in results["events"] if e["event_code"] == "SW-100FR-M"][0]
+        check("a race the file didn't rank is placed by time",
+              [(r["athlete_name"], r["place"]) for r in hundred["results"]][0] == ("Jonas Lee", 1),
+              hundred["results"])
+        check("and a disqualification isn't given a place",
+              all(r["place"] is None for r in hundred["results"] if r["status"] == "DSQ"), hundred["results"])
+
+        # --- diving, scored on points rather than time --------------------------------
+        diving_csv = ("Event code,Athlete,Club,Score\r\n"
+                      "DV-3M-M,Jonas Lee,Singapore Aquatics,412.55\r\n"
+                      "DV-3M-M,Arun Chai,Thailand Aquatics,398.10\r\n"
+                      "DV-3M-M,Ken Ito,Japan Swim,401.20\r\n")
+        status, diving = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token,
+                              {"text": diving_csv, "filename": "diverecorder-3m.csv"})
+        check("a DiveRecorder CSV imports", status == 201 and diving["rows_saved"] == 3, diving)
+        status, results = call("GET", f"/api/competitions/{comp_id}/results?discipline=diving", staff_token)
+        board = results["events"][0]["results"]
+        check("a judged event is ranked by score, highest first",
+              [(r["athlete_name"], r["place"]) for r in board]
+              == [("Jonas Lee", 1), ("Ken Ito", 2), ("Arun Chai", 3)], board)
+
+        # --- water polo, scored by hand -----------------------------------------------
+        status, polo = call("POST", f"/api/competitions/{comp_id}/results", staff_token,
+                            {"event_name": "Men's water polo tournament", "team_name": "Singapore Aquatics",
+                             "place": 1, "round": "FIN", "discipline": "water_polo"})
+        check("a hand-scored result can just be typed in", status == 201 and polo["medal"] == "gold", polo)
+        status, data = call("POST", f"/api/competitions/{comp_id}/results", staff_token, {"place": 1})
+        check("but it has to say who it belongs to", status == 400, data)
+        status, data = call("POST", f"/api/competitions/{comp_id}/results", biz_admin_token,
+                            {"team_name": "Us", "place": 1})
+        check("and only staff can enter results", status == 403, status)
+
+        # --- records ------------------------------------------------------------------
+        status, record = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                              {"record_type": "MR", "competition_event_id": codes["SW-50FR-M"]["id"],
+                               "record_time": "23.00", "holder": "P. Wattana", "country": "THA",
+                               "set_on": "2023-06-11"})
+        check("a meet record can be put on file", status == 201 and record["record_seconds"] == 23.0, record)
+        status, results = call("GET", f"/api/competitions/{comp_id}/results?event_id={codes['SW-50FR-M']['id']}",
+                               staff_token)
+        winner = results["events"][0]["results"][0]
+        check("a swim under it is flagged straight away",
+              winner["record_flag"] == "MR" and winner["records"][0]["label"] == "Meet record", winner)
+        check("and the swimmer behind the record isn't", results["events"][0]["results"][1]["record_flag"] is None,
+              results["events"][0]["results"][1])
+        status, data = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                            {"record_type": "MR", "holder": "Nobody"})
+        check("a record needs a mark to beat", status == 400, data)
+
+        # --- who may see them ----------------------------------------------------------
+        status, _ = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)
+        check("teams can't see results before they're published", status == 403, status)
+        status, published = call("POST", f"/api/competitions/{comp_id}/results/publish", staff_token,
+                                 {"published": True})
+        check("staff publish them when they're checked", published["results_published"], published)
+        status, seen = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)
+        check("and then the teams can read them", status == 200 and seen["count"] > 0, status)
+        check("but they can't edit them", seen["can_edit"] is False, seen["can_edit"])
+        status, _ = call("GET", f"/api/competitions/{comp_id}/results", customer_token)
+        check("once published, results are there for anyone signed in to read", status == 200, status)
+
+        # --- the table everyone looks at ------------------------------------------------
+        status, medals = call("GET", f"/api/competitions/{comp_id}/medals", biz_admin_token)
+        singapore = [t for t in medals["tally"] if t["team"] == "Singapore Aquatics"][0]
+        check("the medal tally counts golds first",
+              medals["tally"][0]["team"] == "Singapore Aquatics" and singapore["gold"] == 4
+              and singapore["total"] == 4, medals["tally"])
+        thailand = [t for t in medals["tally"] if t["team"] == "Thailand Aquatics"][0]
+        check("a team that isn't registered here still appears in it",
+              thailand["silver"] == 1 and thailand["bronze"] == 2 and thailand["gold"] == 0, thailand)
+        check("records show up as highlights",
+              len(medals["records"]) == 1 and medals["records"][0]["athlete_name"] == "Jonas Lee", medals["records"])
+        check("and every medallist is listed", len(medals["medallists"]) == 8, len(medals["medallists"]))
+
+        response = client.get(f"/api/competitions/{comp_id}/results.csv",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        results_text = response.get_data(as_text=True)
+        check("results export for the programme and the press",
+              response.status_code == 200 and "Jonas Lee" in results_text and "Gold" in results_text,
+              results_text[:80])
+
+        # --- importing the same meet again ----------------------------------------------
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("tao2027.lef", lenex_xml)
+        bundle.seek(0)
+        response = client.post(f"/api/competitions/{comp_id}/results/import",
+                               data={"file": (bundle, "tao2027.lxf")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("a zipped .lxf reads the same as a .lef", response.status_code == 201, response.get_json())
+        status, again = call("GET", f"/api/competitions/{comp_id}/results", staff_token)
+        check("and re-importing replaces the race instead of doubling it",
+              again["count"] == seen["count"], (again["count"], seen["count"]))
+
+        # --- files we can't read ----------------------------------------------------------
+        response = client.post(f"/api/competitions/{comp_id}/results/import",
+                               data={"file": (io.BytesIO(b"A01Hy-Tek binary"), "meet.hy3")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("a raw Hy-Tek .hy3 is turned away with instructions",
+              response.status_code == 400 and "Lenex" in (response.get_json() or {}).get("error", ""),
+              response.get_json())
+        status, data = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token,
+                            {"text": "who,what,where\r\nsome,random,table\r\n"})
+        check("a table with no recognisable columns says so",
+              status == 400 and "column" in data.get("error", "").lower(), data)
+        status, data = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token, {"text": "   "})
+        check("and an empty paste is refused", status == 400, data)
+
+        # --- taking an import back out -----------------------------------------------------
+        status, junk = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token,
+                            {"text": "Event,Athlete,Place\r\nJunk race,Nobody At All,1\r\n",
+                             "filename": "wrong-meet.csv"})
+        check("an import lands even when nothing matches", status == 201 and junk["rows_saved"] == 1, junk)
+        status, imports = call("GET", f"/api/competitions/{comp_id}/results/imports", staff_token)
+        check("every import is listed with what it did",
+              any(i["filename"] == "wrong-meet.csv" for i in imports["items"])
+              and any(i["id"] == lenex_import_id and i["format"] == "lenex" for i in imports["items"]),
+              imports["items"][:2])
+        status, undone = call("DELETE", f"/api/competitions/{comp_id}/results/imports/{junk['import_id']}",
+                              staff_token)
+        check("and a wrong one can be taken back out", status == 200 and undone["removed"] == 1, undone)
+        status, after = call("GET", f"/api/competitions/{comp_id}/results", staff_token)
+        check("leaving the rest of the results alone", after["count"] == again["count"],
+              (after["count"], again["count"]))
+
+        status, meta_results = call("GET", "/api/meta/results", staff_token)
+        check("the frontend can read the rounds and record types",
+              any(r["code"] == "FIN" for r in meta_results["rounds"])
+              and any(r["code"] == "WR" for r in meta_results["record_types"]), meta_results.keys())
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -12171,6 +14115,10 @@ def run_selftest():
               conn.execute("SELECT COUNT(*) AS n FROM orders WHERE service_type = 'package'").fetchone()["n"] == 1)
         check("the price list is seeded into it",
               conn.execute("SELECT COUNT(*) AS n FROM catalogue_items").fetchone()["n"] == len(CATALOGUE_SEED))
+        order_columns = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
+        check("and every column added since is there",
+              {"vendor_id", "vendor_cost", "due_at", "competition_id", "delegation_id"} <= order_columns,
+              sorted(order_columns))
         # the same rebuild, for the payments table's status CHECK
         conn.executescript("""
             CREATE TABLE payments_old (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
