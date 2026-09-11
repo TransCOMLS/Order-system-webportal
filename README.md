@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (215 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (225 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -102,6 +102,14 @@ monthly invoicing (and sets the payment terms) once it's approved.
   the bank. Every confirmed payment gets a receipt number and a code anyone
   can check at `/verify.html` without an account. Payments are hash-chained,
   so a row edited behind the app's back is detected and named.
+- **Documents to send.** `/document.html?type=quote&id=N` prints a quotation
+  or order confirmation on your letterhead, with the line-by-line arithmetic,
+  the transfer reference and a validity date; `type=invoice` and
+  `type=receipt` do the same for those. Browsers save them as PDF. The
+  letterhead comes from `PORTAL_COMPANY_*` settings.
+- **Files on an order** — passports, signed quotes, hotel vouchers — stored
+  with their SHA-256, typed narrowly (JPG/PNG/WEBP/PDF) and served back with
+  nosniff so nothing uploaded can execute.
 - **Messages per order,** with staff-only internal notes, replacing the
   email thread that usually lives outside the system.
 - **In-app notifications** on new orders, quotes, status changes, messages,
@@ -171,6 +179,13 @@ says which rate produced it and when.
 | `PORTAL_FX_TIMEOUT` | `6` | Seconds to wait on the rate source |
 | `PORTAL_USD_THB` | `36.0` | Last-resort rate when there is no live or cached one |
 
+Letterhead for documents: `PORTAL_COMPANY_NAME`, `PORTAL_COMPANY_ADDRESS`,
+`PORTAL_COMPANY_EMAIL`, `PORTAL_COMPANY_PHONE`, `PORTAL_COMPANY_TAX_ID`,
+`PORTAL_COMPANY_BANK` (bank details printed on quotes and invoices), and
+`PORTAL_QUOTE_VALIDITY_DAYS`. Payments: `PORTAL_PAYMENT_WEBHOOK_SECRET`
+enables the gateway callback; `PORTAL_LOGIN_ATTEMPTS` and
+`PORTAL_LOGIN_WINDOW` tune sign-in throttling.
+
 `--no-fx` starts the server without the background updater. Older
 single-service orders remain priced in THB and are unaffected.
 
@@ -183,7 +198,7 @@ current one.
 
 ## Not yet built
 
-- General file attachments on orders (only payment slips upload today).
+
 - Translation and interpreting rates: they aren't on the published price list,
   so staff add them as a custom priced line on the order.
 - A bank feed: the fetched rate is a mid-market reference rate, which is never
@@ -199,7 +214,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 215 checks: signup for both account types (and that signup
+database and runs 225 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

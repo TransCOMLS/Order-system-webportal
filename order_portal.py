@@ -525,6 +525,19 @@ LOGIN_ATTEMPT_LIMIT = int(os.environ.get("PORTAL_LOGIN_ATTEMPTS") or 8)
 LOGIN_ATTEMPT_WINDOW_MINUTES = int(os.environ.get("PORTAL_LOGIN_WINDOW") or 15)
 PAYMENT_WEBHOOK_SECRET = os.environ.get("PORTAL_PAYMENT_WEBHOOK_SECRET") or ""
 
+# Letterhead for quotes, invoices and receipts. Defaults come from the
+# published price list; override any of them with the environment.
+COMPANY = {
+    "name": os.environ.get("PORTAL_COMPANY_NAME") or "TransCOM Language Service",
+    "address": os.environ.get("PORTAL_COMPANY_ADDRESS")
+    or "87 Moo, Prathai Subdistrict, Prathai District, Nakhon Ratchasima 30180, Thailand",
+    "email": os.environ.get("PORTAL_COMPANY_EMAIL") or "contact@prathaitranslation.com",
+    "phone": os.environ.get("PORTAL_COMPANY_PHONE") or "(+66) 80 629 7450",
+    "tax_id": os.environ.get("PORTAL_COMPANY_TAX_ID") or "",
+    "bank": os.environ.get("PORTAL_COMPANY_BANK") or "",
+    "quote_validity_days": int(os.environ.get("PORTAL_QUOTE_VALIDITY_DAYS") or 14),
+}
+
 
 # --------------------------------------------------------------------------
 # Service catalogue + line-item pricing
@@ -3315,6 +3328,80 @@ def get_attachment(attachment_id):
     return response
 
 
+@app.get("/api/orders/<int:order_id>/attachments")
+@require_auth
+def list_order_attachments(order_id):
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    rows = conn.execute(
+        """SELECT a.*, u.name AS uploaded_by_name FROM attachments a
+           LEFT JOIN users u ON u.id = a.uploaded_by
+           WHERE a.order_id = ? AND a.payment_id IS NULL ORDER BY a.id DESC""", (order_id,)).fetchall()
+    return jsonify({"items": [dict(attachment_to_json(r), uploaded_by_name=r["uploaded_by_name"]) for r in rows],
+                    "can_upload": is_staff(g.current_user) or load_order(conn, order_id)["status"] not in TERMINAL_STATUSES})
+
+
+@app.post("/api/orders/<int:order_id>/attachments")
+@require_auth
+def add_order_attachment(order_id):
+    """Passport scans, signed quotes, hotel vouchers — the paperwork that
+    otherwise lives in somebody's inbox."""
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    if not is_staff(g.current_user) and row["status"] in TERMINAL_STATUSES:
+        raise ApiError(f"This order is {row['status']} — nothing more can be attached")
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"], order_id=order_id,
+                              kind=clean_text(request.form.get("kind"), max_length=40) or "document")
+    audience = order_customer_ids(conn, row) if is_staff(g.current_user) else order_staff_ids(conn, row)
+    notify(conn, audience, "document", f"{stored['filename']} was added to order #{order_id}",
+           order_id, exclude=g.current_user["sub"])
+    conn.commit()
+    return jsonify(attachment_to_json(stored)), 201
+
+
+@app.delete("/api/attachments/<int:attachment_id>")
+@require_auth
+def delete_attachment(attachment_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    if not row:
+        raise NotFound("File not found")
+    if row["order_id"]:
+        load_visible_order(conn, row["order_id"], g.current_user)
+    if not is_staff(g.current_user) and row["uploaded_by"] != g.current_user["sub"]:
+        raise Forbidden("That file isn't yours")
+    if row["payment_id"] and not is_staff(g.current_user):
+        raise Forbidden("Evidence for a payment can't be withdrawn — ask us if it's wrong")
+    conn.execute("DELETE FROM attachments WHERE id = ?", (attachment_id,))
+    audit(conn, "attachment.deleted", "attachment", attachment_id, row["filename"])
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.get("/api/payments/<int:payment_id>")
+@require_auth
+def get_payment(payment_id):
+    """One payment, for printing a receipt."""
+    conn = db()
+    row = conn.execute(
+        """SELECT p.*, u.name AS recorded_by_name, v.name AS verified_by_name FROM payments p
+           LEFT JOIN users u ON u.id = p.recorded_by LEFT JOIN users v ON v.id = p.verified_by
+           WHERE p.id = ?""", (payment_id,)).fetchone()
+    if not row:
+        raise NotFound("Payment not found")
+    order = load_visible_order(conn, row["order_id"], g.current_user)
+    data = payment_to_json(conn, row, g.current_user)
+    data["order"] = {"id": order["id"], "service_label": service_label(order["service_type"]),
+                     "po_number": order["po_number"], "payment_reference": payment_reference(order["id"])}
+    customer = conn.execute("SELECT name, email FROM users WHERE id = ?", (order["customer_id"],)).fetchone()
+    data["customer"] = dict(customer) if customer else None
+    if order["org_id"]:
+        org = conn.execute("SELECT name, billing_address, tax_id FROM organizations WHERE id = ?",
+                           (order["org_id"],)).fetchone()
+        data["organization"] = dict(org) if org else None
+    return jsonify(data)
+
+
 @app.get("/api/receipts/<code>")
 def check_receipt(code):
     """Check a receipt without signing in: does this code belong to a payment
@@ -4074,6 +4161,13 @@ def set_fx():
     conn.commit()
     g.pop("fx", None)
     return jsonify(lookup_fx(conn, base, quote, allow_fetch=False))
+
+
+@app.get("/api/meta/company")
+def company_details():
+    """Letterhead for documents, so it lives in configuration rather than in
+    the markup of three different pages."""
+    return jsonify(COMPANY)
 
 
 @app.get("/api/meta/registration")
@@ -5204,7 +5298,8 @@ ORDER_TEMPLATE = r'''<!doctype html>
 <body>
   <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
-    <p><a href="#" id="back-link">&larr; Back</a></p>
+    <p><a href="#" id="back-link">&larr; Back</a>
+      <span class="muted"> · </span><a id="quote-doc-link" href="#" target="_blank" rel="noopener">Printable quote</a></p>
     <div class="page-head"><h1 id="order-title">Loading&hellip;</h1><div id="order-badges"></div></div>
     <div class="card" id="details-card"></div>
 
@@ -5354,6 +5449,16 @@ ORDER_TEMPLATE = r'''<!doctype html>
         <label class="inline" id="internal-wrap" style="display:none;"><input type="checkbox" id="message-internal" /> Internal note (staff only)</label>
       </div>
       <div id="message-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="card section-title" id="files-card">
+      <div class="card-head"><h2>Files</h2><span class="muted">Passports, signed quotes, vouchers</span></div>
+      <div id="files-list" class="muted">Loading&hellip;</div>
+      <div class="actions" id="file-actions" style="display:none;">
+        <input type="file" id="file-input" accept="image/jpeg,image/png,image/webp,application/pdf" />
+        <button class="small" id="upload-file-btn">Upload</button>
+      </div>
+      <div id="file-error" class="field-error" style="display:none"></div>
     </div>
 
     <div class="card section-title"><h2>Payments</h2><div id="payments-list" class="muted">Loading&hellip;</div></div>
@@ -5812,6 +5917,36 @@ ORDER_TEMPLATE = r'''<!doctype html>
           }).join("");
     }
 
+    async function loadFiles() {
+      const data = await api(`/api/orders/${orderId}/attachments`);
+      if (!data) return;
+      $("files-list").innerHTML = data.items.length === 0
+        ? `<div class="muted">Nothing attached yet.</div>`
+        : `<table class="data"><thead><tr><th>File</th><th>Added</th><th class="num">Size</th><th></th></tr></thead><tbody>` +
+          data.items.map((f) => `<tr>
+            <td><a href="${f.url}" target="_blank" rel="noopener">${esc(f.filename)}</a>
+              <div class="muted" style="font-size:12px;">sha256 ${esc(f.sha256.slice(0, 16))}…</div></td>
+            <td class="muted">${formatDate(f.created_at)}${f.uploaded_by_name ? `<div>${esc(f.uploaded_by_name)}</div>` : ""}</td>
+            <td class="num muted">${formatBytes(f.byte_size)}</td>
+            <td class="num"><button class="small danger" onclick="removeFile(${f.id})">Remove</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+      show("file-actions", data.can_upload);
+    }
+
+    async function removeFile(id) {
+      if (!window.confirm("Remove this file?")) return;
+      try { await api(`/api/attachments/${id}`, { method: "DELETE" }); await loadFiles(); }
+      catch (e) { showError("file-error", e.message); }
+    }
+
+    $("upload-file-btn").addEventListener("click", () => guard("file-error", async () => {
+      const file = $("file-input").files[0];
+      if (!file) throw new Error("Choose a file first");
+      await apiUpload(`/api/orders/${orderId}/attachments`, file);
+      $("file-input").value = "";
+      await loadFiles();
+    }));
+
     async function loadPayments() {
       const data = await api(`/api/orders/${orderId}/payments`);
       if (!data) return;
@@ -5834,7 +5969,9 @@ ORDER_TEMPLATE = r'''<!doctype html>
               ${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}
               ${p.evidence.map((f) => `<div><a href="${f.url}" target="_blank" rel="noopener">${esc(f.filename)}</a>
                  <span style="font-size:12px;">${formatBytes(f.byte_size)} · sha256 ${esc(f.sha256.slice(0, 12))}…</span></div>`).join("")}
-              ${p.receipt_no ? `<div>Receipt <strong>${esc(p.receipt_no)}</strong>${p.verify_code ? ` · <a href="/verify.html?code=${encodeURIComponent(p.verify_code)}" target="_blank" rel="noopener">check</a>` : ""}</div>` : ""}
+              ${p.receipt_no ? `<div>Receipt <strong>${esc(p.receipt_no)}</strong>
+                 · <a href="/document.html?type=receipt&id=${p.id}" target="_blank" rel="noopener">print</a>${p.verify_code ? `
+                 · <a href="/verify.html?code=${encodeURIComponent(p.verify_code)}" target="_blank" rel="noopener">check</a>` : ""}</div>` : ""}
               ${p.verify_note ? `<div>${esc(p.verify_note)}</div>` : ""}</td>
             <td class="muted nowrap">${formatDate(p.paid_at)}
               ${p.verified_at ? `<div style="font-size:12px;">checked ${formatDate(p.verified_at)}${p.verified_by_name ? ` by ${esc(p.verified_by_name)}` : ""}</div>` : ""}</td>
@@ -5936,6 +6073,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       currentUser = await requireAuth(); if (!currentUser) return;
       renderTopbar(currentUser, isStaff(currentUser) ? "/staff.html" : "/orders.html");
       $("back-link").href = isStaff(currentUser) ? "/staff.html" : "/orders.html";
+      $("quote-doc-link").href = `/document.html?type=quote&id=${orderId}`;
       try {
         await Catalogue.load();
         $("service-code").innerHTML = Catalogue.optionsHtml();
@@ -5943,7 +6081,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
         if (!order) return;
         renderOrder(order);
         if (isStaff(currentUser)) await Promise.all([loadStaffList(), loadVendors()]);
-        await Promise.all([loadItems(), loadPeople(), loadMessages(), loadPayments(), loadHistory()]);
+        await Promise.all([loadItems(), loadPeople(), loadMessages(), loadPayments(), loadFiles(), loadHistory()]);
       } catch (e) {
         $("order-title").textContent = "Order not available";
         $("details-card").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
@@ -6009,6 +6147,7 @@ INVOICES_TEMPLATE = r'''<!doctype html>
             <div class="muted" style="font-size:12.5px;">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
           </div>
         </div>
+        <div class="actions"><a class="btn small" href="/document.html?type=invoice&id=${inv.id}" target="_blank" rel="noopener">Printable invoice</a></div>
         ${lines ? `<table class="data" style="margin-top:10px;"><thead><tr><th>Order</th><th>Service</th><th>Raised</th><th class="num">Amount</th></tr></thead><tbody>${lines}</tbody></table>` : `<div class="muted" style="margin-top:8px;">No line items.</div>`}
         ${actions}</div>`;
     }
@@ -6558,6 +6697,150 @@ SHEET_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+DOCUMENT_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Document — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head" id="head">
+      <div><h1 id="doc-title">Document</h1><div class="muted" id="doc-subtitle"></div></div>
+      <button class="primary" onclick="window.print()">Print or save as PDF</button>
+    </div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="card" id="letterhead"></div>
+    <div class="card section-title" id="body-card"></div>
+    <div class="card section-title" id="footer-card"></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const docType = params.get("type") || "quote";
+    const id = params.get("id");
+    let company = {};
+
+    function letterhead(reference, dated, recipient) {
+      return `<div class="grid-2">
+        <div><h2 style="margin-bottom:2px;">${esc(company.name)}</h2>
+          <div class="muted">${esc(company.address)}</div>
+          <div class="muted">${esc(company.email)} · ${esc(company.phone)}</div>
+          ${company.tax_id ? `<div class="muted">Tax ID ${esc(company.tax_id)}</div>` : ""}</div>
+        <div style="text-align:right;">
+          <div style="font-size:20px;font-weight:600;">${esc(reference)}</div>
+          <div class="muted">${esc(dated)}</div>
+          <h3 class="section-title" style="margin-bottom:2px;">To</h3>
+          <div>${recipient}</div>
+        </div></div>`;
+    }
+
+    function recipientBlock(customer, organization) {
+      return `<div>${esc(customer.name)}</div>
+        <div class="muted">${esc(customer.email)}</div>
+        ${organization ? `<div class="muted">${esc(organization.name)}</div>
+          ${organization.billing_address ? `<div class="muted">${esc(organization.billing_address)}</div>` : ""}
+          ${organization.tax_id ? `<div class="muted">Tax ID ${esc(organization.tax_id)}</div>` : ""}` : ""}`;
+    }
+
+    async function renderQuote() {
+      const order = await api(`/api/orders/${id}`);
+      if (!order) return;
+      const heading = ["quoted", "requested"].includes(order.status) ? "Quotation" : "Order confirmation";
+      document.title = `${heading} — order #${order.id}`;
+      $("doc-title").textContent = `${heading} #${order.id}`;
+      $("doc-subtitle").textContent = order.service_label;
+      $("letterhead").innerHTML = letterhead(`${heading} #${order.id}`, formatDate(order.created_at),
+                                             recipientBlock(order.customer, order.organization));
+      const lines = order.items && order.items.length
+        ? itemsTableHtml(order.items, { fx: Catalogue.fx() })
+        : `<table class="data"><tbody><tr><td>${esc(order.service_label)}</td>
+             <td class="num">${formatMoney(order.total_amount, order.currency)}</td></tr></tbody></table>`;
+      const attrs = Object.entries(order.attributes).map(([k, v]) => `${fieldLabel(k)}: ${esc(v)}`).join(" · ");
+      $("body-card").innerHTML = `${attrs ? `<div class="muted" style="margin-bottom:10px;">${attrs}</div>` : ""}${lines}`;
+      const validUntil = new Date(parseStamp(order.created_at) || Date.now());
+      validUntil.setDate(validUntil.getDate() + (company.quote_validity_days || 14));
+      $("footer-card").innerHTML = `
+        <h3>How to pay</h3>
+        <div>Quote <strong>${esc(order.payment_reference)}</strong> as the reference on your transfer, then
+          tell us through the portal and upload the slip. We check it against the bank and issue a receipt.</div>
+        ${company.bank ? `<div class="muted" style="margin-top:6px;">${esc(company.bank)}</div>` : ""}
+        ${heading === "Quotation" ? `<div class="muted" style="margin-top:10px;">This quotation holds until
+          ${formatDate(validUntil.toISOString())}. Prices follow the published service price list; the service
+          IDs above are the ones we bill against.</div>` : ""}`;
+    }
+
+    async function renderInvoice() {
+      const invoice = await api(`/api/invoices/${id}`);
+      if (!invoice) return;
+      document.title = `Invoice ${invoice.reference || invoice.id}`;
+      $("doc-title").textContent = `Invoice ${invoice.reference || "#" + invoice.id}`;
+      $("doc-subtitle").textContent = `${formatDate(invoice.period_start)} – ${formatDate(invoice.period_end)}`;
+      $("letterhead").innerHTML = letterhead(invoice.reference || `Invoice #${invoice.id}`,
+        `Issued ${formatDate(invoice.created_at)}${invoice.due_date ? ` · due ${formatDate(invoice.due_date)}` : ""}`,
+        invoice.organization ? `<div>${esc(invoice.organization.name)}</div>` : "");
+      const rows = invoice.orders.map((order) => `
+        <tr><td><strong>Order #${order.id}</strong> — ${esc(order.service_label)}
+          <div class="muted">${formatDate(order.created_at)}</div>
+          ${order.items && order.items.length ? `<div class="muted">${order.items.map((i) =>
+            `${esc(i.code || i.description)}: ${esc(i.calculation)} = ${formatMoney(i.line_total, i.currency)}`).join("<br />")}</div>` : ""}</td>
+          <td class="num">${formatMoney(order.total_amount, order.currency)}</td></tr>`).join("");
+      $("body-card").innerHTML = `<table class="data"><thead><tr><th>Description</th><th class="num">Amount</th></tr></thead>
+        <tbody>${rows}</tbody>
+        <tfoot><tr><th class="num">Total</th><th class="num">${formatMoney(invoice.total_amount, invoice.currency)}
+          ${invoice.approx_local ? `<div class="muted">≈ ${formatMoney(invoice.approx_local, invoice.local_currency)}
+            at ${Number(invoice.fx_rate).toFixed(4)}</div>` : ""}</th></tr></tfoot></table>`;
+      $("footer-card").innerHTML = `<h3>Payment</h3>
+        <div>${invoice.display_status === "paid" ? "Settled — thank you." :
+          `Due ${invoice.due_date ? formatDate(invoice.due_date) : "on receipt"}. Quote
+           <strong>${esc(invoice.reference || "")}</strong> as the reference.`}</div>
+        ${company.bank ? `<div class="muted" style="margin-top:6px;">${esc(company.bank)}</div>` : ""}`;
+    }
+
+    async function renderReceipt() {
+      const payment = await api(`/api/payments/${id}`);
+      if (!payment) return;
+      if (payment.status !== "succeeded") {
+        showError("error", "That payment hasn't been confirmed yet, so there's no receipt for it.");
+        return;
+      }
+      document.title = `Receipt ${payment.receipt_no}`;
+      $("doc-title").textContent = `Receipt ${payment.receipt_no}`;
+      $("doc-subtitle").textContent = `Order #${payment.order.id}`;
+      $("letterhead").innerHTML = letterhead(payment.receipt_no, `Received ${formatDate(payment.paid_at)}`,
+        recipientBlock(payment.customer || { name: "", email: "" }, payment.organization));
+      $("body-card").innerHTML = `<table class="data"><tbody>
+        <tr><td>Order</td><td class="num">#${payment.order.id} — ${esc(payment.order.service_label)}</td></tr>
+        <tr><td>Method</td><td class="num">${fieldLabel(payment.method)}</td></tr>
+        ${payment.reference ? `<tr><td>Reference</td><td class="num">${esc(payment.reference)}</td></tr>` : ""}
+        <tr><td>Received</td><td class="num">${formatDate(payment.paid_at)}</td></tr>
+        <tr><td>Confirmed</td><td class="num">${formatDate(payment.verified_at)}${payment.verified_by_name ? ` by ${esc(payment.verified_by_name)}` : ""}</td></tr>
+        <tr><th>Amount</th><th class="num">${formatMoney(payment.amount, payment.currency)}</th></tr>
+        ${payment.fx_amount ? `<tr><td class="muted">Credited</td><td class="num muted">${formatMoney(payment.fx_amount, payment.fx_currency)}
+          at ${Number(payment.fx_rate).toFixed(4)} (${esc(payment.fx_source || "")})</td></tr>` : ""}
+      </tbody></table>`;
+      const url = payment.verify_code
+        ? `${window.location.origin}/verify.html?code=${encodeURIComponent(payment.verify_code)}`
+        : null;
+      $("footer-card").innerHTML = url
+        ? `<h3>Check this receipt</h3>
+           <div>Anyone can confirm this receipt is genuine at <strong>${esc(url)}</strong> — no account needed.</div>
+           <div class="muted" style="margin-top:6px;">Code: ${esc(payment.verify_code)}</div>`
+        : `<div class="muted">This receipt has no check code.</div>`;
+    }
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "");
+      try {
+        [company] = await Promise.all([ (await fetch("/api/meta/company")).json(), Catalogue.load() ]);
+        if (docType === "invoice") await renderInvoice();
+        else if (docType === "receipt") await renderReceipt();
+        else await renderQuote();
+      } catch (e) { showError("error", e.message); }
+    })();
+  </script>
+</body></html>'''
+
+
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -6691,6 +6974,7 @@ PAGES = {
     "/team.html": render_page(TEAM_TEMPLATE),
     "/verify.html": render_page(VERIFY_TEMPLATE),
     "/sheet.html": render_page(SHEET_TEMPLATE),
+    "/document.html": render_page(DOCUMENT_TEMPLATE),
 }
 
 
@@ -7553,6 +7837,38 @@ def run_selftest():
               {"payment.verified", "payment.rejected", "account.created"} <= actions, sorted(actions))
         status, _ = call("GET", "/api/audit", customer_token)
         check("customers can't read the audit trail", status == 403, status)
+
+        # --- paperwork ---------------------------------------------------------------
+        voucher = io.BytesIO(b"%PDF-1.4 pretend hotel voucher")
+        response = client.post("/api/orders/8/attachments",
+                               data={"file": (voucher, "voucher.pdf"), "kind": "voucher"},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("paperwork can be attached to an order", response.status_code == 201, response.get_json())
+        attachment_id = (response.get_json() or {}).get("id")
+        status, files = call("GET", "/api/orders/8/attachments", biz_admin_token)
+        check("the customer sees it too",
+              status == 200 and any(f["filename"] == "voucher.pdf" for f in files["items"]), files)
+        status, files = call("GET", "/api/orders/8/attachments", customer_token)
+        check("an unrelated customer doesn't", status == 403, status)
+        response = client.get(f"/api/attachments/{attachment_id}", headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("a PDF comes back as a download, not something to render",
+              response.status_code == 200 and response.headers["Content-Disposition"].startswith("attachment"),
+              response.headers.get("Content-Disposition"))
+        status, data = call("DELETE", f"/api/attachments/{attachment_id}", customer_token)
+        check("and only people on the order can remove it", status == 403, status)
+        status, data = call("DELETE", f"/api/attachments/{attachment_id}", staff_token)
+        check("staff can remove it", status == 200, status)
+
+        status, receipt_payment = call("GET", f"/api/payments/{declared_id}", customer_token)
+        check("a customer can pull their own payment for a receipt",
+              status == 200 and receipt_payment["receipt_no"] and receipt_payment["order"]["id"] == order_id,
+              receipt_payment)
+        status, _ = call("GET", f"/api/payments/{declared_id}", new_token)
+        check("someone else's payment stays private", status == 403, status)
+
+        status, company = call("GET", "/api/meta/company")
+        check("documents have a letterhead to print", "TransCOM" in company["name"], company)
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
