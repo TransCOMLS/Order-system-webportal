@@ -90,6 +90,13 @@ separately and carries what a sanctioned event needs:
   code opens a booking order, so rooming, transport, invoicing and payment all
   work exactly as they do for a camp — and entry fees land on that order when
   the registration is submitted.
+- **Each team is invoiced on its own.** A federation comes for one meet, not
+  on monthly billing terms, so a delegation is billed separately: one invoice
+  per team per competition, referenced `INV-TAO27-SGP-001`, dated to the
+  competition and due by the entry deadline, made out to the team whether or
+  not it exists here as an organisation. Their own page shows the invoice, the
+  receipts issued against it and the check code on each; paying the booking
+  settles the invoice.
 
 ### Results, medals and records
 
@@ -239,7 +246,7 @@ frontend and test suite in one file, in that order. The sections are:
 | People on an order | the roster, rooming and vehicle plans, flight movements |
 | Aquatic sport | the six disciplines, the standard programmes, accreditation categories and access zones |
 | Competitions | events, regulation, prices, invitation codes |
-| Delegations | a team's registration: people, entries, submission and review |
+| Delegations | a team's registration: people, entries, submission, review and billing |
 | Accreditation | card stock sizes, Code 128, issuing and the gate check |
 | Results | the Lenex and CSV importers, ranking, medals and records |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
@@ -341,7 +348,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 376 checks: signup for both account types (and that signup
+database and runs 392 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -354,5 +361,6 @@ unreachable), competitions end to end — programme, prices, reference codes, a
 federation registering, entries, accreditation cards and the gate — results
 imported from a Lenex file and from CSV (including the ranking, the medal
 tally, record flagging, replacing a re-imported race and undoing an import),
+invoicing a team for a competition and the receipt that follows,
 and the schema upgrade path — including rebuilding an older `orders` table in
 place. It makes no network calls. Run it after any change in here.

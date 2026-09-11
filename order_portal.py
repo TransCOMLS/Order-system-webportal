@@ -167,7 +167,12 @@ CREATE TABLE IF NOT EXISTS vendors (
 
 CREATE TABLE IF NOT EXISTS invoices (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    org_id        INTEGER NOT NULL REFERENCES organizations(id),
+    org_id        INTEGER REFERENCES organizations(id),
+    delegation_id INTEGER REFERENCES delegations(id),
+    competition_id INTEGER REFERENCES competitions(id),
+    contact_user_id INTEGER REFERENCES users(id),
+    issued_to     TEXT,
+    billing_address TEXT,
     period_start  TEXT NOT NULL,
     period_end    TEXT NOT NULL,
     total_amount  REAL NOT NULL DEFAULT 0,
@@ -175,6 +180,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','sent','paid','overdue')),
     due_date      TEXT,
     reference     TEXT,
+    note          TEXT,
     paid_at       TEXT,
     fx_rate       REAL,
     fx_as_of      TEXT,
@@ -1828,6 +1834,7 @@ def ensure_schema(conn):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     rebuild_table(conn, "orders", "'package'")       # multi-item orders
     rebuild_table(conn, "payments", "'pending'")      # payments awaiting verification
+    rebuild_table(conn, "invoices", "delegation_id")  # a team can be billed without an organisation
     conn.executescript(SCHEMA_INDEXES_SQL)
     sync_catalogue(conn)
     seal_unsealed_payments(conn)
@@ -3587,7 +3594,26 @@ def refresh_payment_status(conn, order_id, total_amount=None):
         "SELECT amount, status FROM payments WHERE order_id = ?", (order_id,))]
     status = compute_payment_status(total, payments)
     conn.execute("UPDATE orders SET payment_status = ? WHERE id = ?", (status, order_id))
+    settle_invoice_if_covered(conn, order["invoice_id"])
     return status
+
+
+def settle_invoice_if_covered(conn, invoice_id):
+    """An invoice whose orders are all paid is paid — otherwise a team that has
+    transferred the money still sees 'Sent' against their invoice."""
+    if not invoice_id:
+        return
+    invoice = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    if not invoice or invoice["status"] == "paid":
+        return
+    unpaid = conn.execute(
+        "SELECT COUNT(*) AS n FROM orders WHERE invoice_id = ? AND payment_status != 'paid'",
+        (invoice_id,)).fetchone()["n"]
+    if unpaid:
+        return
+    conn.execute("UPDATE invoices SET status = 'paid', paid_at = ? WHERE id = ?",
+                 (utc_now().strftime("%Y-%m-%d %H:%M:%S"), invoice_id))
+    audit(conn, "invoice.settled", "invoice", invoice_id, invoice["reference"] or "")
 
 
 @app.post("/api/orders/<int:order_id>/claim")
@@ -4607,10 +4633,25 @@ def invoice_to_json(conn, row):
     lines = conn.execute(
         """SELECT id, service_type, total_amount, currency, status, created_at FROM orders
            WHERE invoice_id = ? ORDER BY created_at""", (row["id"],)).fetchall()
-    org = conn.execute("SELECT id, name, billing_type FROM organizations WHERE id = ?", (row["org_id"],)).fetchone()
+    org = conn.execute("SELECT id, name, billing_type, billing_address, tax_id FROM organizations WHERE id = ?",
+                       (row["org_id"],)).fetchone()
     data = dict(row)
     data["display_status"] = invoice_display_status(row)
     data["organization"] = dict(org) if org else None
+    # A federation billed for a competition may have no organisation record at
+    # all, so the invoice carries who it was made out to.
+    data["bill_to"] = row["issued_to"] or (org["name"] if org else None)
+    delegation = conn.execute(
+        """SELECT d.id, d.name, d.noc_code, d.country, c.name AS competition_name, c.id AS competition_id
+           FROM delegations d LEFT JOIN competitions c ON c.id = d.competition_id WHERE d.id = ?""",
+        (row["delegation_id"],)).fetchone() if row["delegation_id"] else None
+    data["delegation"] = dict(delegation) if delegation else None
+    receipts = conn.execute(
+        """SELECT p.id, p.receipt_no, p.verify_code, p.amount, p.currency, p.paid_at
+           FROM payments p JOIN orders o ON o.id = p.order_id
+           WHERE o.invoice_id = ? AND p.status = 'succeeded' AND p.receipt_no IS NOT NULL
+           ORDER BY p.id""", (row["id"],)).fetchall()
+    data["receipts"] = [dict(r) for r in receipts]
     data["approx_local"] = (convert_amount(row["total_amount"], row["fx_rate"])
                             if row["fx_rate"] else None)
     data["local_currency"] = LOCAL_CURRENCY
@@ -4629,9 +4670,20 @@ def list_all_invoices():
     conn = db()
     clauses, params = [], []
     if not is_staff(user):
-        if not user["org_id"] or user["role"] != "business_admin":
-            raise Forbidden("Only business administrators see invoices")
-        clauses.append("org_id = ?"); params.append(user["org_id"])
+        # An organisation's admin sees its invoices; a team contact sees the
+        # ones raised against their delegation, organisation or not.
+        mine = list(user_delegations(conn, user) or {})
+        org_admin = bool(user["org_id"]) and user["role"] == "business_admin"
+        if not mine and not org_admin:
+            raise Forbidden("Only business administrators and team contacts see invoices")
+        allowed = ["contact_user_id = ?"]
+        params.append(user["sub"])
+        if mine:
+            allowed.append(f"delegation_id IN ({','.join('?' * len(mine))})")
+            params += mine
+        if org_admin:
+            allowed.append("org_id = ?"); params.append(user["org_id"])
+        clauses.append("(" + " OR ".join(allowed) + ")")
     else:
         org_id = request.args.get("org_id")
         if org_id and org_id.isdigit():
@@ -4714,6 +4766,84 @@ def generate_invoice(org_id):
     return jsonify(invoice_to_json(conn, conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone())), 201
 
 
+@app.post("/api/delegations/<int:delegation_id>/invoice")
+@require_auth
+@require_role(*STAFF_ROLES)
+def invoice_delegation(delegation_id):
+    """Bill one team for one competition.
+
+    A federation is not an account with monthly billing terms — it comes for
+    one meet and wants one invoice for it, whether or not it exists in here as
+    an organisation. So this bills that team's booking order on its own,
+    separately from the period invoices an ordinary corporate account gets.
+    """
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    competition = load_competition(conn, delegation["competition_id"])
+    if not delegation["order_id"]:
+        raise ApiError("That team has no booking to bill")
+    order = conn.execute("SELECT * FROM orders WHERE id = ?", (delegation["order_id"],)).fetchone()
+    if order["invoice_id"]:
+        raise ApiError("That team's booking is already on an invoice", 409)
+    if order["total_amount"] <= 0:
+        raise ApiError("There's nothing to bill yet — price the booking first")
+
+    data = body()
+    currency = order["currency"]
+    today = date.today()
+    due_date = clean_text(data.get("due_date"), max_length=10) or (
+        competition["entry_deadline"] or (today + timedelta(days=21)).isoformat())
+    sequence = conn.execute(
+        "SELECT COUNT(*) + 1 AS n FROM invoices WHERE competition_id = ?", (competition["id"],)).fetchone()["n"]
+    short = (competition["short_name"] or competition["name"][:3]).upper().replace(" ", "")
+    team_key = (delegation["noc_code"] or f"D{delegation['id']}").upper()
+    reference = f"INV-{short}{str(competition['start_date'] or today.isoformat())[2:4]}-{team_key}-{sequence:03d}"
+    fx = lookup_fx(conn, base=currency, quote=LOCAL_CURRENCY) if currency != LOCAL_CURRENCY else None
+    contact = conn.execute("SELECT * FROM users WHERE id = ?", (delegation["contact_user_id"],)).fetchone()
+    org = conn.execute("SELECT * FROM organizations WHERE id = ?", (delegation["org_id"],)).fetchone() \
+        if delegation["org_id"] else None
+    cur = conn.execute(
+        """INSERT INTO invoices (org_id, delegation_id, competition_id, contact_user_id, issued_to,
+                                 billing_address, period_start, period_end, total_amount, currency, status,
+                                 due_date, reference, note, fx_rate, fx_as_of, fx_source)
+           VALUES (?,?,?,?,?,?,?,?,?,?,'sent',?,?,?,?,?,?)""",
+        (delegation["org_id"], delegation["id"], competition["id"], delegation["contact_user_id"],
+         delegation["name"], (org["billing_address"] if org else None),
+         competition["start_date"] or today.isoformat(), competition["end_date"] or today.isoformat(),
+         round(order["total_amount"], 2), currency, due_date, reference,
+         clean_text(data.get("note"), max_length=300) or competition["name"],
+         fx["rate"] if fx else None, fx["as_of"] if fx else None, fx["source"] if fx else None))
+    invoice_id = cur.lastrowid
+    conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, order["id"]))
+    recipients = [delegation["contact_user_id"]] if delegation["contact_user_id"] else []
+    if delegation["org_id"]:
+        recipients += [r["id"] for r in conn.execute(
+            "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1",
+            (delegation["org_id"],))]
+    notify_email(conn, recipients, f"Invoice {reference} — {competition['name']}",
+                 f"Your invoice for {competition['name']} is ready: "
+                 f"{fmt_money(round(order['total_amount'], 2), currency)}, due {due_date}.\n\n"
+                 f"{portal_link(f'/document.html?type=invoice&id={invoice_id}')}",
+                 order_id=order["id"], kind="invoice", exclude=g.current_user["sub"])
+    audit(conn, "invoice.delegation", "delegation", delegation_id, f"{reference} {currency} {order['total_amount']}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    return jsonify(invoice_to_json(conn, row)), 201
+
+
+def can_view_invoice(conn, user, row):
+    if is_staff(user):
+        return True
+    if row["org_id"] and user.get("org_id") == row["org_id"]:
+        return True
+    if row["contact_user_id"] and row["contact_user_id"] == user["sub"]:
+        return True
+    if row["delegation_id"]:
+        delegation = conn.execute("SELECT * FROM delegations WHERE id = ?", (row["delegation_id"],)).fetchone()
+        return bool(delegation) and can_manage_delegation(conn, user, delegation)
+    return False
+
+
 @app.get("/api/invoices/<int:invoice_id>")
 @require_auth
 def get_invoice(invoice_id):
@@ -4721,7 +4851,8 @@ def get_invoice(invoice_id):
     row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
     if not row:
         raise NotFound("Invoice not found")
-    require_org_access(g.current_user, row["org_id"])
+    if not can_view_invoice(conn, g.current_user, row):
+        raise Forbidden("You don't have permission to view this invoice")
     return jsonify(invoice_to_json(conn, row))
 
 
@@ -4753,7 +4884,10 @@ def set_invoice_status(invoice_id):
             if outstanding > 0:
                 record_payment_row(conn, line, outstanding, "invoice", user["sub"], row["reference"])
         admins = [r["id"] for r in conn.execute(
-            "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1", (row["org_id"],))]
+            "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1",
+            (row["org_id"],))] if row["org_id"] else []
+        if row["contact_user_id"]:
+            admins.append(row["contact_user_id"])
         notify(conn, admins, "invoice", f"Invoice {row['reference'] or invoice_id} is settled — thank you.",
                exclude=user["sub"])
     conn.commit()
@@ -5603,7 +5737,24 @@ def delegation_to_json(conn, row, detail=False):
     data["entries"] = conn.execute(
         "SELECT COUNT(*) AS n FROM athlete_entries WHERE delegation_id = ? AND status != 'withdrawn'",
         (row["id"],)).fetchone()["n"]
+    # What the team owes and what they have already been given a receipt for.
+    money = conn.execute(
+        """SELECT o.total_amount, o.currency, o.payment_status, o.invoice_id
+           FROM orders o WHERE o.id = ?""", (row["order_id"],)).fetchone() if row["order_id"] else None
+    data["billing"] = {
+        "order_id": row["order_id"],
+        "total_amount": money["total_amount"] if money else 0,
+        "currency": money["currency"] if money else (competition["currency"] if competition else DEFAULT_CURRENCY),
+        "payment_status": money["payment_status"] if money else "unpaid",
+        "invoice_id": money["invoice_id"] if money else None,
+    }
     if detail:
+        data["invoices"] = [invoice_to_json(conn, i) for i in conn.execute(
+            "SELECT * FROM invoices WHERE delegation_id = ? ORDER BY id DESC", (row["id"],))]
+        data["receipts"] = [dict(r) for r in conn.execute(
+            """SELECT p.id, p.receipt_no, p.verify_code, p.amount, p.currency, p.method, p.paid_at
+               FROM payments p WHERE p.order_id = ? AND p.status = 'succeeded' AND p.receipt_no IS NOT NULL
+               ORDER BY p.id""", (row["order_id"] or 0,))]
         roster = delegation_roster(conn, row["id"])
         data["roster"] = roster
         data["checklist"] = delegation_checklist(conn, row, roster)
@@ -10032,7 +10183,7 @@ INVOICES_TEMPLATE = r'''<!doctype html>
       return `<div class="subcard">
         <div class="card-head">
           <div><strong>${esc(inv.reference || `Invoice #${inv.id}`)}</strong>
-            <div class="muted">${esc(inv.organization ? inv.organization.name : "")} &middot; ${formatDate(inv.period_start)} &ndash; ${formatDate(inv.period_end)}</div></div>
+            <div class="muted">${esc(inv.bill_to || "")}${inv.delegation ? ` &middot; ${esc(inv.delegation.competition_name || "")}` : ""} &middot; ${formatDate(inv.period_start)} &ndash; ${formatDate(inv.period_end)}</div></div>
           <div style="text-align:right;">
             <div>${invoiceBadge(inv.display_status)}</div>
             <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount, inv.currency)}</div>
@@ -10666,10 +10817,15 @@ DOCUMENT_TEMPLATE = r'''<!doctype html>
       if (!invoice) return;
       document.title = `Invoice ${invoice.reference || invoice.id}`;
       $("doc-title").textContent = `Invoice ${invoice.reference || "#" + invoice.id}`;
-      $("doc-subtitle").textContent = `${formatDate(invoice.period_start)} – ${formatDate(invoice.period_end)}`;
+      $("doc-subtitle").textContent = invoice.delegation
+        ? `${invoice.delegation.competition_name || ""} · ${invoice.delegation.name}`
+        : `${formatDate(invoice.period_start)} – ${formatDate(invoice.period_end)}`;
       $("letterhead").innerHTML = letterhead(invoice.reference || `Invoice #${invoice.id}`,
         `Issued ${formatDate(invoice.created_at)}${invoice.due_date ? ` · due ${formatDate(invoice.due_date)}` : ""}`,
-        invoice.organization ? `<div>${esc(invoice.organization.name)}</div>` : "");
+        `<div>${esc(invoice.bill_to || "")}</div>
+         ${invoice.delegation && invoice.delegation.noc_code ? `<div class="muted">${esc(invoice.delegation.noc_code)}</div>` : ""}
+         ${invoice.billing_address ? `<div class="muted">${esc(invoice.billing_address)}</div>` : ""}
+         ${invoice.organization && invoice.organization.tax_id ? `<div class="muted">Tax ID ${esc(invoice.organization.tax_id)}</div>` : ""}`);
       const rows = invoice.orders.map((order) => `
         <tr><td><strong>Order #${order.id}</strong> — ${esc(order.service_label)}
           <div class="muted">${formatDate(order.created_at)}</div>
@@ -10685,7 +10841,10 @@ DOCUMENT_TEMPLATE = r'''<!doctype html>
         <div>${invoice.display_status === "paid" ? "Settled — thank you." :
           `Due ${invoice.due_date ? formatDate(invoice.due_date) : "on receipt"}. Quote
            <strong>${esc(invoice.reference || "")}</strong> as the reference.`}</div>
-        ${company.bank ? `<div class="muted" style="margin-top:6px;">${esc(company.bank)}</div>` : ""}`;
+        ${company.bank ? `<div class="muted" style="margin-top:6px;">${esc(company.bank)}</div>` : ""}
+        ${(invoice.receipts || []).length ? `<div style="margin-top:10px;">Receipts issued:
+          ${invoice.receipts.map((r) => `<a href="/document.html?type=receipt&id=${r.id}" target="_blank"
+            rel="noopener">${esc(r.receipt_no)}</a> (${formatMoney(r.amount, r.currency)})`).join(", ")}</div>` : ""}`;
     }
 
     async function renderReceipt() {
@@ -11280,16 +11439,31 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("teams-list").innerHTML = data.items.length === 0
         ? `<div class="muted">No teams have registered yet.</div>`
         : `<table class="data"><thead><tr><th>Team</th><th class="num">People</th><th class="num">Athletes</th>
-             <th class="num">Entries</th><th>Status</th><th></th></tr></thead><tbody>` +
+             <th class="num">Entries</th><th>Status</th><th class="num">Owed</th><th></th></tr></thead><tbody>` +
           data.items.map((d) => `<tr>
             <td><a href="/team.html?id=${d.id}"><strong>${esc(d.name)}</strong></a>
               <div class="muted">${esc(d.country || "")} ${esc(d.noc_code || "")}</div></td>
             <td class="num">${d.people}</td><td class="num">${d.athletes}</td><td class="num">${d.entries}</td>
             <td>${esc(fieldLabel(d.status))}</td>
+            <td class="num nowrap">${d.billing && d.billing.total_amount
+              ? `${formatMoney(d.billing.total_amount, d.billing.currency)}
+                 <div>${paymentBadge(d.billing.payment_status)}</div>` : "&mdash;"}</td>
             <td class="num">${d.status === "submitted"
               ? `<button class="small primary" onclick="reviewTeam(${d.id}, 'approve')">Approve</button>
-                 <button class="small" onclick="reviewTeam(${d.id}, 'changes')">Ask for changes</button>` : ""}</td>
+                 <button class="small" onclick="reviewTeam(${d.id}, 'changes')">Ask for changes</button>` : ""}
+              ${d.billing && d.billing.total_amount && !d.billing.invoice_id
+                ? `<button class="small" onclick="invoiceTeam(${d.id})">Invoice</button>`
+                : (d.billing && d.billing.invoice_id
+                   ? `<a class="btn small" href="/document.html?type=invoice&id=${d.billing.invoice_id}"
+                        target="_blank" rel="noopener">Invoice</a>` : "")}</td>
           </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function invoiceTeam(delegationId) {
+      await guard("error", async () => {
+        await api(`/api/delegations/${delegationId}/invoice`, { method: "POST", body: JSON.stringify({}) });
+        await loadTeams();
+      });
     }
 
     async function reviewTeam(id, decision) {
@@ -11417,6 +11591,11 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       <div id="submit-error" class="field-error" style="display:none"></div>
     </div>
 
+    <div class="card section-title" id="money-card" style="display:none;">
+      <div class="card-head"><h2>Invoice &amp; receipts</h2><span class="muted" id="money-note"></span></div>
+      <div id="money"></div>
+    </div>
+
     <div class="tabs" id="tabs">
       <button data-pane="people" class="active">Team</button>
       <button data-pane="entries">Entries</button>
@@ -11491,6 +11670,44 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
   <script>
     const delegationId = new URLSearchParams(window.location.search).get("id");
     let user = null, delegation = null, editingPerson = null;
+
+    function renderMoney() {
+      const billing = delegation.billing || {};
+      const invoices = delegation.invoices || [];
+      const receipts = delegation.receipts || [];
+      if (!billing.order_id) { show("money-card", false); return; }
+      show("money-card", true);
+      $("money-note").innerHTML = billing.total_amount
+        ? `${formatMoney(billing.total_amount, billing.currency)} · ${paymentBadge(billing.payment_status)}`
+        : "Nothing priced yet";
+      const invoiceRows = invoices.length
+        ? invoices.map((inv) => `<tr>
+            <td><strong>${esc(inv.reference || `#${inv.id}`)}</strong>
+              <div class="muted">${esc(inv.note || "")}</div></td>
+            <td class="num nowrap">${formatMoney(inv.total_amount, inv.currency)}</td>
+            <td class="nowrap">${invoiceBadge(inv.display_status)}
+              <div class="muted">${inv.due_date ? `due ${formatDate(inv.due_date)}` : ""}</div></td>
+            <td class="num"><a class="btn small" href="/document.html?type=invoice&id=${inv.id}"
+              target="_blank" rel="noopener">Printable invoice</a></td></tr>`).join("")
+        : `<tr><td colspan="4" class="muted">No invoice has been issued yet — the organisers raise it once your
+             booking is priced.</td></tr>`;
+      const receiptRows = receipts.length
+        ? receipts.map((r) => `<tr>
+            <td><strong>${esc(r.receipt_no)}</strong>
+              <div class="muted">${fieldLabel(r.method)} · ${formatDate(r.paid_at)}</div></td>
+            <td class="num nowrap">${formatMoney(r.amount, r.currency)}</td>
+            <td class="muted nowrap">${r.verify_code ? `check code ${esc(r.verify_code)}` : ""}</td>
+            <td class="num"><a class="btn small" href="/document.html?type=receipt&id=${r.id}"
+              target="_blank" rel="noopener">Printable receipt</a></td></tr>`).join("")
+        : `<tr><td colspan="4" class="muted">No payment has been confirmed yet.</td></tr>`;
+      $("money").innerHTML = `
+        <table class="data"><thead><tr><th>Invoice</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
+          <tbody>${invoiceRows}</tbody></table>
+        <h3 class="section-title">Receipts</h3>
+        <table class="data"><thead><tr><th>Receipt</th><th class="num">Amount</th><th></th><th></th></tr></thead>
+          <tbody>${receiptRows}</tbody></table>
+        <div class="actions"><a class="btn small" href="/order.html?id=${billing.order_id}">Booking, rooming &amp; payment</a></div>`;
+    }
 
     function renderHeader() {
       const comp = delegation.competition || {};
@@ -11681,7 +11898,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
     }));
 
     function renderAll() {
-      renderHeader(); renderChecklist(); renderRoster(); renderEntries(); renderTravel();
+      renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
       const options = (delegation.designations || []).map((d) =>
         `<option value="${d.code}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
       if (!$("m-designation").options.length) $("m-designation").innerHTML = options;
@@ -12196,7 +12413,18 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     async function loadResults() {
-      results = await api(`/api/competitions/${competitionId}/results${query()}`);
+      try {
+        results = await api(`/api/competitions/${competitionId}/results${query()}`);
+      } catch (e) {
+        // Most often: the organisers haven't published yet. Say so where the
+        // results would be, rather than leaving the page loading forever.
+        results = null;
+        $("results-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
+        $("results-note").textContent = "";
+        $("subtitle").textContent = "";
+        show("import-card", false);
+        return;
+      }
       if (!results) return;
       competition = results.competition;
       $("title").textContent = `${competition.name} — results`;
@@ -12286,7 +12514,9 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }));
 
     async function loadMedals() {
-      const data = await api(`/api/competitions/${competitionId}/medals`);
+      let data;
+      try { data = await api(`/api/competitions/${competitionId}/medals`); }
+      catch (e) { $("tally").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
       if (!data) return;
       $("tally-note").textContent = data.tally.length ? `${data.tally.length} team(s) on the board` : "";
       $("tally").innerHTML = data.tally.length === 0
@@ -12315,7 +12545,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     async function loadRecords() {
-      records = await api(`/api/competitions/${competitionId}/records`);
+      try { records = await api(`/api/competitions/${competitionId}/records`); }
+      catch (e) { $("records-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
       if (!records) return;
       $("records-list").innerHTML = records.items.length === 0
         ? `<div class="empty-state">No records on file. Results are still ranked and given medals without them.</div>`
@@ -13811,6 +14042,52 @@ def run_selftest():
         status, others = call("GET", "/api/competitions", customer_token)
         check("and nobody else does", not any(c["id"] == comp_id for c in others["items"]), others.get("items"))
 
+        # --- the team's own invoice and receipt ----------------------------------------
+        team_order_id = delegation["order_id"]
+        status, _ = call("POST", f"/api/orders/{team_order_id}/items", staff_token,
+                         {"code": "ACC-02A", "quantities": {"rooms": 8}, "details":
+                          {"check_in": "2027-03-09", "check_out": "2027-03-16"}})
+        check("the team's booking takes rooms for the meet", status == 201, status)
+        status, invoice = call("POST", f"/api/delegations/{delegation_id}/invoice", staff_token, {})
+        check("a federation is invoiced for this competition on its own",
+              status == 201 and (invoice.get("delegation") or {}).get("name") == "Singapore Aquatics"
+              and invoice.get("reference", "").startswith("INV-TAO27-SGP-"), invoice)
+        check("the invoice is made out to the team, not to a monthly account",
+              invoice.get("bill_to") == "Singapore Aquatics" and invoice.get("total_amount", 0) > 0, invoice)
+        check("and it is dated to the competition, not to a billing period",
+              invoice.get("period_start") == "2027-03-10" and invoice.get("due_date") == "2027-02-10", invoice)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/invoice", staff_token, {})
+        check("a booking is only invoiced once", status == 409, status)
+        status, _ = call("POST", f"/api/delegations/{delegation_id}/invoice", biz_admin_token, {})
+        check("and only the organisers raise it", status == 403, status)
+
+        status, seen = call("GET", f"/api/invoices/{invoice['id']}", biz_admin_token)
+        check("the team can read their own invoice", status == 200 and seen["id"] == invoice["id"], status)
+        status, _ = call("GET", f"/api/invoices/{invoice['id']}", customer_token)
+        check("and nobody else can", status == 403, status)
+        status, listed = call("GET", "/api/invoices", biz_admin_token)
+        check("it shows up in their invoice list",
+              any(i["id"] == invoice["id"] for i in listed), [i["id"] for i in listed])
+
+        status, paid = call("POST", f"/api/orders/{team_order_id}/payments", staff_token,
+                            {"amount": invoice["total_amount"], "method": "bank_transfer",
+                             "reference": invoice["reference"]})
+        check("the team's transfer is recorded against the booking", status == 201, paid)
+        status, team = call("GET", f"/api/delegations/{delegation_id}", biz_admin_token)
+        check("the team's workspace shows the invoice and the receipt for it",
+              team["invoices"] and team["invoices"][0]["id"] == invoice["id"]
+              and team["receipts"] and team["receipts"][0]["receipt_no"],
+              {"invoices": len(team["invoices"]), "receipts": len(team["receipts"])})
+        check("and what they owe against what they have paid",
+              team["billing"]["payment_status"] == "paid", team["billing"])
+        check("paying the booking settles the invoice raised for it",
+              team["invoices"][0]["display_status"] == "paid" and team["invoices"][0]["paid_at"],
+              team["invoices"][0]["display_status"])
+        receipt_code = team["receipts"][0]["verify_code"]
+        response = client.get(f"/api/receipts/{receipt_code}")
+        check("that receipt checks out in public, like any other",
+              response.status_code == 200 and response.get_json()["valid"], response.get_json())
+
         # --- accreditation cards -----------------------------------------------------
         status, cards = call("POST", f"/api/competitions/{comp_id}/accreditations", staff_token,
                              {"delegation_id": delegation_id})
@@ -14119,6 +14396,32 @@ def run_selftest():
         check("and every column added since is there",
               {"vendor_id", "vendor_cost", "due_at", "competition_id", "delegation_id"} <= order_columns,
               sorted(order_columns))
+        # An older invoices table insists on an organisation; a federation that
+        # comes for one meet has none, so that table is rebuilt too.
+        conn.executescript("""
+            INSERT INTO organizations (id, name) VALUES (1, 'Old Org');
+            CREATE TABLE invoices_old (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id INTEGER NOT NULL REFERENCES organizations(id), period_start TEXT NOT NULL,
+                period_end TEXT NOT NULL, total_amount REAL NOT NULL DEFAULT 0,
+                currency TEXT NOT NULL DEFAULT 'THB', status TEXT NOT NULL DEFAULT 'open',
+                due_date TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+            DROP TABLE invoices;
+            ALTER TABLE invoices_old RENAME TO invoices;
+            INSERT INTO invoices (id, org_id, period_start, period_end, total_amount)
+                VALUES (3, 1, '2026-01-01', '2026-01-31', 1750);
+        """)
+        conn.commit()
+        ensure_schema(conn)
+        billed = conn.execute("SELECT * FROM invoices WHERE id = 3").fetchone()
+        invoice_columns = {r["name"] for r in conn.execute("PRAGMA table_info(invoices)")}
+        check("an older invoices table is rebuilt without losing its invoices",
+              billed and billed["total_amount"] == 1750 and {"delegation_id", "issued_to"} <= invoice_columns,
+              dict(billed) if billed else None)
+        conn.execute("INSERT INTO invoices (period_start, period_end, total_amount, issued_to) "
+                     "VALUES ('2027-03-10', '2027-03-15', 900, 'Singapore Aquatics')")
+        check("and can then bill a team that has no organisation",
+              conn.execute("SELECT COUNT(*) AS n FROM invoices WHERE org_id IS NULL").fetchone()["n"] == 1)
+
         # the same rebuild, for the payments table's status CHECK
         conn.executescript("""
             CREATE TABLE payments_old (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
