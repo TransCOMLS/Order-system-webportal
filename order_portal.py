@@ -5,13 +5,34 @@ Everything from the multi-file starter (schema, backend, frontend) folded
 into one script, for whenever one file is easier to read, share, or drop
 into a repo than a whole project tree.
 
+What's in here:
+    * Polymorphic orders (translation / hotel / venue / transport / scheduling)
+      with per-service-type fields kept in one JSON detail row.
+    * A validated status lifecycle with a full audit trail, where customers
+      can accept or decline a quote and staff drive everything else.
+    * Two payment paths: prepaid customers pay per order (self-service),
+      invoice-billed organisations accrue orders into monthly invoices.
+    * Vendor records, so hotel/venue/transport orders carry a supplier and a
+      cost — which gives staff a margin per order and a revenue dashboard.
+    * A message thread per order (with staff-only internal notes) and in-app
+      notifications for both sides.
+    * Role-based access for individual / business_user / business_admin /
+      staff / admin, JWT auth, PBKDF2 password hashing.
+
 Setup:
     pip install flask pyjwt
 Run:
-    python3 order_portal.py            # creates+seeds portal.db next to this
+    python3 order_portal.py             # creates+seeds portal.db next to this
                                         # file on first run, then serves on
                                         # http://localhost:5000
-    python3 order_portal.py --reset    # wipes and reseeds the demo data
+    python3 order_portal.py --reset     # wipes and reseeds the demo data
+    python3 order_portal.py --selftest  # runs the end-to-end API test suite
+    python3 order_portal.py --port 8080 # serve somewhere else
+
+Environment overrides (all optional in dev, set the first one in production):
+    PORTAL_SECRET_KEY   signing key for JWTs
+    PORTAL_DB           path to the SQLite file
+    PORTAL_TOKEN_TTL    token lifetime in hours (default 12)
 
 Demo accounts (password shown) — see seed_demo_data() below for the full list:
     admin@portal.local / admin123          (admin)
@@ -22,10 +43,12 @@ Demo accounts (password shown) — see seed_demo_data() below for the full list:
 
 import hashlib
 import json
+import os
+import re
 import secrets
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
@@ -36,22 +59,35 @@ from flask import Flask, Response, g, jsonify, request
 # Config
 # --------------------------------------------------------------------------
 
-BASE_DIR = Path(__file__).parent
-DB_PATH = BASE_DIR / "portal.db"
-JWT_SECRET_KEY = "dev-secret-change-me"  # override via env var in real deployments
-TOKEN_TTL_HOURS = 12
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("PORTAL_DB") or (BASE_DIR / "portal.db"))
+DEV_SECRET_KEY = "dev-secret-change-me-before-you-deploy-this"
+JWT_SECRET_KEY = os.environ.get("PORTAL_SECRET_KEY") or DEV_SECRET_KEY
+TOKEN_TTL_HOURS = int(os.environ.get("PORTAL_TOKEN_TTL") or 12)
 PBKDF2_ITERATIONS = 200_000
+
+DEFAULT_CURRENCY = "THB"
+DEFAULT_PAGE_SIZE = 25
+MAX_PAGE_SIZE = 100
+MAX_TEXT_LENGTH = 2000
+
 STAFF_ROLES = ("staff", "admin")
+BUSINESS_ROLES = ("business_admin", "business_user")
+CUSTOMER_ROLES = ("individual", "business_admin", "business_user")
 
 
 # --------------------------------------------------------------------------
 # Database schema
+#
+# Everything is CREATE ... IF NOT EXISTS, and COLUMN_ADDITIONS lists columns
+# introduced after the first release, so ensure_schema() can bring an older
+# portal.db up to date in place instead of forcing a --reset.
 # --------------------------------------------------------------------------
 
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE organizations (
+CREATE TABLE IF NOT EXISTS organizations (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     name                 TEXT NOT NULL,
     billing_type         TEXT NOT NULL DEFAULT 'prepaid' CHECK (billing_type IN ('prepaid','invoice')),
@@ -60,7 +96,7 @@ CREATE TABLE organizations (
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     name           TEXT NOT NULL,
     email          TEXT NOT NULL UNIQUE,
@@ -69,10 +105,24 @@ CREATE TABLE users (
     role           TEXT NOT NULL CHECK (role IN ('individual','business_admin','business_user','staff','admin')),
     org_id         INTEGER REFERENCES organizations(id),
     skills         TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    last_login_at  TEXT,
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE invoices (
+CREATE TABLE IF NOT EXISTS vendors (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    name           TEXT NOT NULL,
+    service_types  TEXT NOT NULL DEFAULT '[]',
+    contact_name   TEXT,
+    contact_email  TEXT,
+    contact_phone  TEXT,
+    notes          TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id        INTEGER NOT NULL REFERENCES organizations(id),
     period_start  TEXT NOT NULL,
@@ -80,10 +130,12 @@ CREATE TABLE invoices (
     total_amount  REAL NOT NULL DEFAULT 0,
     status        TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','sent','paid','overdue')),
     due_date      TEXT,
+    reference     TEXT,
+    paid_at       TEXT,
     created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE orders (
+CREATE TABLE IF NOT EXISTS orders (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id        INTEGER NOT NULL REFERENCES users(id),
     org_id             INTEGER REFERENCES organizations(id),
@@ -91,21 +143,24 @@ CREATE TABLE orders (
     status             TEXT NOT NULL DEFAULT 'requested'
                        CHECK (status IN ('requested','quoted','confirmed','in_progress','completed','closed','cancelled','on_hold')),
     assigned_staff_id  INTEGER REFERENCES users(id),
+    vendor_id          INTEGER REFERENCES vendors(id),
+    vendor_cost        REAL NOT NULL DEFAULT 0,
     total_amount       REAL NOT NULL DEFAULT 0,
     currency           TEXT NOT NULL DEFAULT 'THB',
     payment_status     TEXT NOT NULL DEFAULT 'unpaid' CHECK (payment_status IN ('unpaid','partially_paid','paid','refunded')),
     po_number          TEXT,
+    due_at             TEXT,
     invoice_id         INTEGER REFERENCES invoices(id),
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE order_details (
+CREATE TABLE IF NOT EXISTS order_details (
     order_id    INTEGER PRIMARY KEY REFERENCES orders(id),
     attributes  TEXT NOT NULL
 );
 
-CREATE TABLE status_history (
+CREATE TABLE IF NOT EXISTS status_history (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id    INTEGER NOT NULL REFERENCES orders(id),
     status      TEXT NOT NULL,
@@ -114,36 +169,110 @@ CREATE TABLE status_history (
     changed_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE TABLE payments (
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES orders(id),
+    author_id   INTEGER NOT NULL REFERENCES users(id),
+    body        TEXT NOT NULL,
+    internal    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(id),
+    order_id    INTEGER REFERENCES orders(id),
+    kind        TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    read_at     TEXT,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS payments (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id    INTEGER NOT NULL REFERENCES orders(id),
     amount      REAL NOT NULL,
     currency    TEXT NOT NULL DEFAULT 'THB',
     method      TEXT NOT NULL DEFAULT 'card',
     status      TEXT NOT NULL DEFAULT 'succeeded' CHECK (status IN ('succeeded','failed','refunded')),
+    recorded_by INTEGER REFERENCES users(id),
+    reference   TEXT,
     paid_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE INDEX idx_orders_customer ON orders(customer_id);
-CREATE INDEX idx_orders_org ON orders(org_id);
-CREATE INDEX idx_orders_status ON orders(status);
-CREATE INDEX idx_orders_assigned ON orders(assigned_staff_id);
-CREATE INDEX idx_status_history_order ON status_history(order_id);
-CREATE INDEX idx_payments_order ON payments(order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
+CREATE INDEX IF NOT EXISTS idx_orders_org ON orders(org_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_assigned ON orders(assigned_staff_id);
+CREATE INDEX IF NOT EXISTS idx_orders_invoice ON orders(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_status_history_order ON status_history(order_id);
+CREATE INDEX IF NOT EXISTS idx_messages_order ON messages(order_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, read_at);
+CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id);
 """
 
-
-# --------------------------------------------------------------------------
-# Domain logic — polymorphic service-type fields + order status state machine
-# --------------------------------------------------------------------------
-
-SERVICE_TYPE_FIELDS = {
-    "translation": ["source_language", "target_language", "word_count", "deadline"],
-    "hotel": ["check_in", "check_out", "room_type", "guests"],
-    "venue": ["event_date", "capacity", "catering"],
-    "transport": ["pickup", "dropoff", "datetime", "vehicle_type"],
-    "scheduling": ["appointment_time", "duration_minutes", "location"],
+# Columns added after the original release; applied to existing databases by
+# ensure_schema(). SQLite only allows ADD COLUMN with a constant default.
+COLUMN_ADDITIONS = {
+    "users": [
+        ("is_active", "INTEGER NOT NULL DEFAULT 1"),
+        ("last_login_at", "TEXT"),
+    ],
+    "orders": [
+        ("vendor_id", "INTEGER REFERENCES vendors(id)"),
+        ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
+        ("due_at", "TEXT"),
+    ],
+    "invoices": [
+        ("reference", "TEXT"),
+        ("paid_at", "TEXT"),
+    ],
+    "payments": [
+        ("recorded_by", "INTEGER REFERENCES users(id)"),
+        ("reference", "TEXT"),
+    ],
 }
+
+
+# --------------------------------------------------------------------------
+# Domain logic — polymorphic service types, the order status state machine,
+# and the money rules. This block is the single source of truth: the API
+# validates against it and the frontend reads it back over /api/meta.
+# --------------------------------------------------------------------------
+
+SERVICE_TYPES = {
+    "translation": {
+        "label": "Translation",
+        "required": ["source_language", "target_language", "word_count", "deadline"],
+        "optional": ["subject_matter", "notes"],
+    },
+    "hotel": {
+        "label": "Hotel booking",
+        "required": ["check_in", "check_out", "room_type", "guests"],
+        "optional": ["city", "notes"],
+    },
+    "venue": {
+        "label": "Venue hire",
+        "required": ["event_date", "capacity", "catering"],
+        "optional": ["city", "notes"],
+    },
+    "transport": {
+        "label": "Transport",
+        "required": ["pickup", "dropoff", "datetime", "vehicle_type"],
+        "optional": ["passengers", "notes"],
+    },
+    "scheduling": {
+        "label": "Scheduling",
+        "required": ["appointment_time", "duration_minutes", "location"],
+        "optional": ["notes"],
+    },
+}
+
+# Kept as its own name because the seed data and tests read it directly.
+SERVICE_TYPE_FIELDS = {name: spec["required"] for name, spec in SERVICE_TYPES.items()}
+
+# Which service types can reasonably be fulfilled by an outside supplier.
+VENDOR_SERVICE_TYPES = ("hotel", "venue", "transport")
 
 ALLOWED_TRANSITIONS = {
     "requested": {"quoted", "confirmed", "cancelled"},
@@ -156,25 +285,161 @@ ALLOWED_TRANSITIONS = {
     "cancelled": set(),
 }
 
+# Customers drive far less of the lifecycle than staff: they accept or decline
+# a quote and they can pull an order that hasn't been worked yet.
+CUSTOMER_TRANSITIONS = {
+    "requested": {"cancelled"},
+    "quoted": {"confirmed", "cancelled"},
+}
+
+# The order a human would walk an order through; anything destructive last.
+STATUS_ORDER = ("requested", "quoted", "confirmed", "in_progress", "completed", "closed", "on_hold", "cancelled")
+
+OPEN_STATUSES = ("requested", "quoted", "confirmed", "in_progress", "on_hold")
+TERMINAL_STATUSES = ("closed", "cancelled")
+BILLABLE_STATUSES = ("completed", "closed")
+
+PAYMENT_METHODS = ("card", "bank_transfer", "cash", "invoice", "refund")
+
+
+def service_label(service_type):
+    spec = SERVICE_TYPES.get(service_type)
+    return spec["label"] if spec else str(service_type).replace("_", " ").title()
+
 
 def validate_attributes(service_type, attributes):
+    """Return the required fields that are missing or blank."""
     required = SERVICE_TYPE_FIELDS.get(service_type, [])
-    return [f for f in required if f not in attributes or attributes[f] in ("", None)]
+    return [f for f in required if f not in attributes or str(attributes[f]).strip() in ("", "None")]
 
 
-def can_transition(current_status, new_status):
-    return new_status in ALLOWED_TRANSITIONS.get(current_status, set())
+def clean_attributes(service_type, attributes):
+    """Keep only the fields this service type declares, as trimmed strings."""
+    spec = SERVICE_TYPES.get(service_type)
+    if not spec:
+        return {}
+    known = spec["required"] + spec["optional"]
+    cleaned = {}
+    for field in known:
+        value = attributes.get(field)
+        if value is None:
+            continue
+        text = str(value).strip()[:MAX_TEXT_LENGTH]
+        if text:
+            cleaned[field] = text
+    return cleaned
+
+
+def can_transition(current_status, new_status, role="staff"):
+    table = ALLOWED_TRANSITIONS if role in STAFF_ROLES else CUSTOMER_TRANSITIONS
+    return new_status in table.get(current_status, set())
+
+
+def next_statuses(current_status, role="staff"):
+    table = ALLOWED_TRANSITIONS if role in STAFF_ROLES else CUSTOMER_TRANSITIONS
+    return sorted(table.get(current_status, set()), key=lambda s: STATUS_ORDER.index(s))
 
 
 def compute_payment_status(total_amount, payments):
-    paid_sum = sum(p["amount"] for p in payments if p["status"] == "succeeded")
-    if paid_sum <= 0:
-        return "unpaid"
-    if paid_sum < total_amount:
+    """Derive an order's payment_status from its payment rows.
+
+    Refunds are recorded as negative amounts, so the net is what matters:
+    money in that has since gone back out lands on 'refunded' rather than
+    quietly reading as 'unpaid'.
+    """
+    succeeded = [p for p in payments if p["status"] == "succeeded"]
+    net = round(sum(p["amount"] for p in succeeded), 2)
+    charged = round(sum(p["amount"] for p in succeeded if p["amount"] > 0), 2)
+    total = round(float(total_amount or 0), 2)
+
+    if net <= 0:
+        return "refunded" if charged > 0 else "unpaid"
+    if total <= 0:
+        return "paid"
+    if net < total:
         return "partially_paid"
-    if total_amount > 0 and paid_sum >= total_amount:
-        return "paid" if paid_sum >= 0 else "refunded"
     return "paid"
+
+
+def amount_outstanding(total_amount, payments):
+    net = sum(p["amount"] for p in payments if p["status"] == "succeeded")
+    return round(max(float(total_amount or 0) - net, 0), 2)
+
+
+def invoice_display_status(invoice, today=None):
+    """'overdue' is a derived state — an unpaid invoice past its due date."""
+    status = invoice["status"]
+    if status in ("paid", "overdue"):
+        return status
+    due = invoice["due_date"]
+    if due and str(due) < (today or date.today().isoformat()):
+        return "overdue"
+    return status
+
+
+def parse_money(value, field="amount", allow_negative=False):
+    if value is None or value == "":
+        return 0.0
+    try:
+        amount = round(float(value), 2)
+    except (TypeError, ValueError):
+        raise ApiError(f"{field} must be a number")
+    if not allow_negative and amount < 0:
+        raise ApiError(f"{field} can't be negative")
+    if abs(amount) > 1_000_000_000:
+        raise ApiError(f"{field} is out of range")
+    return amount
+
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s.]+(\.[^@\s.]+)+$")
+
+
+def validate_email(email):
+    email = (email or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        raise ApiError("That doesn't look like a valid email address")
+    return email
+
+
+def validate_password(password):
+    if not password or len(password) < 8:
+        raise ApiError("Password must be at least 8 characters")
+    if len(password) > 256:
+        raise ApiError("Password is too long")
+    return password
+
+
+def clean_text(value, field="value", required=False, max_length=MAX_TEXT_LENGTH):
+    text = ("" if value is None else str(value)).strip()
+    if required and not text:
+        raise ApiError(f"{field} is required")
+    return text[:max_length]
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------------
+# Errors — routes raise ApiError instead of threading (json, status) tuples
+# through every branch; the handler at the bottom turns it into JSON.
+# --------------------------------------------------------------------------
+
+class ApiError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+class NotFound(ApiError):
+    def __init__(self, message="Not found"):
+        super().__init__(message, 404)
+
+
+class Forbidden(ApiError):
+    def __init__(self, message="You don't have permission to do that"):
+        super().__init__(message, 403)
 
 
 # --------------------------------------------------------------------------
@@ -188,17 +453,23 @@ def hash_password(password):
 
 
 def verify_password(password, password_hash, salt):
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    try:
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    except ValueError:
+        return False
     return secrets.compare_digest(digest.hex(), password_hash)
 
 
 def generate_token(user_row):
     payload = {
-        "sub": user_row["id"],
+        # JWT spec says 'sub' is a string; the int id rides along in 'uid'.
+        "sub": str(user_row["id"]),
+        "uid": user_row["id"],
         "name": user_row["name"],
         "role": user_row["role"],
         "org_id": user_row["org_id"],
-        "exp": datetime.now(timezone.utc) + timedelta(hours=TOKEN_TTL_HOURS),
+        "exp": utc_now() + timedelta(hours=TOKEN_TTL_HOURS),
+        "iat": utc_now(),
     }
     return jwt.encode(payload, JWT_SECRET_KEY, algorithm="HS256")
 
@@ -220,6 +491,7 @@ def require_auth(f):
             return jsonify({"error": "Token expired, please log in again"}), 401
         except jwt.InvalidTokenError:
             return jsonify({"error": "Invalid token"}), 401
+        payload["sub"] = int(payload.get("uid") or payload["sub"])
         g.current_user = payload
         return f(*args, **kwargs)
 
@@ -231,7 +503,7 @@ def require_role(*roles):
         @wraps(f)
         def wrapper(*args, **kwargs):
             if g.current_user["role"] not in roles:
-                return jsonify({"error": "You don't have permission to do that"}), 403
+                raise Forbidden()
             return f(*args, **kwargs)
 
         return wrapper
@@ -239,18 +511,79 @@ def require_role(*roles):
     return decorator
 
 
+def is_staff(user):
+    return user["role"] in STAFF_ROLES
+
+
 # --------------------------------------------------------------------------
-# Database helpers + demo seed data
+# Database helpers
 # --------------------------------------------------------------------------
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
+def connect_db(path=None):
+    conn = sqlite3.connect(path or DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
-def seed_demo_data(conn):
+def db():
+    """The connection for the current request, opened lazily and closed by
+    close_db() once the response is on its way out."""
+    if "db_conn" not in g:
+        g.db_conn = connect_db()
+    return g.db_conn
+
+
+# Kept for callers outside a request (seeding, scripts, the test suite).
+get_db = connect_db
+
+
+def ensure_schema(conn):
+    """Create anything missing, then add columns introduced by later versions.
+
+    Runs on every start, so an existing portal.db from an older build picks up
+    new tables and columns without losing its data.
+    """
+    conn.executescript(SCHEMA_SQL)
+    for table, columns in COLUMN_ADDITIONS.items():
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not existing:
+            continue
+        for column, definition in columns:
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    conn.commit()
+
+
+def db_is_empty(conn):
+    return conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] == 0
+
+
+def init_db(reset=False, seed=True, quiet=False):
+    if reset and DB_PATH.exists():
+        DB_PATH.unlink()
+    conn = connect_db()
+    try:
+        ensure_schema(conn)
+        if seed and db_is_empty(conn):
+            seed_demo_data(conn, quiet=quiet)
+            conn.commit()
+    finally:
+        conn.close()
+
+
+# --------------------------------------------------------------------------
+# Demo seed data — one organisation, six users, a vendor per travel service,
+# and an order in every stage of the lifecycle so every screen has something
+# to show on first run.
+# --------------------------------------------------------------------------
+
+def seed_demo_data(conn, quiet=False):
+    today = date.today()
+
+    def day(offset):
+        return (today + timedelta(days=offset)).isoformat()
+
     def add_user(name, email, password, role, org_id=None, skills=None):
         pw_hash, salt = hash_password(password)
         cur = conn.execute(
@@ -259,21 +592,45 @@ def seed_demo_data(conn):
         )
         return cur.lastrowid
 
-    def add_order(customer_id, org_id, service_type, attributes, status, assigned_staff_id=None,
-                  total_amount=0, payment_status="unpaid"):
+    def add_vendor(name, service_types, contact_name, contact_email, notes=None):
         cur = conn.execute(
-            """INSERT INTO orders (customer_id, org_id, service_type, status, assigned_staff_id, total_amount, payment_status)
-               VALUES (?,?,?,?,?,?,?)""",
-            (customer_id, org_id, service_type, status, assigned_staff_id, total_amount, payment_status),
+            """INSERT INTO vendors (name, service_types, contact_name, contact_email, notes)
+               VALUES (?,?,?,?,?)""",
+            (name, json.dumps(service_types), contact_name, contact_email, notes),
+        )
+        return cur.lastrowid
+
+    def add_order(customer_id, org_id, service_type, attributes, status, assigned_staff_id=None,
+                  total_amount=0, payment_status="unpaid", vendor_id=None, vendor_cost=0,
+                  due_at=None, days_ago=0):
+        cur = conn.execute(
+            """INSERT INTO orders (customer_id, org_id, service_type, status, assigned_staff_id, vendor_id,
+                                   vendor_cost, total_amount, payment_status, due_at, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?, datetime('now', ?), datetime('now', ?))""",
+            (customer_id, org_id, service_type, status, assigned_staff_id, vendor_id, vendor_cost,
+             total_amount, payment_status, due_at, f"-{days_ago} days", f"-{max(days_ago - 1, 0)} days"),
         )
         order_id = cur.lastrowid
-        conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)", (order_id, json.dumps(attributes)))
-        conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'requested', ?, 'Order submitted')",
-                     (order_id, customer_id))
+        conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)",
+                     (order_id, json.dumps(attributes)))
+        conn.execute(
+            """INSERT INTO status_history (order_id, status, changed_by, note, changed_at)
+               VALUES (?, 'requested', ?, 'Order submitted', datetime('now', ?))""",
+            (order_id, customer_id, f"-{days_ago} days"),
+        )
         if status != "requested":
-            conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, 'Seed data')",
-                         (order_id, status, assigned_staff_id or customer_id))
+            conn.execute(
+                """INSERT INTO status_history (order_id, status, changed_by, note, changed_at)
+                   VALUES (?, ?, ?, 'Seed data', datetime('now', ?))""",
+                (order_id, status, assigned_staff_id or customer_id, f"-{max(days_ago - 1, 0)} days"),
+            )
         return order_id
+
+    def add_message(order_id, author_id, body, internal=0, days_ago=0):
+        conn.execute(
+            "INSERT INTO messages (order_id, author_id, body, internal, created_at) VALUES (?,?,?,?, datetime('now', ?))",
+            (order_id, author_id, body, internal, f"-{days_ago} days"),
+        )
 
     globex_id = conn.execute(
         "INSERT INTO organizations (name, billing_type, billing_terms_days, primary_contact_email) VALUES (?,?,?,?)",
@@ -282,80 +639,186 @@ def seed_demo_data(conn):
 
     admin_id = add_user("Nan (Admin)", "admin@portal.local", "admin123", "admin")
     staff1_id = add_user("Ploy", "ploy@portal.local", "staff123", "staff",
-                          skills=["en-th translation", "th-en translation"])
+                         skills=["en-th translation", "th-en translation"])
     staff2_id = add_user("Beam", "beam@portal.local", "staff123", "staff",
-                          skills=["has vehicle", "venue coordination"])
+                         skills=["has vehicle", "venue coordination"])
     individual_id = add_user("Somchai Customer", "somchai@example.com", "password123", "individual")
     biz_admin_id = add_user("Alex (Globex Admin)", "alex@globex.example", "password123", "business_admin", org_id=globex_id)
     biz_user_id = add_user("Jordan (Globex Staff)", "jordan@globex.example", "password123", "business_user", org_id=globex_id)
 
-    add_order(individual_id, None, "translation",
-              {"source_language": "English", "target_language": "Thai", "word_count": "2500", "deadline": "2026-09-20"},
-              status="requested")
-    add_order(individual_id, None, "translation",
-              {"source_language": "Thai", "target_language": "English", "word_count": "800", "deadline": "2026-09-15"},
-              status="in_progress", assigned_staff_id=staff1_id, total_amount=1600, payment_status="paid")
-    add_order(biz_user_id, globex_id, "hotel",
-              {"check_in": "2026-10-01", "check_out": "2026-10-04", "room_type": "Deluxe twin", "guests": "2"},
-              status="confirmed", assigned_staff_id=staff2_id, total_amount=15000)
-    add_order(biz_admin_id, globex_id, "venue",
-              {"event_date": "2026-11-05", "capacity": "120", "catering": "Buffet lunch"},
-              status="completed", assigned_staff_id=staff2_id, total_amount=85000)
-    add_order(individual_id, None, "transport",
-              {"pickup": "Suvarnabhumi Airport", "dropoff": "Sukhumvit Soi 11", "datetime": "2026-09-14 18:30", "vehicle_type": "Sedan"},
-              status="requested")
-    add_order(biz_user_id, globex_id, "scheduling",
-              {"appointment_time": "2026-09-18 10:00", "duration_minutes": "60", "location": "Client HQ, BKK"},
-              status="quoted", assigned_staff_id=staff1_id, total_amount=0)
+    riverside_id = add_vendor("Riverside Hotel Bangkok", ["hotel"], "Khun Mali", "reservations@riverside.example",
+                              "Corporate rate agreed for 2026, 10% off rack rate.")
+    hall_id = add_vendor("Sathorn Event Hall", ["venue"], "Khun Pim", "events@sathornhall.example",
+                         "Catering handled in-house; needs 10 days notice.")
+    wheels_id = add_vendor("Bangkok Wheels", ["transport"], "Khun Nok", "dispatch@bkkwheels.example",
+                           "24h dispatch, airport runs a speciality.")
 
-    paid_order_id = conn.execute("SELECT id FROM orders WHERE status='in_progress'").fetchone()["id"]
-    conn.execute("INSERT INTO payments (order_id, amount, method, status) VALUES (?, 1600, 'card', 'succeeded')", (paid_order_id,))
+    o1 = add_order(individual_id, None, "translation",
+                   {"source_language": "English", "target_language": "Thai", "word_count": "2500",
+                    "deadline": day(9), "subject_matter": "Marketing brochure"},
+                   status="requested", days_ago=1)
+    o2 = add_order(individual_id, None, "translation",
+                   {"source_language": "Thai", "target_language": "English", "word_count": "800",
+                    "deadline": day(4), "notes": "Certified copy needed for a visa application."},
+                   status="in_progress", assigned_staff_id=staff1_id, total_amount=1600,
+                   payment_status="paid", due_at=day(4), days_ago=6)
+    o3 = add_order(biz_user_id, globex_id, "hotel",
+                   {"check_in": day(20), "check_out": day(23), "room_type": "Deluxe twin", "guests": "2",
+                    "city": "Bangkok"},
+                   status="confirmed", assigned_staff_id=staff2_id, total_amount=15000,
+                   vendor_id=riverside_id, vendor_cost=11800, due_at=day(20), days_ago=8)
+    o4 = add_order(biz_admin_id, globex_id, "venue",
+                   {"event_date": day(55), "capacity": "120", "catering": "Buffet lunch", "city": "Bangkok"},
+                   status="completed", assigned_staff_id=staff2_id, total_amount=85000,
+                   vendor_id=hall_id, vendor_cost=64000, days_ago=40)
+    o5 = add_order(individual_id, None, "transport",
+                   {"pickup": "Suvarnabhumi Airport", "dropoff": "Sukhumvit Soi 11",
+                    "datetime": f"{day(3)} 18:30", "vehicle_type": "Sedan", "passengers": "3"},
+                   status="requested", days_ago=0)
+    o6 = add_order(biz_user_id, globex_id, "scheduling",
+                   {"appointment_time": f"{day(7)} 10:00", "duration_minutes": "60", "location": "Client HQ, BKK"},
+                   status="quoted", assigned_staff_id=staff1_id, total_amount=2500, days_ago=3)
+    o7 = add_order(biz_admin_id, globex_id, "transport",
+                   {"pickup": "Globex HQ", "dropoff": "Don Mueang Airport", "datetime": f"{day(-12)} 06:15",
+                    "vehicle_type": "Van", "passengers": "6"},
+                   status="closed", assigned_staff_id=staff2_id, total_amount=3200,
+                   vendor_id=wheels_id, vendor_cost=2400, days_ago=45)
 
-    print("Seeded demo data. Accounts (password shown):")
-    print("  admin@portal.local / admin123        (admin)")
-    print("  ploy@portal.local / staff123          (staff, translation)")
-    print("  beam@portal.local / staff123          (staff, travel/venue)")
-    print("  somchai@example.com / password123     (individual customer)")
-    print("  alex@globex.example / password123     (business admin, Globex)")
-    print("  jordan@globex.example / password123   (business user, Globex)")
+    conn.execute(
+        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference)
+           VALUES (?, 1600, 'THB', 'card', 'succeeded', ?, 'demo-card-0001')""",
+        (o2, staff1_id),
+    )
 
+    # One already-issued invoice for Globex covering last month's closed work,
+    # so the invoice screens aren't empty on a fresh install.
+    period_start = (today.replace(day=1) - timedelta(days=1)).replace(day=1).isoformat()
+    period_end = (today.replace(day=1) - timedelta(days=1)).isoformat()
+    invoice_id = conn.execute(
+        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, status, due_date, reference)
+           VALUES (?, ?, ?, ?, 'sent', ?, ?)""",
+        (globex_id, period_start, period_end, 3200, day(12), f"INV-{period_start[:7].replace('-', '')}-1"),
+    ).lastrowid
+    conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o7))
 
-def init_db(reset=False):
-    if reset and DB_PATH.exists():
-        DB_PATH.unlink()
-    if DB_PATH.exists():
-        return
-    conn = get_db()
-    conn.executescript(SCHEMA_SQL)
-    conn.commit()
-    seed_demo_data(conn)
-    conn.commit()
-    conn.close()
+    add_message(o2, individual_id, "Could you confirm the certified copy will be stamped? The embassy asked for it.", days_ago=4)
+    add_message(o2, staff1_id, "Yes — stamped and signed, ready with the delivery on Friday.", days_ago=4)
+    add_message(o2, staff1_id, "Customer's visa appointment is the 20th, do not slip the deadline.", internal=1, days_ago=4)
+    add_message(o3, biz_user_id, "Please make sure both rooms are on the same floor if possible.", days_ago=2)
 
+    conn.execute(
+        """INSERT INTO notifications (user_id, order_id, kind, body, created_at)
+           VALUES (?, ?, 'quote', ?, datetime('now', '-2 days'))""",
+        (biz_user_id, o6, f"Order #{o6} has been quoted at THB 2,500.00 — accept it to get started."),
+    )
 
-# --------------------------------------------------------------------------
-# Order serialization + access-control helpers
-# --------------------------------------------------------------------------
-
-def row_to_order(db, row):
-    detail = db.execute("SELECT attributes FROM order_details WHERE order_id = ?", (row["id"],)).fetchone()
-    customer = db.execute("SELECT id, name, email FROM users WHERE id = ?", (row["customer_id"],)).fetchone()
-    staff = None
-    if row["assigned_staff_id"]:
-        staff = db.execute("SELECT id, name FROM users WHERE id = ?", (row["assigned_staff_id"],)).fetchone()
-    org = None
-    if row["org_id"]:
-        org = db.execute("SELECT id, name, billing_type FROM organizations WHERE id = ?", (row["org_id"],)).fetchone()
+    if not quiet:
+        print("Seeded demo data. Accounts (password shown):")
+        print("  admin@portal.local / admin123          (admin)")
+        print("  ploy@portal.local / staff123           (staff, translation)")
+        print("  beam@portal.local / staff123           (staff, travel/venue)")
+        print("  somchai@example.com / password123      (individual customer)")
+        print("  alex@globex.example / password123      (business admin, Globex)")
+        print("  jordan@globex.example / password123    (business user, Globex)")
     return {
-        "id": row["id"], "service_type": row["service_type"], "status": row["status"],
-        "total_amount": row["total_amount"], "currency": row["currency"],
-        "payment_status": row["payment_status"], "po_number": row["po_number"],
-        "invoice_id": row["invoice_id"], "created_at": row["created_at"], "updated_at": row["updated_at"],
-        "attributes": json.loads(detail["attributes"]) if detail else {},
-        "customer": dict(customer) if customer else None,
-        "assigned_staff": dict(staff) if staff else None,
-        "organization": dict(org) if org else None,
+        "org_id": globex_id, "admin_id": admin_id, "staff1_id": staff1_id, "staff2_id": staff2_id,
+        "individual_id": individual_id, "biz_admin_id": biz_admin_id, "biz_user_id": biz_user_id,
+        "orders": [o1, o2, o3, o4, o5, o6, o7], "invoice_id": invoice_id,
+        "vendors": [riverside_id, hall_id, wheels_id],
     }
+
+
+# --------------------------------------------------------------------------
+# Serialization + access control
+# --------------------------------------------------------------------------
+
+def fmt_money(amount, currency=DEFAULT_CURRENCY):
+    return f"{currency} {float(amount or 0):,.2f}"
+
+
+def serialize_orders(conn, rows, user=None):
+    """Turn order rows into API dicts, loading the related rows in bulk.
+
+    Staff see the supply side (vendor, cost, margin); customers never do.
+    """
+    rows = list(rows)
+    if not rows:
+        return []
+    staff_view = bool(user and is_staff(user))
+    ids = [r["id"] for r in rows]
+    marks = ",".join("?" * len(ids))
+
+    details = {r["order_id"]: r["attributes"]
+               for r in conn.execute(f"SELECT order_id, attributes FROM order_details WHERE order_id IN ({marks})", ids)}
+    message_counts = {r["order_id"]: r["n"] for r in conn.execute(
+        f"""SELECT order_id, COUNT(*) AS n FROM messages WHERE order_id IN ({marks})
+            {'' if staff_view else 'AND internal = 0'} GROUP BY order_id""", ids)}
+    paid = {r["order_id"]: r["paid"] for r in conn.execute(
+        f"""SELECT order_id, COALESCE(SUM(amount), 0) AS paid FROM payments
+            WHERE status = 'succeeded' AND order_id IN ({marks}) GROUP BY order_id""", ids)}
+
+    people_ids = {r["customer_id"] for r in rows} | {r["assigned_staff_id"] for r in rows if r["assigned_staff_id"]}
+    people = {}
+    if people_ids:
+        pm = ",".join("?" * len(people_ids))
+        people = {r["id"]: dict(r) for r in conn.execute(
+            f"SELECT id, name, email, role FROM users WHERE id IN ({pm})", list(people_ids))}
+    org_ids = {r["org_id"] for r in rows if r["org_id"]}
+    orgs = {}
+    if org_ids:
+        om = ",".join("?" * len(org_ids))
+        orgs = {r["id"]: dict(r) for r in conn.execute(
+            f"SELECT id, name, billing_type FROM organizations WHERE id IN ({om})", list(org_ids))}
+    vendor_ids = {r["vendor_id"] for r in rows if r["vendor_id"]}
+    vendors = {}
+    if vendor_ids:
+        vm = ",".join("?" * len(vendor_ids))
+        vendors = {r["id"]: dict(r) for r in conn.execute(
+            f"SELECT id, name FROM vendors WHERE id IN ({vm})", list(vendor_ids))}
+
+    result = []
+    for row in rows:
+        customer = people.get(row["customer_id"])
+        staff = people.get(row["assigned_staff_id"]) if row["assigned_staff_id"] else None
+        order = {
+            "id": row["id"],
+            "service_type": row["service_type"],
+            "service_label": service_label(row["service_type"]),
+            "status": row["status"],
+            "total_amount": row["total_amount"],
+            "currency": row["currency"],
+            "payment_status": row["payment_status"],
+            "amount_paid": round(paid.get(row["id"], 0) or 0, 2),
+            "amount_due": round(max(float(row["total_amount"] or 0) - (paid.get(row["id"], 0) or 0), 0), 2),
+            "po_number": row["po_number"],
+            "due_at": row["due_at"],
+            "invoice_id": row["invoice_id"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "attributes": json.loads(details.get(row["id"], "{}")),
+            "customer": {"id": customer["id"], "name": customer["name"], "email": customer["email"]} if customer else None,
+            "assigned_staff": {"id": staff["id"], "name": staff["name"]} if staff else None,
+            "organization": orgs.get(row["org_id"]) if row["org_id"] else None,
+            "message_count": message_counts.get(row["id"], 0),
+            "next_statuses": next_statuses(row["status"], user["role"] if user else "staff"),
+        }
+        if staff_view:
+            order["vendor"] = vendors.get(row["vendor_id"]) if row["vendor_id"] else None
+            order["vendor_cost"] = row["vendor_cost"]
+            order["margin"] = round(float(row["total_amount"] or 0) - float(row["vendor_cost"] or 0), 2)
+        result.append(order)
+    return result
+
+
+def row_to_order(conn, row, user=None):
+    return serialize_orders(conn, [row], user)[0]
+
+
+def load_order(conn, order_id):
+    row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not row:
+        raise NotFound("Order not found")
+    return row
 
 
 def can_view_order(user, order_row):
@@ -368,354 +831,1081 @@ def can_view_order(user, order_row):
     return False
 
 
+def load_visible_order(conn, order_id, user):
+    row = load_order(conn, order_id)
+    if not can_view_order(user, row):
+        raise Forbidden("You don't have permission to view this order")
+    return row
+
+
 def can_view_org(user, org_id):
     return user["role"] in STAFF_ROLES or user["org_id"] == org_id
 
 
+def require_org_access(user, org_id):
+    if not can_view_org(user, org_id):
+        raise Forbidden("You don't have permission to view this organization")
+
+
 # --------------------------------------------------------------------------
-# Flask app + API routes
+# Notifications — written straight into the DB; the topbar bell polls for them.
+# In a deployment this is where an email/SMS provider would also get called.
+# --------------------------------------------------------------------------
+
+def notify(conn, user_ids, kind, body, order_id=None, exclude=None):
+    targets = {uid for uid in user_ids if uid and uid != exclude}
+    for uid in sorted(targets):
+        conn.execute("INSERT INTO notifications (user_id, order_id, kind, body) VALUES (?,?,?,?)",
+                     (uid, order_id, kind, body))
+
+
+def staff_user_ids(conn):
+    return [r["id"] for r in conn.execute(
+        "SELECT id FROM users WHERE role IN ('staff','admin') AND is_active = 1")]
+
+
+def order_customer_ids(conn, order_row):
+    """The customer, plus their org's admins so a business sees its own traffic."""
+    ids = {order_row["customer_id"]}
+    if order_row["org_id"]:
+        ids |= {r["id"] for r in conn.execute(
+            "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1",
+            (order_row["org_id"],))}
+    return ids
+
+
+def order_staff_ids(conn, order_row):
+    return {order_row["assigned_staff_id"]} if order_row["assigned_staff_id"] else set(staff_user_ids(conn))
+
+
+# --------------------------------------------------------------------------
+# Flask app
 # --------------------------------------------------------------------------
 
 app = Flask(__name__)
 
 
+@app.teardown_appcontext
+def close_db(exception):
+    conn = g.pop("db_conn", None)
+    if conn is not None:
+        if exception is not None:
+            conn.rollback()
+        conn.close()
+
+
+@app.errorhandler(ApiError)
+def handle_api_error(err):
+    return jsonify({"error": err.message}), err.status
+
+
+@app.errorhandler(sqlite3.IntegrityError)
+def handle_integrity_error(err):
+    return jsonify({"error": "That change conflicts with existing data"}), 400
+
+
+def body():
+    return request.get_json(silent=True) or {}
+
+
+def paging():
+    try:
+        limit = int(request.args.get("limit") or DEFAULT_PAGE_SIZE)
+        offset = int(request.args.get("offset") or 0)
+    except ValueError:
+        raise ApiError("limit and offset must be numbers")
+    return max(1, min(limit, MAX_PAGE_SIZE)), max(0, offset)
+
+
+# --------------------------------------------------------------------------
+# Auth routes
+# --------------------------------------------------------------------------
+
 @app.post("/api/auth/login")
 def login():
-    data = request.get_json(silent=True) or {}
+    data = body()
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
     if not email or not password:
-        return jsonify({"error": "Email and password are required"}), 400
+        raise ApiError("Email and password are required")
 
-    db = get_db()
-    user = db.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
-    db.close()
+    conn = db()
+    user = conn.execute("SELECT * FROM users WHERE lower(email) = ?", (email,)).fetchone()
     if not user or not verify_password(password, user["password_hash"], user["password_salt"]):
-        return jsonify({"error": "Incorrect email or password"}), 401
+        raise ApiError("Incorrect email or password", 401)
+    if not user["is_active"]:
+        raise ApiError("This account has been deactivated", 403)
 
-    token = generate_token(user)
-    return jsonify({"token": token, "user": {"id": user["id"], "name": user["name"], "email": user["email"],
-                    "role": user["role"], "org_id": user["org_id"]}})
+    conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?", (user["id"],))
+    conn.commit()
+    return jsonify({"token": generate_token(user),
+                    "user": {"id": user["id"], "name": user["name"], "email": user["email"],
+                             "role": user["role"], "org_id": user["org_id"]}})
+
+
+@app.post("/api/auth/register")
+def register():
+    """Self-service signup for individual customers. Business seats and staff
+    accounts are created by an admin, so the role isn't caller-controlled."""
+    data = body()
+    name = clean_text(data.get("name"), "Name", required=True, max_length=120)
+    email = validate_email(data.get("email"))
+    password = validate_password(data.get("password"))
+
+    conn = db()
+    if conn.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
+        raise ApiError("An account with that email already exists", 409)
+    pw_hash, salt = hash_password(password)
+    cur = conn.execute(
+        "INSERT INTO users (name, email, password_hash, password_salt, role) VALUES (?,?,?,?, 'individual')",
+        (name, email, pw_hash, salt),
+    )
+    conn.commit()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify({"token": generate_token(user),
+                    "user": {"id": user["id"], "name": user["name"], "email": user["email"],
+                             "role": user["role"], "org_id": user["org_id"]}}), 201
 
 
 @app.get("/api/auth/me")
 @require_auth
 def me():
-    db = get_db()
-    user = db.execute("SELECT id, name, email, role, org_id FROM users WHERE id = ?", (g.current_user["sub"],)).fetchone()
+    conn = db()
+    user = conn.execute(
+        "SELECT id, name, email, role, org_id, created_at, last_login_at FROM users WHERE id = ?",
+        (g.current_user["sub"],)).fetchone()
+    if not user:
+        raise ApiError("Account no longer exists", 401)
     org = None
     if user["org_id"]:
-        org = db.execute("SELECT id, name, billing_type FROM organizations WHERE id = ?", (user["org_id"],)).fetchone()
-    db.close()
-    return jsonify({"id": user["id"], "name": user["name"], "email": user["email"],
-                    "role": user["role"], "org": dict(org) if org else None})
+        org = conn.execute("SELECT id, name, billing_type, billing_terms_days FROM organizations WHERE id = ?",
+                           (user["org_id"],)).fetchone()
+    unread = conn.execute("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL",
+                          (user["id"],)).fetchone()["n"]
+    return jsonify({"id": user["id"], "name": user["name"], "email": user["email"], "role": user["role"],
+                    "created_at": user["created_at"], "last_login_at": user["last_login_at"],
+                    "org": dict(org) if org else None, "unread_notifications": unread})
+
+
+@app.post("/api/auth/password")
+@require_auth
+def change_password():
+    data = body()
+    current = data.get("current_password") or ""
+    new_password = validate_password(data.get("new_password"))
+    conn = db()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (g.current_user["sub"],)).fetchone()
+    if not user or not verify_password(current, user["password_hash"], user["password_salt"]):
+        raise ApiError("Current password is incorrect", 403)
+    pw_hash, salt = hash_password(new_password)
+    conn.execute("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?", (pw_hash, salt, user["id"]))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------------------
+# Order routes
+# --------------------------------------------------------------------------
+
+ORDER_SORTS = {
+    "created_at": "o.created_at",
+    "updated_at": "o.updated_at",
+    "total_amount": "o.total_amount",
+    "due_at": "o.due_at",
+    "status": "o.status",
+}
+
+DUE_DATE_FIELDS = {
+    "translation": "deadline",
+    "hotel": "check_in",
+    "venue": "event_date",
+    "transport": "datetime",
+    "scheduling": "appointment_time",
+}
+
+
+def derive_due_at(service_type, attributes):
+    """Pull the date the customer already gave us into a sortable column, so
+    'what's due this week' doesn't mean parsing JSON in SQL."""
+    value = (attributes or {}).get(DUE_DATE_FIELDS.get(service_type, ""), "")
+    match = re.match(r"\d{4}-\d{2}-\d{2}", str(value))
+    return match.group(0) if match else None
+
+
+def scope_clauses(user):
+    """Restrict a listing to what this role is allowed to see."""
+    if user["role"] in STAFF_ROLES:
+        return [], []
+    if user["role"] == "business_admin" and user["org_id"]:
+        return ["o.org_id = ?"], [user["org_id"]]
+    return ["o.customer_id = ?"], [user["sub"]]
 
 
 @app.get("/api/orders")
 @require_auth
 def list_orders():
-    db = get_db()
     user = g.current_user
-    clauses, params = [], []
+    conn = db()
+    clauses, params = scope_clauses(user)
 
     if user["role"] in STAFF_ROLES:
         assigned_to = request.args.get("assigned_to")
         if assigned_to == "me":
-            clauses.append("assigned_staff_id = ?"); params.append(user["sub"])
+            clauses.append("o.assigned_staff_id = ?"); params.append(user["sub"])
         elif assigned_to == "unassigned":
-            clauses.append("assigned_staff_id IS NULL")
+            clauses.append("o.assigned_staff_id IS NULL")
         elif assigned_to and assigned_to.isdigit():
-            clauses.append("assigned_staff_id = ?"); params.append(int(assigned_to))
-    elif user["role"] == "business_admin" and user["org_id"]:
-        clauses.append("org_id = ?"); params.append(user["org_id"])
-    else:
-        clauses.append("customer_id = ?"); params.append(user["sub"])
+            clauses.append("o.assigned_staff_id = ?"); params.append(int(assigned_to))
+        org_id = request.args.get("org_id")
+        if org_id and org_id.isdigit():
+            clauses.append("o.org_id = ?"); params.append(int(org_id))
+        vendor_id = request.args.get("vendor_id")
+        if vendor_id and vendor_id.isdigit():
+            clauses.append("o.vendor_id = ?"); params.append(int(vendor_id))
+        if request.args.get("unbilled") == "1":
+            clauses.append("o.invoice_id IS NULL")
 
     status = request.args.get("status")
-    if status:
-        clauses.append("status = ?"); params.append(status)
+    if status == "open":
+        clauses.append(f"o.status IN ({','.join('?' * len(OPEN_STATUSES))})"); params.extend(OPEN_STATUSES)
+    elif status:
+        wanted = [s for s in status.split(",") if s in ALLOWED_TRANSITIONS]
+        if not wanted:
+            raise ApiError("Unknown status filter")
+        clauses.append(f"o.status IN ({','.join('?' * len(wanted))})"); params.extend(wanted)
+
     service_type = request.args.get("service_type")
     if service_type:
-        clauses.append("service_type = ?"); params.append(service_type)
+        if service_type not in SERVICE_TYPES:
+            raise ApiError("Unknown service_type filter")
+        clauses.append("o.service_type = ?"); params.append(service_type)
 
+    payment_status = request.args.get("payment_status")
+    if payment_status:
+        clauses.append("o.payment_status = ?"); params.append(payment_status)
+
+    search = clean_text(request.args.get("q"), max_length=120)
+    if search:
+        # "#42" or "42" means that order and nothing else; anything else is a
+        # fuzzy match across the people and the order's own details.
+        number = search.lstrip("#")
+        if number.isdigit():
+            clauses.append("o.id = ?"); params.append(int(number))
+        else:
+            like = f"%{search}%"
+            clauses.append("(u.name LIKE ? OR u.email LIKE ? OR org.name LIKE ? OR d.attributes LIKE ?)")
+            params.extend([like, like, like, like])
+
+    joins = ("FROM orders o JOIN users u ON u.id = o.customer_id "
+             "LEFT JOIN organizations org ON org.id = o.org_id "
+             "LEFT JOIN order_details d ON d.order_id = o.id")
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    rows = db.execute(f"SELECT * FROM orders {where} ORDER BY created_at DESC", params).fetchall()
-    result = [row_to_order(db, r) for r in rows]
-    db.close()
-    return jsonify(result)
+
+    sort = ORDER_SORTS.get(request.args.get("sort", "created_at"), "o.created_at")
+    direction = "ASC" if request.args.get("dir", "desc").lower() == "asc" else "DESC"
+    limit, offset = paging()
+
+    total = conn.execute(f"SELECT COUNT(*) AS n {joins} {where}", params).fetchone()["n"]
+    rows = conn.execute(
+        f"SELECT o.* {joins} {where} ORDER BY {sort} {direction}, o.id DESC LIMIT ? OFFSET ?",
+        params + [limit, offset]).fetchall()
+    return jsonify({"items": serialize_orders(conn, rows, user), "total": total,
+                    "limit": limit, "offset": offset})
 
 
 @app.post("/api/orders")
 @require_auth
 def create_order():
     user = g.current_user
-    data = request.get_json(silent=True) or {}
+    data = body()
     service_type = data.get("service_type")
-    attributes = data.get("attributes") or {}
-
-    if service_type not in SERVICE_TYPE_FIELDS:
-        return jsonify({"error": "Unknown service_type"}), 400
+    if service_type not in SERVICE_TYPES:
+        raise ApiError("Unknown service_type")
+    attributes = clean_attributes(service_type, data.get("attributes") or {})
     missing = validate_attributes(service_type, attributes)
     if missing:
-        return jsonify({"error": f"Missing required fields for {service_type}: {', '.join(missing)}"}), 400
+        raise ApiError(f"Missing required fields for {service_label(service_type)}: {', '.join(missing)}")
 
-    org_id = user["org_id"] if user["role"] in ("business_user", "business_admin") else None
+    conn = db()
+    customer_id, org_id = user["sub"], (user["org_id"] if user["role"] in BUSINESS_ROLES else None)
+    if is_staff(user):
+        # Staff raise orders on behalf of a customer (phone/email requests).
+        raw = data.get("customer_id")
+        customer = conn.execute("SELECT * FROM users WHERE id = ?", (raw,)).fetchone() if raw else None
+        if not customer or customer["role"] not in CUSTOMER_ROLES:
+            raise ApiError("Staff orders need a valid customer_id")
+        customer_id, org_id = customer["id"], customer["org_id"]
 
-    db = get_db()
-    cur = db.execute(
-        """INSERT INTO orders (customer_id, org_id, service_type, status, total_amount, currency, payment_status)
-           VALUES (?, ?, ?, 'requested', 0, 'THB', 'unpaid')""",
-        (user["sub"], org_id, service_type),
+    cur = conn.execute(
+        """INSERT INTO orders (customer_id, org_id, service_type, status, total_amount, currency, payment_status, due_at)
+           VALUES (?, ?, ?, 'requested', 0, ?, 'unpaid', ?)""",
+        (customer_id, org_id, service_type, DEFAULT_CURRENCY, derive_due_at(service_type, attributes)),
     )
     order_id = cur.lastrowid
-    db.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)", (order_id, json.dumps(attributes)))
-    db.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'requested', ?, 'Order submitted')",
-               (order_id, user["sub"]))
-    db.commit()
-    result = row_to_order(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-    db.close()
-    return jsonify(result), 201
+    conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)", (order_id, json.dumps(attributes)))
+    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'requested', ?, ?)",
+                 (order_id, user["sub"], "Order submitted"))
+    notify(conn, staff_user_ids(conn), "new_order",
+           f"New {service_label(service_type).lower()} request — order #{order_id}", order_id, exclude=user["sub"])
+    if is_staff(user):
+        notify(conn, [customer_id], "new_order",
+               f"We've logged order #{order_id} ({service_label(service_type).lower()}) for you.", order_id)
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
 
 
 @app.get("/api/orders/<int:order_id>")
 @require_auth
 def get_order(order_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    if not can_view_order(g.current_user, row):
-        db.close(); return jsonify({"error": "You don't have permission to view this order"}), 403
-    result = row_to_order(db, row)
-    db.close()
-    return jsonify(result)
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    return jsonify(row_to_order(conn, row, g.current_user))
 
 
 @app.patch("/api/orders/<int:order_id>")
 @require_auth
 @require_role(*STAFF_ROLES)
 def update_order(order_id):
-    data = request.get_json(silent=True) or {}
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_order(conn, order_id)
 
-    total_amount = data.get("total_amount", row["total_amount"])
-    po_number = data.get("po_number", row["po_number"])
+    total_amount = parse_money(data.get("total_amount", row["total_amount"]), "total_amount")
+    vendor_cost = parse_money(data.get("vendor_cost", row["vendor_cost"]), "vendor_cost")
+    po_number = clean_text(data.get("po_number", row["po_number"]), max_length=60)
+    due_at = clean_text(data.get("due_at", row["due_at"]), max_length=25) or None
+
     assigned_staff_id = data.get("assigned_staff_id", row["assigned_staff_id"])
+    if assigned_staff_id is not None:
+        staff = conn.execute("SELECT id, name, role FROM users WHERE id = ?", (assigned_staff_id,)).fetchone()
+        if not staff or staff["role"] not in STAFF_ROLES:
+            raise ApiError("Orders can only be assigned to staff")
+        assigned_staff_id = staff["id"]
 
-    db.execute(
-        "UPDATE orders SET total_amount = ?, po_number = ?, assigned_staff_id = ?, updated_at = datetime('now') WHERE id = ?",
-        (total_amount, po_number, assigned_staff_id, order_id),
+    vendor_id = data.get("vendor_id", row["vendor_id"])
+    if vendor_id is not None:
+        vendor = conn.execute("SELECT id, name, is_active FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+        if not vendor:
+            raise ApiError("Unknown vendor")
+        if not vendor["is_active"] and vendor_id != row["vendor_id"]:
+            raise ApiError("That vendor is no longer active")
+        vendor_id = vendor["id"]
+
+    if "attributes" in data:
+        attributes = clean_attributes(row["service_type"], data.get("attributes") or {})
+        missing = validate_attributes(row["service_type"], attributes)
+        if missing:
+            raise ApiError(f"Missing required fields: {', '.join(missing)}")
+        conn.execute("UPDATE order_details SET attributes = ? WHERE order_id = ?",
+                     (json.dumps(attributes), order_id))
+
+    conn.execute(
+        """UPDATE orders SET total_amount = ?, vendor_cost = ?, po_number = ?, assigned_staff_id = ?,
+               vendor_id = ?, due_at = ?, updated_at = datetime('now') WHERE id = ?""",
+        (total_amount, vendor_cost, po_number or None, assigned_staff_id, vendor_id, due_at, order_id),
     )
+    refresh_payment_status(conn, order_id, total_amount)
+
     if assigned_staff_id != row["assigned_staff_id"]:
-        staff = db.execute("SELECT name FROM users WHERE id = ?", (assigned_staff_id,)).fetchone() if assigned_staff_id else None
+        staff = conn.execute("SELECT name FROM users WHERE id = ?", (assigned_staff_id,)).fetchone() if assigned_staff_id else None
         note = f"Reassigned to {staff['name']}" if staff else "Unassigned"
-        db.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-                   (order_id, row["status"], g.current_user["sub"], note))
-    db.commit()
-    result = row_to_order(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-    db.close()
-    return jsonify(result)
+        conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
+                     (order_id, row["status"], user["sub"], note))
+        if assigned_staff_id:
+            notify(conn, [assigned_staff_id], "assignment", f"Order #{order_id} was assigned to you",
+                   order_id, exclude=user["sub"])
+    if total_amount != row["total_amount"]:
+        conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
+                     (order_id, row["status"], user["sub"],
+                      f"Amount set to {fmt_money(total_amount, row['currency'])}"))
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
+
+
+def refresh_payment_status(conn, order_id, total_amount=None):
+    """Payment status is derived, never set by hand — recompute it whenever the
+    payments or the order total move."""
+    order = load_order(conn, order_id)
+    total = order["total_amount"] if total_amount is None else total_amount
+    payments = [dict(p) for p in conn.execute(
+        "SELECT amount, status FROM payments WHERE order_id = ?", (order_id,))]
+    status = compute_payment_status(total, payments)
+    conn.execute("UPDATE orders SET payment_status = ? WHERE id = ?", (status, order_id))
+    return status
 
 
 @app.post("/api/orders/<int:order_id>/claim")
 @require_auth
 @require_role(*STAFF_ROLES)
 def claim_order(order_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    db.execute("UPDATE orders SET assigned_staff_id = ?, updated_at = datetime('now') WHERE id = ?",
-               (g.current_user["sub"], order_id))
-    db.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-               (order_id, row["status"], g.current_user["sub"], f"Claimed by {g.current_user['name']}"))
-    db.commit()
-    result = row_to_order(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-    db.close()
-    return jsonify(result)
+    user = g.current_user
+    conn = db()
+    row = load_order(conn, order_id)
+    if row["assigned_staff_id"] and row["assigned_staff_id"] != user["sub"]:
+        holder = conn.execute("SELECT name FROM users WHERE id = ?", (row["assigned_staff_id"],)).fetchone()
+        raise ApiError(f"Already claimed by {holder['name'] if holder else 'another staff member'}", 409)
+    conn.execute("UPDATE orders SET assigned_staff_id = ?, updated_at = datetime('now') WHERE id = ?",
+                 (user["sub"], order_id))
+    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
+                 (order_id, row["status"], user["sub"], f"Claimed by {user['name']}"))
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
+
+
+@app.post("/api/orders/<int:order_id>/quote")
+@require_auth
+@require_role(*STAFF_ROLES)
+def quote_order(order_id):
+    """Price an order and put the ball back in the customer's court."""
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_order(conn, order_id)
+    if row["status"] not in ("requested", "quoted"):
+        raise ApiError(f"An order that's already {row['status'].replace('_', ' ')} can't be re-quoted")
+    amount = parse_money(data.get("amount"), "amount")
+    if amount <= 0:
+        raise ApiError("A quote needs an amount above zero")
+    vendor_cost = parse_money(data.get("vendor_cost", row["vendor_cost"]), "vendor_cost")
+    note = clean_text(data.get("note"), max_length=500)
+
+    conn.execute(
+        """UPDATE orders SET total_amount = ?, vendor_cost = ?, status = 'quoted',
+               assigned_staff_id = COALESCE(assigned_staff_id, ?), updated_at = datetime('now') WHERE id = ?""",
+        (amount, vendor_cost, user["sub"], order_id),
+    )
+    refresh_payment_status(conn, order_id, amount)
+    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, 'quoted', ?, ?)",
+                 (order_id, user["sub"], note or f"Quoted at {fmt_money(amount, row['currency'])}"))
+    notify(conn, order_customer_ids(conn, row), "quote",
+           f"Order #{order_id} has been quoted at {fmt_money(amount, row['currency'])} — accept it to get started.",
+           order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
 
 
 @app.post("/api/orders/<int:order_id>/status")
 @require_auth
-@require_role(*STAFF_ROLES)
 def change_status(order_id):
-    data = request.get_json(silent=True) or {}
+    """One endpoint, two audiences: staff drive the whole lifecycle, customers
+    accept or decline a quote and can pull an order that hasn't started."""
+    data = body()
+    user = g.current_user
     new_status = data.get("status")
-    note = data.get("note", "")
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    if not can_transition(row["status"], new_status):
-        db.close(); return jsonify({"error": f"Can't move from '{row['status']}' to '{new_status}'"}), 400
-    db.execute("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?", (new_status, order_id))
-    db.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
-               (order_id, new_status, g.current_user["sub"], note))
-    db.commit()
-    result = row_to_order(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-    db.close()
-    return jsonify(result)
+    note = clean_text(data.get("note"), max_length=500)
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+
+    if not is_staff(user):
+        if row["customer_id"] != user["sub"] and not (
+                user["role"] == "business_admin" and row["org_id"] == user["org_id"]):
+            raise Forbidden("Only the customer who raised this order can change it")
+    if not can_transition(row["status"], new_status, user["role"]):
+        allowed = next_statuses(row["status"], user["role"])
+        hint = f" You can move it to: {', '.join(allowed)}." if allowed else ""
+        raise ApiError(f"Can't move from '{row['status']}' to '{new_status}'.{hint}")
+
+    conn.execute("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?", (new_status, order_id))
+    conn.execute("INSERT INTO status_history (order_id, status, changed_by, note) VALUES (?, ?, ?, ?)",
+                 (order_id, new_status, user["sub"], note))
+
+    label = new_status.replace("_", " ")
+    if is_staff(user):
+        notify(conn, order_customer_ids(conn, row), "status",
+               f"Order #{order_id} is now {label}" + (f" — {note}" if note else ""), order_id, exclude=user["sub"])
+    else:
+        verb = {"confirmed": "accepted the quote for", "cancelled": "cancelled"}.get(new_status, f"moved to {label}")
+        notify(conn, order_staff_ids(conn, row), "status",
+               f"{user['name']} {verb} order #{order_id}", order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user))
 
 
 @app.get("/api/orders/<int:order_id>/history")
 @require_auth
 def get_history(order_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    if not can_view_order(g.current_user, row):
-        db.close(); return jsonify({"error": "You don't have permission to view this order"}), 403
-    rows = db.execute(
-        """SELECT h.*, u.name AS changed_by_name FROM status_history h
-           LEFT JOIN users u ON u.id = h.changed_by WHERE h.order_id = ? ORDER BY h.changed_at ASC""",
-        (order_id,),
-    ).fetchall()
-    db.close()
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    rows = conn.execute(
+        """SELECT h.*, u.name AS changed_by_name, u.role AS changed_by_role FROM status_history h
+           LEFT JOIN users u ON u.id = h.changed_by WHERE h.order_id = ? ORDER BY h.changed_at ASC, h.id ASC""",
+        (order_id,)).fetchall()
     return jsonify([dict(r) for r in rows])
 
+
+# --------------------------------------------------------------------------
+# Messages — the conversation that used to live in someone's inbox, kept
+# against the order instead. internal = 1 rows are staff-only.
+# --------------------------------------------------------------------------
+
+@app.get("/api/orders/<int:order_id>/messages")
+@require_auth
+def list_messages(order_id):
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    visibility = "" if is_staff(g.current_user) else "AND m.internal = 0"
+    rows = conn.execute(
+        f"""SELECT m.id, m.body, m.internal, m.created_at, u.id AS author_id, u.name AS author_name, u.role AS author_role
+            FROM messages m JOIN users u ON u.id = m.author_id
+            WHERE m.order_id = ? {visibility} ORDER BY m.created_at ASC, m.id ASC""",
+        (order_id,)).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.post("/api/orders/<int:order_id>/messages")
+@require_auth
+def post_message(order_id):
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+    text = clean_text(data.get("body"), "Message", required=True)
+    internal = 1 if (data.get("internal") and is_staff(user)) else 0
+
+    conn.execute("INSERT INTO messages (order_id, author_id, body, internal) VALUES (?,?,?,?)",
+                 (order_id, user["sub"], text, internal))
+    if not internal:
+        audience = order_staff_ids(conn, row) if not is_staff(user) else order_customer_ids(conn, row)
+        preview = text if len(text) <= 80 else text[:77] + "..."
+        notify(conn, audience, "message", f"{user['name']} on order #{order_id}: {preview}",
+               order_id, exclude=user["sub"])
+    conn.commit()
+    rows = conn.execute(
+        """SELECT m.id, m.body, m.internal, m.created_at, u.id AS author_id, u.name AS author_name, u.role AS author_role
+           FROM messages m JOIN users u ON u.id = m.author_id WHERE m.order_id = ? ORDER BY m.id DESC LIMIT 1""",
+        (order_id,)).fetchone()
+    return jsonify(dict(rows)), 201
+
+
+# --------------------------------------------------------------------------
+# Payments — staff record money that arrived out of band; prepaid customers
+# can pay their own order (a stand-in for a real gateway redirect).
+# --------------------------------------------------------------------------
 
 @app.get("/api/orders/<int:order_id>/payments")
 @require_auth
 def list_payments(order_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    if not can_view_order(g.current_user, row):
-        db.close(); return jsonify({"error": "You don't have permission to view this order"}), 403
-    rows = db.execute("SELECT * FROM payments WHERE order_id = ? ORDER BY paid_at ASC", (order_id,)).fetchall()
-    db.close()
+    conn = db()
+    load_visible_order(conn, order_id, g.current_user)
+    rows = conn.execute(
+        """SELECT p.*, u.name AS recorded_by_name FROM payments p
+           LEFT JOIN users u ON u.id = p.recorded_by WHERE p.order_id = ? ORDER BY p.paid_at ASC, p.id ASC""",
+        (order_id,)).fetchall()
     return jsonify([dict(r) for r in rows])
+
+
+def record_payment_row(conn, order_row, amount, method, user_id, reference=None):
+    conn.execute(
+        """INSERT INTO payments (order_id, amount, currency, method, status, recorded_by, reference)
+           VALUES (?, ?, ?, ?, 'succeeded', ?, ?)""",
+        (order_row["id"], amount, order_row["currency"], method, user_id, reference or None),
+    )
+    status = refresh_payment_status(conn, order_row["id"])
+    conn.execute("UPDATE orders SET updated_at = datetime('now') WHERE id = ?", (order_row["id"],))
+    return status
 
 
 @app.post("/api/orders/<int:order_id>/payments")
 @require_auth
 @require_role(*STAFF_ROLES)
 def record_payment(order_id):
-    data = request.get_json(silent=True) or {}
-    amount = data.get("amount")
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_order(conn, order_id)
+    if data.get("amount") in (None, ""):
+        raise ApiError("amount is required")
+    # Refunds are ordinary rows with a negative amount, so the ledger still adds up.
+    amount = parse_money(data.get("amount"), "amount", allow_negative=True)
+    if amount == 0:
+        raise ApiError("amount can't be zero")
     method = data.get("method", "card")
-    if amount is None:
-        return jsonify({"error": "amount is required"}), 400
-    db = get_db()
-    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
-    if not row:
-        db.close(); return jsonify({"error": "Order not found"}), 404
-    db.execute("INSERT INTO payments (order_id, amount, currency, method, status) VALUES (?, ?, ?, ?, 'succeeded')",
-               (order_id, amount, row["currency"], method))
-    payments = db.execute("SELECT amount, status FROM payments WHERE order_id = ?", (order_id,)).fetchall()
-    new_payment_status = compute_payment_status(row["total_amount"], [dict(p) for p in payments])
-    db.execute("UPDATE orders SET payment_status = ?, updated_at = datetime('now') WHERE id = ?", (new_payment_status, order_id))
-    db.commit()
-    result = row_to_order(db, db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone())
-    db.close()
-    return jsonify(result), 201
+    if method not in PAYMENT_METHODS:
+        raise ApiError(f"method must be one of: {', '.join(PAYMENT_METHODS)}")
 
+    status = record_payment_row(conn, row, amount, method, user["sub"], clean_text(data.get("reference"), max_length=60))
+    verb = "Refund of" if amount < 0 else "Payment of"
+    notify(conn, order_customer_ids(conn, row), "payment",
+           f"{verb} {fmt_money(abs(amount), row['currency'])} recorded on order #{order_id} ({status.replace('_', ' ')})",
+           order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
+
+
+@app.post("/api/orders/<int:order_id>/pay")
+@require_auth
+def pay_order(order_id):
+    """Customer-side checkout. A real deployment would hand off to a gateway
+    and come back on a webhook; here the charge is simulated and recorded."""
+    data = body()
+    user = g.current_user
+    if is_staff(user):
+        raise ApiError("Staff record payments through /payments")
+    conn = db()
+    row = load_visible_order(conn, order_id, user)
+    if row["org_id"]:
+        org = conn.execute("SELECT billing_type FROM organizations WHERE id = ?", (row["org_id"],)).fetchone()
+        if org and org["billing_type"] == "invoice":
+            raise ApiError("This organisation is billed by monthly invoice, not per order")
+    if row["status"] in ("cancelled", "requested"):
+        raise ApiError("There's nothing to pay for on this order yet")
+    if float(row["total_amount"] or 0) <= 0:
+        raise ApiError("This order hasn't been quoted yet")
+
+    payments = [dict(p) for p in conn.execute("SELECT amount, status FROM payments WHERE order_id = ?", (order_id,))]
+    outstanding = amount_outstanding(row["total_amount"], payments)
+    if outstanding <= 0:
+        raise ApiError("This order is already paid in full")
+    amount = parse_money(data.get("amount") or outstanding, "amount")
+    if amount <= 0:
+        raise ApiError("Enter an amount above zero")
+    if amount > outstanding:
+        raise ApiError(f"That's more than the {fmt_money(outstanding, row['currency'])} outstanding")
+    method = data.get("method", "card")
+    if method not in ("card", "bank_transfer"):
+        raise ApiError("Pick card or bank transfer")
+
+    status = record_payment_row(conn, row, amount, method, user["sub"], f"self-{secrets.token_hex(4)}")
+    notify(conn, order_staff_ids(conn, row), "payment",
+           f"{user['name']} paid {fmt_money(amount, row['currency'])} on order #{order_id} ({status.replace('_', ' ')})",
+           order_id, exclude=user["sub"])
+    conn.commit()
+    return jsonify(row_to_order(conn, load_order(conn, order_id), user)), 201
+
+
+# --------------------------------------------------------------------------
+# Vendors — the supplier side of hotel/venue/transport work
+# --------------------------------------------------------------------------
+
+def vendor_to_json(row, stats=None):
+    data = dict(row)
+    data["service_types"] = json.loads(row["service_types"] or "[]")
+    data["is_active"] = bool(row["is_active"])
+    if stats:
+        data.update(stats)
+    return data
+
+
+@app.get("/api/vendors")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_vendors():
+    conn = db()
+    clauses, params = [], []
+    if request.args.get("active") == "1":
+        clauses.append("is_active = 1")
+    service_type = request.args.get("service_type")
+    if service_type:
+        clauses.append("service_types LIKE ?"); params.append(f'%"{service_type}"%')
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT * FROM vendors {where} ORDER BY name", params).fetchall()
+    usage = {r["vendor_id"]: r for r in conn.execute(
+        """SELECT vendor_id, COUNT(*) AS order_count, COALESCE(SUM(vendor_cost), 0) AS spend
+           FROM orders WHERE vendor_id IS NOT NULL GROUP BY vendor_id""")}
+    return jsonify([vendor_to_json(r, {"order_count": usage[r["id"]]["order_count"],
+                                       "spend": round(usage[r["id"]]["spend"], 2)} if r["id"] in usage
+                                      else {"order_count": 0, "spend": 0}) for r in rows])
+
+
+@app.post("/api/vendors")
+@require_auth
+@require_role(*STAFF_ROLES)
+def create_vendor():
+    data = body()
+    conn = db()
+    name = clean_text(data.get("name"), "Vendor name", required=True, max_length=120)
+    types = [t for t in (data.get("service_types") or []) if t in SERVICE_TYPES]
+    if not types:
+        raise ApiError(f"Pick at least one service type ({', '.join(VENDOR_SERVICE_TYPES)})")
+    cur = conn.execute(
+        """INSERT INTO vendors (name, service_types, contact_name, contact_email, contact_phone, notes)
+           VALUES (?,?,?,?,?,?)""",
+        (name, json.dumps(types), clean_text(data.get("contact_name"), max_length=120),
+         clean_text(data.get("contact_email"), max_length=160), clean_text(data.get("contact_phone"), max_length=40),
+         clean_text(data.get("notes"), max_length=500)),
+    )
+    conn.commit()
+    return jsonify(vendor_to_json(conn.execute("SELECT * FROM vendors WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
+
+
+@app.patch("/api/vendors/<int:vendor_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_vendor(vendor_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()
+    if not row:
+        raise NotFound("Vendor not found")
+    name = clean_text(data.get("name", row["name"]), "Vendor name", required=True, max_length=120)
+    types = data.get("service_types")
+    types = [t for t in types if t in SERVICE_TYPES] if types is not None else json.loads(row["service_types"] or "[]")
+    if not types:
+        raise ApiError("Pick at least one service type")
+    is_active = 1 if data.get("is_active", bool(row["is_active"])) else 0
+    conn.execute(
+        """UPDATE vendors SET name = ?, service_types = ?, contact_name = ?, contact_email = ?,
+               contact_phone = ?, notes = ?, is_active = ? WHERE id = ?""",
+        (name, json.dumps(types), clean_text(data.get("contact_name", row["contact_name"]), max_length=120),
+         clean_text(data.get("contact_email", row["contact_email"]), max_length=160),
+         clean_text(data.get("contact_phone", row["contact_phone"]), max_length=40),
+         clean_text(data.get("notes", row["notes"]), max_length=500), is_active, vendor_id),
+    )
+    conn.commit()
+    return jsonify(vendor_to_json(conn.execute("SELECT * FROM vendors WHERE id = ?", (vendor_id,)).fetchone()))
+
+
+# --------------------------------------------------------------------------
+# People + organizations
+# --------------------------------------------------------------------------
 
 @app.get("/api/users")
 @require_auth
 @require_role(*STAFF_ROLES)
 def list_staff():
-    db = get_db()
-    rows = db.execute("SELECT id, name, email, role, skills FROM users WHERE role IN ('staff','admin') ORDER BY name").fetchall()
-    db.close()
+    conn = db()
+    rows = conn.execute(
+        """SELECT id, name, email, role, skills, is_active FROM users
+           WHERE role IN ('staff','admin') ORDER BY name""").fetchall()
+    load = {r["assigned_staff_id"]: r["n"] for r in conn.execute(
+        f"""SELECT assigned_staff_id, COUNT(*) AS n FROM orders
+            WHERE assigned_staff_id IS NOT NULL AND status IN ({','.join('?' * len(OPEN_STATUSES))})
+            GROUP BY assigned_staff_id""", OPEN_STATUSES)}
     result = []
     for r in rows:
         d = dict(r)
         d["skills"] = json.loads(d["skills"]) if d["skills"] else []
+        d["is_active"] = bool(d["is_active"])
+        d["open_orders"] = load.get(r["id"], 0)
         result.append(d)
     return jsonify(result)
+
+
+@app.get("/api/customers")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_customers():
+    """Staff pick from this when raising an order on someone's behalf."""
+    conn = db()
+    search = clean_text(request.args.get("q"), max_length=80)
+    clauses = ["u.role IN ('individual','business_admin','business_user')", "u.is_active = 1"]
+    params = []
+    if search:
+        like = f"%{search}%"
+        clauses.append("(u.name LIKE ? OR u.email LIKE ? OR org.name LIKE ?)")
+        params.extend([like, like, like])
+    rows = conn.execute(
+        f"""SELECT u.id, u.name, u.email, u.role, org.name AS org_name FROM users u
+            LEFT JOIN organizations org ON org.id = u.org_id
+            WHERE {' AND '.join(clauses)} ORDER BY u.name LIMIT 50""", params).fetchall()
+    return jsonify([dict(r) for r in rows])
 
 
 @app.get("/api/organizations")
 @require_auth
 @require_role(*STAFF_ROLES)
 def list_organizations():
-    db = get_db()
-    rows = db.execute("SELECT * FROM organizations ORDER BY name").fetchall()
-    db.close()
+    conn = db()
+    rows = conn.execute("SELECT * FROM organizations ORDER BY name").fetchall()
     return jsonify([dict(r) for r in rows])
 
 
 @app.get("/api/organizations/<int:org_id>")
 @require_auth
 def get_organization(org_id):
-    if not can_view_org(g.current_user, org_id):
-        return jsonify({"error": "You don't have permission to view this organization"}), 403
-    db = get_db()
-    row = db.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
-    db.close()
+    require_org_access(g.current_user, org_id)
+    conn = db()
+    row = conn.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
     if not row:
-        return jsonify({"error": "Organization not found"}), 404
+        raise NotFound("Organization not found")
     return jsonify(dict(row))
+
+
+# --------------------------------------------------------------------------
+# Invoices — the business-customer billing path
+# --------------------------------------------------------------------------
+
+def invoice_to_json(conn, row):
+    lines = conn.execute(
+        """SELECT id, service_type, total_amount, status, created_at FROM orders
+           WHERE invoice_id = ? ORDER BY created_at""", (row["id"],)).fetchall()
+    org = conn.execute("SELECT id, name, billing_type FROM organizations WHERE id = ?", (row["org_id"],)).fetchone()
+    data = dict(row)
+    data["display_status"] = invoice_display_status(row)
+    data["organization"] = dict(org) if org else None
+    data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"])} for line in lines]
+    return data
+
+
+@app.get("/api/invoices")
+@require_auth
+def list_all_invoices():
+    user = g.current_user
+    conn = db()
+    clauses, params = [], []
+    if not is_staff(user):
+        if not user["org_id"] or user["role"] != "business_admin":
+            raise Forbidden("Only business administrators see invoices")
+        clauses.append("org_id = ?"); params.append(user["org_id"])
+    else:
+        org_id = request.args.get("org_id")
+        if org_id and org_id.isdigit():
+            clauses.append("org_id = ?"); params.append(int(org_id))
+    status = request.args.get("status")
+    if status in ("open", "sent", "paid"):
+        clauses.append("status = ?"); params.append(status)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT * FROM invoices {where} ORDER BY period_start DESC, id DESC", params).fetchall()
+    return jsonify([invoice_to_json(conn, r) for r in rows])
 
 
 @app.get("/api/organizations/<int:org_id>/invoices")
 @require_auth
 def list_invoices(org_id):
-    if not can_view_org(g.current_user, org_id):
-        return jsonify({"error": "You don't have permission to view this organization"}), 403
-    db = get_db()
-    invoices = db.execute("SELECT * FROM invoices WHERE org_id = ? ORDER BY period_start DESC", (org_id,)).fetchall()
-    result = []
-    for inv in invoices:
-        line_items = db.execute("SELECT id, service_type, total_amount, created_at FROM orders WHERE invoice_id = ?", (inv["id"],)).fetchall()
-        d = dict(inv)
-        d["orders"] = [dict(li) for li in line_items]
-        result.append(d)
-    db.close()
-    return jsonify(result)
+    require_org_access(g.current_user, org_id)
+    conn = db()
+    rows = conn.execute("SELECT * FROM invoices WHERE org_id = ? ORDER BY period_start DESC, id DESC",
+                        (org_id,)).fetchall()
+    return jsonify([invoice_to_json(conn, r) for r in rows])
 
 
 @app.post("/api/organizations/<int:org_id>/invoices/generate")
 @require_auth
 @require_role(*STAFF_ROLES)
 def generate_invoice(org_id):
-    data = request.get_json(silent=True) or {}
-    period_start = data.get("period_start")
-    period_end = data.get("period_end")
-    if not period_start or not period_end:
-        return jsonify({"error": "period_start and period_end are required (YYYY-MM-DD)"}), 400
+    data = body()
+    user = g.current_user
+    period_start = clean_text(data.get("period_start"), "period_start", required=True, max_length=10)
+    period_end = clean_text(data.get("period_end"), "period_end", required=True, max_length=10)
+    if period_end < period_start:
+        raise ApiError("period_end can't be before period_start")
 
-    db = get_db()
-    org = db.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
+    conn = db()
+    org = conn.execute("SELECT * FROM organizations WHERE id = ?", (org_id,)).fetchone()
     if not org:
-        db.close(); return jsonify({"error": "Organization not found"}), 404
+        raise NotFound("Organization not found")
     if org["billing_type"] != "invoice":
-        db.close(); return jsonify({"error": "This organization is not set up for invoice billing"}), 400
+        raise ApiError("This organization is not set up for invoice billing")
 
-    orders = db.execute(
-        """SELECT * FROM orders WHERE org_id = ? AND invoice_id IS NULL AND status IN ('completed','closed')
-           AND date(created_at) BETWEEN date(?) AND date(?)""",
-        (org_id, period_start, period_end),
-    ).fetchall()
+    orders = conn.execute(
+        f"""SELECT * FROM orders WHERE org_id = ? AND invoice_id IS NULL
+            AND status IN ({','.join('?' * len(BILLABLE_STATUSES))})
+            AND date(created_at) BETWEEN date(?) AND date(?)""",
+        [org_id, *BILLABLE_STATUSES, period_start, period_end]).fetchall()
     if not orders:
-        db.close(); return jsonify({"error": "No unbilled completed orders found in that period"}), 400
+        raise ApiError("No unbilled completed orders found in that period")
 
-    total = sum(o["total_amount"] for o in orders)
-    due_date = data.get("due_date")
-    cur = db.execute(
-        "INSERT INTO invoices (org_id, period_start, period_end, total_amount, status, due_date) VALUES (?, ?, ?, ?, 'sent', ?)",
-        (org_id, period_start, period_end, total, due_date),
-    )
+    total = round(sum(o["total_amount"] for o in orders), 2)
+    due_date = clean_text(data.get("due_date"), max_length=10) or (
+        date.fromisoformat(period_end) + timedelta(days=org["billing_terms_days"] or 30)).isoformat()
+    reference = f"INV-{period_start[:7].replace('-', '')}-{org_id}"
+    cur = conn.execute(
+        """INSERT INTO invoices (org_id, period_start, period_end, total_amount, status, due_date, reference)
+           VALUES (?, ?, ?, ?, 'sent', ?, ?)""",
+        (org_id, period_start, period_end, total, due_date, reference))
     invoice_id = cur.lastrowid
     for o in orders:
-        db.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o["id"]))
-    db.commit()
-    invoice = db.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
-    db.close()
-    result = dict(invoice)
-    result["orders"] = [{"id": o["id"], "service_type": o["service_type"], "total_amount": o["total_amount"]} for o in orders]
-    return jsonify(result), 201
+        conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o["id"]))
+    admins = [r["id"] for r in conn.execute(
+        "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1", (org_id,))]
+    notify(conn, admins, "invoice",
+           f"Invoice {reference} for {fmt_money(total)} is ready — {len(orders)} order(s), due {due_date}.",
+           exclude=user["sub"])
+    conn.commit()
+    return jsonify(invoice_to_json(conn, conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone())), 201
 
+
+@app.get("/api/invoices/<int:invoice_id>")
+@require_auth
+def get_invoice(invoice_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    if not row:
+        raise NotFound("Invoice not found")
+    require_org_access(g.current_user, row["org_id"])
+    return jsonify(invoice_to_json(conn, row))
+
+
+@app.post("/api/invoices/<int:invoice_id>/status")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_invoice_status(invoice_id):
+    """Settling an invoice settles its line items too, so an order's payment
+    status never disagrees with the invoice it was billed on."""
+    data = body()
+    user = g.current_user
+    new_status = data.get("status")
+    if new_status not in ("open", "sent", "paid"):
+        raise ApiError("status must be open, sent or paid")
+    conn = db()
+    row = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+    if not row:
+        raise NotFound("Invoice not found")
+    if row["status"] == "paid" and new_status != "paid":
+        raise ApiError("A paid invoice can't be reopened")
+
+    paid_at = utc_now().strftime("%Y-%m-%d %H:%M:%S") if new_status == "paid" else None
+    conn.execute("UPDATE invoices SET status = ?, paid_at = ? WHERE id = ?", (new_status, paid_at, invoice_id))
+    if new_status == "paid":
+        for line in conn.execute("SELECT * FROM orders WHERE invoice_id = ?", (invoice_id,)).fetchall():
+            payments = [dict(p) for p in conn.execute(
+                "SELECT amount, status FROM payments WHERE order_id = ?", (line["id"],))]
+            outstanding = amount_outstanding(line["total_amount"], payments)
+            if outstanding > 0:
+                record_payment_row(conn, line, outstanding, "invoice", user["sub"], row["reference"])
+        admins = [r["id"] for r in conn.execute(
+            "SELECT id FROM users WHERE org_id = ? AND role = 'business_admin' AND is_active = 1", (row["org_id"],))]
+        notify(conn, admins, "invoice", f"Invoice {row['reference'] or invoice_id} is settled — thank you.",
+               exclude=user["sub"])
+    conn.commit()
+    return jsonify(invoice_to_json(conn, conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()))
+
+
+# --------------------------------------------------------------------------
+# Notifications
+# --------------------------------------------------------------------------
+
+@app.get("/api/notifications")
+@require_auth
+def list_notifications():
+    conn = db()
+    limit, offset = paging()
+    clauses, params = ["user_id = ?"], [g.current_user["sub"]]
+    if request.args.get("unread") == "1":
+        clauses.append("read_at IS NULL")
+    rows = conn.execute(
+        f"""SELECT * FROM notifications WHERE {' AND '.join(clauses)}
+            ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""", params + [limit, offset]).fetchall()
+    unread = conn.execute("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL",
+                          (g.current_user["sub"],)).fetchone()["n"]
+    return jsonify({"items": [dict(r) for r in rows], "unread": unread})
+
+
+@app.post("/api/notifications/read")
+@require_auth
+def mark_notifications_read():
+    data = body()
+    conn = db()
+    ids = data.get("ids")
+    if ids:
+        ids = [int(i) for i in ids if str(i).isdigit()]
+        if not ids:
+            raise ApiError("No valid notification ids")
+        marks = ",".join("?" * len(ids))
+        conn.execute(f"""UPDATE notifications SET read_at = datetime('now')
+                         WHERE user_id = ? AND read_at IS NULL AND id IN ({marks})""",
+                     [g.current_user["sub"], *ids])
+    else:
+        conn.execute("UPDATE notifications SET read_at = datetime('now') WHERE user_id = ? AND read_at IS NULL",
+                     (g.current_user["sub"],))
+    conn.commit()
+    unread = conn.execute("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND read_at IS NULL",
+                          (g.current_user["sub"],)).fetchone()["n"]
+    return jsonify({"unread": unread})
+
+
+# --------------------------------------------------------------------------
+# Dashboard stats — one query, aggregated in Python so the shape of the
+# answer stays obvious. Fine at demo scale; push it into SQL when it isn't.
+# --------------------------------------------------------------------------
+
+@app.get("/api/stats")
+@require_auth
+@require_role(*STAFF_ROLES)
+def stats():
+    conn = db()
+    today = date.today().isoformat()
+    soon = (date.today() + timedelta(days=7)).isoformat()
+    rows = conn.execute(
+        """SELECT o.*, COALESCE((SELECT SUM(p.amount) FROM payments p
+                                 WHERE p.order_id = o.id AND p.status = 'succeeded'), 0) AS paid
+           FROM orders o""").fetchall()
+
+    by_status = {s: 0 for s in ALLOWED_TRANSITIONS}
+    by_service = {s: {"count": 0, "revenue": 0.0} for s in SERVICE_TYPES}
+    totals = {"orders": len(rows), "open": 0, "unassigned": 0, "due_soon": 0, "overdue": 0,
+              "revenue": 0.0, "vendor_cost": 0.0, "margin": 0.0, "collected": 0.0, "outstanding": 0.0}
+
+    for row in rows:
+        by_status[row["status"]] = by_status.get(row["status"], 0) + 1
+        bucket = by_service.setdefault(row["service_type"], {"count": 0, "revenue": 0.0})
+        bucket["count"] += 1
+        if row["status"] in BILLABLE_STATUSES:
+            bucket["revenue"] += float(row["total_amount"] or 0)
+            totals["revenue"] += float(row["total_amount"] or 0)
+            totals["vendor_cost"] += float(row["vendor_cost"] or 0)
+        if row["status"] in OPEN_STATUSES:
+            totals["open"] += 1
+            if not row["assigned_staff_id"]:
+                totals["unassigned"] += 1
+            if row["due_at"] and row["due_at"] < today:
+                totals["overdue"] += 1
+            elif row["due_at"] and row["due_at"] <= soon:
+                totals["due_soon"] += 1
+        if row["status"] != "cancelled":
+            totals["collected"] += float(row["paid"] or 0)
+            totals["outstanding"] += max(float(row["total_amount"] or 0) - float(row["paid"] or 0), 0)
+
+    totals["margin"] = totals["revenue"] - totals["vendor_cost"]
+    for key in ("revenue", "vendor_cost", "margin", "collected", "outstanding"):
+        totals[key] = round(totals[key], 2)
+    for bucket in by_service.values():
+        bucket["revenue"] = round(bucket["revenue"], 2)
+
+    invoices = {"open": 0, "sent": 0, "paid": 0, "overdue": 0, "outstanding": 0.0}
+    for inv in conn.execute("SELECT * FROM invoices").fetchall():
+        shown = invoice_display_status(inv, today)
+        invoices[shown] = invoices.get(shown, 0) + 1
+        if shown != "paid":
+            invoices["outstanding"] += float(inv["total_amount"] or 0)
+    invoices["outstanding"] = round(invoices["outstanding"], 2)
+
+    staff_load = [dict(r) for r in conn.execute(
+        f"""SELECT u.id, u.name,
+                   SUM(CASE WHEN o.status IN ({','.join('?' * len(OPEN_STATUSES))}) THEN 1 ELSE 0 END) AS open_orders
+            FROM users u LEFT JOIN orders o ON o.assigned_staff_id = u.id
+            WHERE u.role IN ('staff','admin') AND u.is_active = 1
+            GROUP BY u.id, u.name ORDER BY open_orders DESC, u.name""", OPEN_STATUSES)]
+
+    recent = conn.execute("SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT 6").fetchall()
+    attention = conn.execute(
+        f"""SELECT * FROM orders
+            WHERE status IN ({','.join('?' * len(OPEN_STATUSES))})
+              AND (assigned_staff_id IS NULL OR (due_at IS NOT NULL AND due_at <= ?))
+            ORDER BY (due_at IS NULL), due_at ASC, id ASC LIMIT 6""", [*OPEN_STATUSES, soon]).fetchall()
+
+    return jsonify({"totals": totals, "by_status": by_status, "by_service": by_service,
+                    "invoices": invoices, "staff_load": staff_load,
+                    "recent_orders": serialize_orders(conn, recent, g.current_user),
+                    "needs_attention": serialize_orders(conn, attention, g.current_user)})
+
+
+# --------------------------------------------------------------------------
+# Meta — the frontend reads the domain rules from here rather than keeping a
+# second copy that can drift out of sync with the server.
+# --------------------------------------------------------------------------
 
 @app.get("/api/meta/service-types")
 def service_types():
-    return jsonify(SERVICE_TYPE_FIELDS)
+    return jsonify(SERVICE_TYPES)
+
+
+@app.get("/api/meta/lifecycle")
+def lifecycle():
+    return jsonify({
+        "statuses": list(ALLOWED_TRANSITIONS),
+        "transitions": {k: sorted(v) for k, v in ALLOWED_TRANSITIONS.items()},
+        "customer_transitions": {k: sorted(v) for k, v in CUSTOMER_TRANSITIONS.items()},
+        "payment_methods": list(PAYMENT_METHODS),
+        "vendor_service_types": list(VENDOR_SERVICE_TYPES),
+        "currency": DEFAULT_CURRENCY,
+    })
+
+
+@app.get("/api/health")
+def health():
+    return jsonify({"ok": True, "time": utc_now().isoformat()})
 
 
 # --------------------------------------------------------------------------
@@ -726,7 +1916,8 @@ def service_types():
 STYLE_CSS = '''
 :root {
   --bg: #FAFAF8; --surface: #FFFFFF; --ink: #1C2321; --muted: #6B7280; --border: #E3E1D9;
-  --accent: #2F5D50; --accent-ink: #FFFFFF;
+  --accent: #2F5D50; --accent-ink: #FFFFFF; --accent-soft: #E8F0EC;
+  --danger: #9B2C2C; --danger-soft: #FBEAEA;
   --st-requested-bg: #EEF0EF;   --st-requested-ink: #52605C;
   --st-quoted-bg: #FDF3E3;      --st-quoted-ink: #92620F;
   --st-confirmed-bg: #E7F0FD;   --st-confirmed-ink: #1D4E8F;
@@ -739,6 +1930,10 @@ STYLE_CSS = '''
   --pay-partially_paid-bg: #FDF3E3; --pay-partially_paid-ink: #92620F;
   --pay-paid-bg: #E6F4EC;           --pay-paid-ink: #216B45;
   --pay-refunded-bg: #E9E9E6;       --pay-refunded-ink: #4B4B47;
+  --inv-open-bg: #EEF0EF;    --inv-open-ink: #52605C;
+  --inv-sent-bg: #E7F0FD;    --inv-sent-ink: #1D4E8F;
+  --inv-paid-bg: #E6F4EC;    --inv-paid-ink: #216B45;
+  --inv-overdue-bg: #FBEAEA; --inv-overdue-ink: #9B2C2C;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 15px; line-height: 1.5; }
@@ -746,50 +1941,109 @@ a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3 { line-height: 1.2; margin: 0 0 0.4em; font-weight: 600; }
 h1 { font-size: 22px; } h2 { font-size: 18px; } h3 { font-size: 15px; color: var(--muted); font-weight: 600; }
-.topbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 28px; border-bottom: 1px solid var(--border); background: var(--surface); }
+code { background: #F2F1EC; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.topbar { display: flex; align-items: center; justify-content: space-between; padding: 12px 28px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 20; gap: 16px; flex-wrap: wrap; }
 .topbar .brand { font-weight: 600; font-size: 16px; }
-.topbar .nav { display: flex; align-items: center; gap: 20px; font-size: 14px; }
+.topbar .nav { display: flex; align-items: center; gap: 16px; font-size: 14px; flex-wrap: wrap; }
 .topbar .nav .who { color: var(--muted); }
-.page { max-width: 980px; margin: 0 auto; padding: 32px 28px 80px; }
+.topbar .nav a.active { font-weight: 600; color: var(--ink); }
+.page { max-width: 1040px; margin: 0 auto; padding: 28px 24px 80px; }
 .page-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
 button, .btn { font: inherit; cursor: pointer; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 8px 14px; }
 button:hover, .btn:hover { border-color: #C9C6BA; }
 button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 button.primary:hover { opacity: 0.92; }
+button.danger { color: var(--danger); border-color: #E7C9C9; }
 button.small { padding: 5px 10px; font-size: 13px; }
+button.link { border: none; background: none; color: var(--accent); padding: 0; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 4px; }
+label.inline { display: inline-flex; align-items: center; gap: 6px; margin: 12px 0 0; }
+label.inline input { width: auto; }
 input, select, textarea { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--ink); }
+textarea { min-height: 72px; resize: vertical; }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
-.field-error { color: var(--pay-unpaid-ink); font-size: 13px; margin-top: 8px; }
+.field-error { color: var(--danger); font-size: 13px; margin-top: 8px; }
+.field-ok { color: var(--st-completed-ink); font-size: 13px; margin-top: 8px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
 .card + .card { margin-top: 16px; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .order-row { display: grid; grid-template-columns: 1fr auto auto auto; gap: 16px; align-items: center; padding: 14px 4px; border-bottom: 1px solid var(--border); }
 .order-row:last-child { border-bottom: none; }
-.order-row .service { font-weight: 600; text-transform: capitalize; }
+.order-row:hover { background: #FCFCFA; }
+.order-row .service { font-weight: 600; }
 .order-row .meta { color: var(--muted); font-size: 13px; }
 .order-row .amount { font-variant-numeric: tabular-nums; text-align: right; min-width: 90px; }
 .empty-state { text-align: center; color: var(--muted); padding: 48px 12px; }
 .badge { display: inline-block; padding: 3px 10px; border-radius: 100px; font-size: 12.5px; font-weight: 500; white-space: nowrap; }
-.tabs { display: flex; gap: 4px; margin-bottom: 18px; border-bottom: 1px solid var(--border); }
+.badge.plain { background: #F2F1EC; color: var(--muted); }
+.tabs { display: flex; gap: 4px; margin-bottom: 18px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .tabs button { border: none; background: none; border-radius: 0; padding: 8px 14px; color: var(--muted); border-bottom: 2px solid transparent; }
 .tabs button.active { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+.toolbar input, .toolbar select { width: auto; min-width: 150px; flex: 0 1 auto; }
+.toolbar .grow { flex: 1 1 220px; }
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--muted); font-size: 13px; }
 .timeline { list-style: none; margin: 0; padding: 0; }
 .timeline li { padding: 10px 0 10px 20px; border-left: 2px solid var(--border); margin-left: 6px; position: relative; }
 .timeline li::before { content: ""; position: absolute; left: -6px; top: 14px; width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
 .timeline li:last-child { border-left-color: transparent; }
-.timeline .ts-status { font-weight: 600; text-transform: capitalize; }
+.timeline .ts-status { font-weight: 600; }
 .timeline .ts-meta { color: var(--muted); font-size: 13px; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr)); gap: 12px; }
+.stat { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.stat .stat-label { color: var(--muted); font-size: 13px; }
+.stat .stat-value { font-size: 21px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; }
+.stat .stat-note { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+.bar-row { display: grid; grid-template-columns: 120px 1fr 70px; gap: 10px; align-items: center; padding: 5px 0; font-size: 14px; }
+.bar { background: var(--accent-soft); border-radius: 100px; height: 10px; overflow: hidden; }
+.bar span { display: block; height: 100%; background: var(--accent); border-radius: 100px; }
+.bar-row .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
 .muted { color: var(--muted); }
+.right { text-align: right; }
+.nowrap { white-space: nowrap; }
 .section-title { margin-top: 28px; }
-.login-shell { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg); }
-.login-card { width: 340px; }
+.login-shell { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg); padding: 24px; }
+.login-card { width: 360px; max-width: 100%; }
 .login-card p.hint { color: var(--muted); font-size: 13px; margin-top: 16px; }
-.error-banner { background: var(--pay-unpaid-bg); color: var(--pay-unpaid-ink); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
+.error-banner { background: var(--danger-soft); color: var(--danger); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
+.info-banner { background: var(--accent-soft); color: var(--st-completed-ink); padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-bottom: 14px; }
+.bell { position: relative; border: none; background: none; font-size: 17px; padding: 4px 6px; line-height: 1; }
+.bell .count { position: absolute; top: -2px; right: -4px; background: var(--danger); color: #fff; border-radius: 100px; font-size: 11px; padding: 0 5px; font-weight: 600; }
+.notif-panel { position: absolute; right: 20px; top: 56px; width: 340px; max-width: calc(100vw - 32px); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 32px rgba(28,35,33,0.14); z-index: 30; overflow: hidden; }
+.notif-panel .notif-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.notif-panel .notif-list { max-height: 340px; overflow-y: auto; }
+.notif-item { display: block; padding: 10px 14px; border-bottom: 1px solid var(--border); color: inherit; font-size: 14px; }
+.notif-item:hover { background: #FCFCFA; text-decoration: none; }
+.notif-item.unread { background: var(--accent-soft); }
+.notif-item .notif-meta { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.thread { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
+.msg { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; max-width: 82%; }
+.msg .msg-meta { color: var(--muted); font-size: 12.5px; margin-bottom: 3px; }
+.msg .msg-body { white-space: pre-wrap; }
+.msg.mine { align-self: flex-end; background: var(--accent-soft); border-color: #CFE0D8; }
+.msg.internal { background: #FDF3E3; border-color: #EFD9AE; }
+table.data { width: 100%; border-collapse: collapse; }
+table.data th, table.data td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); font-size: 14px; vertical-align: top; }
+table.data th { color: var(--muted); font-weight: 600; font-size: 13px; }
+table.data td.num, table.data th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.subcard { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin-top: 12px; background: #FCFCFA; }
+@media (max-width: 760px) {
+  .page { padding: 20px 16px 64px; }
+  .topbar { padding: 12px 16px; }
+  .order-row { grid-template-columns: 1fr auto !important; gap: 8px; }
+  .order-row .amount { text-align: left; }
+  .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .bar-row { grid-template-columns: 90px 1fr 60px; }
+  .notif-panel { right: 12px; }
+}
 '''
 
-API_JS = '''
+
+API_JS = r'''
 const TOKEN_KEY = "portal_token";
 function getToken() { return localStorage.getItem(TOKEN_KEY); }
 function setToken(token) { localStorage.setItem(TOKEN_KEY, token); }
@@ -809,233 +2063,603 @@ async function api(path, options = {}) {
 async function requireAuth() {
   if (!getToken()) { window.location.href = "/login.html"; return null; }
   try { return await api("/api/auth/me"); }
-  catch (e) { window.location.href = "/login.html"; return null; }
+  catch (e) { clearToken(); window.location.href = "/login.html"; return null; }
 }
 
-function isStaff(user) { return user && (user.role === "staff" || user.role === "admin"); }
+function isStaff(user) { return !!user && (user.role === "staff" || user.role === "admin"); }
 function logout() { clearToken(); window.location.href = "/login.html"; }
 
-function renderTopbar(user, activeHref) {
-  const nav = document.getElementById("topbar-nav");
-  if (!nav) return;
-  const links = [];
-  if (isStaff(user)) links.push(["/staff.html", "Staff queue"]);
-  else links.push(["/orders.html", "My orders"]);
-  nav.innerHTML =
-    links.map(([href, label]) =>
-      `<a href="${href}" style="${href === activeHref ? "font-weight:600;color:var(--ink);text-decoration:none;" : ""}">${label}</a>`
-    ).join("") +
-    `<span class="who">${user.name} &middot; ${user.role.replace("_", " ")}</span>` +
-    `<button class="small" onclick="logout()">Log out</button>`;
-}
-
+/* ---------- formatting ---------- */
 const STATUS_LABELS = { requested: "Requested", quoted: "Quoted", confirmed: "Confirmed", in_progress: "In progress",
   completed: "Completed", closed: "Closed", cancelled: "Cancelled", on_hold: "On hold" };
-function statusBadge(status) {
-  return `<span class="badge" style="background:var(--st-${status}-bg);color:var(--st-${status}-ink)">${STATUS_LABELS[status] || status}</span>`;
-}
 const PAYMENT_LABELS = { unpaid: "Unpaid", partially_paid: "Partially paid", paid: "Paid", refunded: "Refunded" };
+const INVOICE_LABELS = { open: "Open", sent: "Sent", paid: "Paid", overdue: "Overdue" };
+
+function statusBadge(status) {
+  return `<span class="badge" style="background:var(--st-${status}-bg);color:var(--st-${status}-ink)">${STATUS_LABELS[status] || esc(status)}</span>`;
+}
 function paymentBadge(status) {
-  return `<span class="badge" style="background:var(--pay-${status}-bg);color:var(--pay-${status}-ink)">${PAYMENT_LABELS[status] || status}</span>`;
+  return `<span class="badge" style="background:var(--pay-${status}-bg);color:var(--pay-${status}-ink)">${PAYMENT_LABELS[status] || esc(status)}</span>`;
+}
+function invoiceBadge(status) {
+  return `<span class="badge" style="background:var(--inv-${status}-bg);color:var(--inv-${status}-ink)">${INVOICE_LABELS[status] || esc(status)}</span>`;
 }
 function formatMoney(amount, currency) {
-  return `${currency || "THB"} ${Number(amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `${currency || "THB"} ${Number(amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
-function formatDate(isoString) {
-  if (!isoString) return "";
-  const d = new Date(isoString.replace(" ", "T") + "Z");
-  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+function parseStamp(value) {
+  if (!value) return null;
+  const text = String(value);
+  const d = new Date(text.includes("T") ? text : text.replace(" ", "T") + "Z");
+  return isNaN(d.getTime()) ? null : d;
 }
-function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str ?? "";
-  return div.innerHTML;
+function formatDate(value) {
+  const d = parseStamp(value);
+  return d ? d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+}
+function formatDateTime(value) {
+  const d = parseStamp(value);
+  return d ? d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+}
+function timeAgo(value) {
+  const d = parseStamp(value);
+  if (!d) return "";
+  const seconds = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (seconds < 60) return "just now";
+  let amount = seconds / 60, suffix = "min";
+  if (amount >= 60) { amount /= 60; suffix = "h"; }
+  if (suffix === "h" && amount >= 24) { amount /= 24; suffix = "d"; }
+  if (suffix === "d" && amount >= 7) { amount /= 7; suffix = "w"; }
+  return `${Math.floor(amount)}${suffix} ago`;
+}
+function esc(value) {
+  return String(value === null || value === undefined ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+const escapeHtml = esc;
+function fieldLabel(name) { return String(name || "").replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()); }
+function roleLabel(role) { return fieldLabel(role); }
+
+/* ---------- small DOM helpers ---------- */
+function $(id) { return document.getElementById(id); }
+function showError(id, message) { const el = $(id); if (!el) return; el.textContent = message; el.style.display = "block"; }
+function hideError(id) { const el = $(id); if (el) el.style.display = "none"; }
+function show(id, visible) { const el = $(id); if (el) el.style.display = visible ? "block" : "none"; }
+async function guard(id, fn) {
+  hideError(id);
+  try { await fn(); } catch (e) { showError(id, e.message); }
+}
+
+/* ---------- topbar + notifications ---------- */
+function navLinksFor(user) {
+  if (isStaff(user)) {
+    return [["/staff.html", "Queue"], ["/dashboard.html", "Dashboard"],
+            ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"]];
+  }
+  const links = [["/orders.html", "My orders"]];
+  if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"]);
+  return links;
+}
+
+function renderTopbar(user, activeHref) {
+  const nav = $("topbar-nav");
+  if (!nav) return;
+  nav.innerHTML =
+    navLinksFor(user).map(([href, label]) =>
+      `<a href="${href}" class="${href === activeHref ? "active" : ""}">${label}</a>`).join("") +
+    `<button class="bell" id="bell-btn" title="Notifications">&#128276;<span class="count" id="bell-count" style="display:none">0</span></button>` +
+    `<a href="/account.html" class="who ${activeHref === "/account.html" ? "active" : ""}">${esc(user.name)} &middot; ${esc(roleLabel(user.role))}</a>` +
+    `<button class="small" onclick="logout()">Log out</button>`;
+
+  const panel = document.createElement("div");
+  panel.className = "notif-panel";
+  panel.id = "notif-panel";
+  panel.style.display = "none";
+  panel.innerHTML = `<div class="notif-head"><strong>Notifications</strong>
+      <button class="link" id="notif-read-all">Mark all read</button></div>
+    <div class="notif-list" id="notif-list"><div class="empty-state">Loading&hellip;</div></div>`;
+  document.body.appendChild(panel);
+
+  $("bell-btn").addEventListener("click", async () => {
+    const open = panel.style.display !== "none";
+    panel.style.display = open ? "none" : "block";
+    if (!open) await loadNotifications();
+  });
+  $("notif-read-all").addEventListener("click", async () => {
+    await api("/api/notifications/read", { method: "POST", body: JSON.stringify({}) });
+    await loadNotifications();
+  });
+  document.addEventListener("click", (e) => {
+    if (panel.style.display === "none") return;
+    if (!panel.contains(e.target) && e.target.closest("#bell-btn") === null) panel.style.display = "none";
+  });
+  refreshNotificationCount();
+  setInterval(refreshNotificationCount, 45000);
+}
+
+async function refreshNotificationCount() {
+  try {
+    const data = await api("/api/notifications?unread=1&limit=1");
+    if (!data) return;
+    const badge = $("bell-count");
+    if (!badge) return;
+    badge.textContent = data.unread > 99 ? "99+" : data.unread;
+    badge.style.display = data.unread > 0 ? "inline-block" : "none";
+  } catch (e) { /* the bell is not worth interrupting the page for */ }
+}
+
+async function loadNotifications() {
+  const list = $("notif-list");
+  if (!list) return;
+  try {
+    const data = await api("/api/notifications?limit=15");
+    if (!data) return;
+    list.innerHTML = data.items.length === 0
+      ? `<div class="empty-state">Nothing new.</div>`
+      : data.items.map((n) => `
+        <a class="notif-item ${n.read_at ? "" : "unread"}" href="${n.order_id ? `/order.html?id=${n.order_id}` : "#"}"
+           onclick="markNotificationRead(${n.id})">
+          <div>${esc(n.body)}</div>
+          <div class="notif-meta">${esc(fieldLabel(n.kind))} &middot; ${timeAgo(n.created_at)}</div>
+        </a>`).join("");
+    const badge = $("bell-count");
+    if (badge) {
+      badge.textContent = data.unread > 99 ? "99+" : data.unread;
+      badge.style.display = data.unread > 0 ? "inline-block" : "none";
+    }
+  } catch (e) {
+    list.innerHTML = `<div class="empty-state">${esc(e.message)}</div>`;
+  }
+}
+
+function markNotificationRead(id) {
+  api("/api/notifications/read", { method: "POST", body: JSON.stringify({ ids: [id] }) }).catch(() => {});
+}
+
+/* ---------- pagination ---------- */
+function renderPager(containerId, state, onChange) {
+  const el = $(containerId);
+  if (!el) return;
+  const from = state.total === 0 ? 0 : state.offset + 1;
+  const to = Math.min(state.offset + state.limit, state.total);
+  const prevDisabled = state.offset === 0 ? "disabled" : "";
+  const nextDisabled = to >= state.total ? "disabled" : "";
+  el.innerHTML = `<div>${from}&ndash;${to} of ${state.total}</div>
+    <div style="display:flex;gap:8px;">
+      <button class="small" id="${containerId}-prev" ${prevDisabled}>&larr; Previous</button>
+      <button class="small" id="${containerId}-next" ${nextDisabled}>Next &rarr;</button>
+    </div>`;
+  const prev = $(`${containerId}-prev`), next = $(`${containerId}-next`);
+  if (prev && !prevDisabled) prev.addEventListener("click", () => onChange(Math.max(state.offset - state.limit, 0)));
+  if (next && !nextDisabled) next.addEventListener("click", () => onChange(state.offset + state.limit));
 }
 '''
 
-LOGIN_TEMPLATE = '''<!doctype html>
+
+LOGIN_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Sign in — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card">
       <h1>Order Portal</h1>
-      <p class="muted" style="margin-top:-8px;">Sign in to continue</p>
+      <p class="muted" style="margin-top:-8px;" id="subtitle">Sign in to continue</p>
+      <div class="tabs">
+        <button data-mode="login" class="active">Sign in</button>
+        <button data-mode="register">Create account</button>
+      </div>
       <div id="error" style="display:none" class="error-banner"></div>
-      <form id="login-form">
+      <form id="auth-form">
+        <div id="name-field" style="display:none">
+          <label for="name">Full name</label>
+          <input id="name" type="text" autocomplete="name" />
+        </div>
         <label for="email">Email</label>
         <input id="email" type="email" required autocomplete="username" />
         <label for="password">Password</label>
         <input id="password" type="password" required autocomplete="current-password" />
-        <button type="submit" class="primary" style="width:100%;margin-top:18px;">Sign in</button>
+        <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">Sign in</button>
       </form>
-      <p class="hint">Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.</p>
+      <p class="hint" id="hint">Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.</p>
     </div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    document.getElementById("login-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const errorEl = document.getElementById("error");
-      errorEl.style.display = "none";
-      const email = document.getElementById("email").value.trim();
-      const password = document.getElementById("password").value;
-      try {
-        const res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, password }) });
-        const body = await res.json();
-        if (!res.ok) throw new Error(body.error || "Sign in failed");
-        setToken(body.token);
-        window.location.href = (body.user.role === "staff" || body.user.role === "admin") ? "/staff.html" : "/orders.html";
-      } catch (err) { errorEl.textContent = err.message; errorEl.style.display = "block"; }
+    let mode = "login";
+    function landingFor(user) { return (user.role === "staff" || user.role === "admin") ? "/staff.html" : "/orders.html"; }
+
+    document.querySelectorAll(".tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        mode = btn.dataset.mode;
+        const registering = mode === "register";
+        show("name-field", registering);
+        $("name").required = registering;
+        $("submit-btn").textContent = registering ? "Create account" : "Sign in";
+        $("subtitle").textContent = registering ? "New customers can sign up here" : "Sign in to continue";
+        $("password").autocomplete = registering ? "new-password" : "current-password";
+        $("hint").innerHTML = registering
+          ? "Self-signup creates an individual customer account. Business and staff seats are set up by an administrator."
+          : 'Demo accounts &mdash; staff: <code>ploy@portal.local</code> / <code>staff123</code>. Customer: <code>somchai@example.com</code> / <code>password123</code>.';
+        hideError("error");
+      });
     });
-    (async () => {
-      if (getToken()) {
-        try { const user = await api("/api/auth/me"); window.location.href = isStaff(user) ? "/staff.html" : "/orders.html"; }
-        catch (e) { clearToken(); }
+
+    $("auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      hideError("error");
+      const payload = { email: $("email").value.trim(), password: $("password").value };
+      if (mode === "register") payload.name = $("name").value.trim();
+      const path = mode === "register" ? "/api/auth/register" : "/api/auth/login";
+      $("submit-btn").disabled = true;
+      try {
+        const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Sign in failed");
+        setToken(data.token);
+        window.location.href = landingFor(data.user);
+      } catch (err) {
+        showError("error", err.message);
+        $("submit-btn").disabled = false;
       }
+    });
+
+    (async () => {
+      if (!getToken()) return;
+      try { const user = await api("/api/auth/me"); if (user) window.location.href = landingFor(user); }
+      catch (e) { clearToken(); }
     })();
   </script>
 </body></html>'''
 
-ORDERS_TEMPLATE = '''<!doctype html>
+
+ORDERS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>My orders — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1 id="page-title">My orders</h1><button class="primary" id="new-order-btn">New order</button></div>
+    <div class="stat-grid" id="summary" style="margin-bottom:20px;"></div>
     <div class="card" id="new-order-card" style="display:none; margin-bottom:20px;">
       <h2>New order</h2>
       <div id="new-order-error" class="field-error" style="display:none"></div>
       <label for="service-type">Service type</label>
       <select id="service-type"></select>
       <div id="dynamic-fields"></div>
-      <div style="margin-top:16px; display:flex; gap:8px;">
+      <div class="actions">
         <button class="primary" id="submit-order-btn">Submit order</button>
         <button id="cancel-order-btn">Cancel</button>
       </div>
     </div>
-    <div class="card" id="orders-card"><div id="orders-list">Loading&hellip;</div></div>
+    <div class="tabs" id="filters">
+      <button data-filter="open" class="active">Open</button>
+      <button data-filter="quoted">Awaiting your approval</button>
+      <button data-filter="all">All</button>
+    </div>
+    <div class="card"><div id="orders-list">Loading&hellip;</div><div class="pager" id="orders-pager"></div></div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    let serviceTypeFields = {}; let currentUser = null;
+    let serviceTypes = {}; let currentUser = null;
+    let state = { filter: "open", offset: 0, limit: 10, total: 0 };
+
     function fieldInputType(name) {
-      if (/date|deadline|check_in|check_out|_date$/.test(name)) return "date";
-      if (/time/.test(name)) return "datetime-local";
-      if (/count|guests|capacity|duration_minutes/.test(name)) return "number";
+      if (/^(deadline|check_in|check_out|event_date)$/.test(name) || /_date$/.test(name)) return "date";
+      if (/time/.test(name)) return "text";
+      if (/count|guests|capacity|passengers|duration_minutes/.test(name)) return "number";
       return "text";
     }
-    function fieldLabel(name) { return name.replace(/_/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase()); }
     function renderDynamicFields(serviceType) {
-      const container = document.getElementById("dynamic-fields");
-      const fields = serviceTypeFields[serviceType] || [];
-      container.innerHTML = fields.map((f) => `<label for="f-${f}">${fieldLabel(f)}</label><input id="f-${f}" type="${fieldInputType(f)}" data-field="${f}" />`).join("");
+      const spec = serviceTypes[serviceType] || { required: [], optional: [] };
+      $("dynamic-fields").innerHTML =
+        spec.required.map((f) => `<label for="f-${f}">${fieldLabel(f)}</label>
+           <input id="f-${f}" type="${fieldInputType(f)}" data-field="${f}" />`).join("") +
+        spec.optional.map((f) => `<label for="f-${f}">${fieldLabel(f)} <span class="muted">(optional)</span></label>
+           ${f === "notes" ? `<textarea id="f-${f}" data-field="${f}"></textarea>`
+                           : `<input id="f-${f}" type="${fieldInputType(f)}" data-field="${f}" />`}`).join("");
     }
+
+    function renderSummary(orders) {
+      const open = orders.filter((o) => !["closed", "cancelled"].includes(o.status)).length;
+      const awaiting = orders.filter((o) => o.status === "quoted").length;
+      const due = orders.reduce((sum, o) => sum + (["cancelled"].includes(o.status) ? 0 : o.amount_due), 0);
+      $("summary").innerHTML = `
+        <div class="stat"><div class="stat-label">Open orders</div><div class="stat-value">${open}</div></div>
+        <div class="stat"><div class="stat-label">Awaiting your approval</div><div class="stat-value">${awaiting}</div>
+          <div class="stat-note">${awaiting ? "Review the quote to get started" : "Nothing to approve"}</div></div>
+        <div class="stat"><div class="stat-label">Outstanding balance</div><div class="stat-value">${formatMoney(due)}</div></div>`;
+    }
+
+    async function loadSummary() {
+      const data = await api("/api/orders?limit=100");
+      if (data) renderSummary(data.items);
+    }
+
     async function loadOrders() {
-      const orders = await api("/api/orders");
-      const list = document.getElementById("orders-list");
-      if (orders.length === 0) { list.innerHTML = `<div class="empty-state">No orders yet. Click "New order" to submit your first request.</div>`; return; }
-      list.innerHTML = orders.map((o) => `
-        <a class="order-row" href="/order.html?id=${o.id}" style="text-decoration:none;color:inherit;">
-          <div><div class="service">${o.service_type}</div><div class="meta">Order #${o.id} &middot; ${formatDate(o.created_at)}</div></div>
-          <div>${statusBadge(o.status)}</div><div>${paymentBadge(o.payment_status)}</div>
-          <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "—"}</div>
-        </a>`).join("");
+      const params = new URLSearchParams({ limit: state.limit, offset: state.offset });
+      if (state.filter === "open") params.set("status", "open");
+      if (state.filter === "quoted") params.set("status", "quoted");
+      const data = await api(`/api/orders?${params.toString()}`);
+      if (!data) return;
+      state.total = data.total;
+      const list = $("orders-list");
+      list.innerHTML = data.items.length === 0
+        ? `<div class="empty-state">Nothing here yet. Click &ldquo;New order&rdquo; to submit a request.</div>`
+        : data.items.map((o) => `
+          <a class="order-row" href="/order.html?id=${o.id}" style="text-decoration:none;color:inherit;">
+            <div><div class="service">${esc(o.service_label)}</div>
+              <div class="meta">Order #${o.id} &middot; ${formatDate(o.created_at)}${o.message_count ? ` &middot; ${o.message_count} message(s)` : ""}</div></div>
+            <div>${statusBadge(o.status)}</div><div>${paymentBadge(o.payment_status)}</div>
+            <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "&mdash;"}</div>
+          </a>`).join("");
+      renderPager("orders-pager", state, (offset) => { state.offset = offset; loadOrders(); });
     }
-    document.getElementById("new-order-btn").addEventListener("click", () => {
-      document.getElementById("new-order-card").style.display = "block";
-      document.getElementById("new-order-btn").style.display = "none";
+
+    $("new-order-btn").addEventListener("click", () => {
+      show("new-order-card", true);
+      $("new-order-btn").style.display = "none";
     });
-    document.getElementById("cancel-order-btn").addEventListener("click", () => {
-      document.getElementById("new-order-card").style.display = "none";
-      document.getElementById("new-order-btn").style.display = "inline-block";
+    $("cancel-order-btn").addEventListener("click", () => {
+      show("new-order-card", false);
+      $("new-order-btn").style.display = "inline-block";
     });
-    document.getElementById("service-type").addEventListener("change", (e) => renderDynamicFields(e.target.value));
-    document.getElementById("submit-order-btn").addEventListener("click", async () => {
-      const errorEl = document.getElementById("new-order-error"); errorEl.style.display = "none";
-      const service_type = document.getElementById("service-type").value;
+    $("service-type").addEventListener("change", (e) => renderDynamicFields(e.target.value));
+    $("submit-order-btn").addEventListener("click", () => guard("new-order-error", async () => {
+      const service_type = $("service-type").value;
       const attributes = {};
       document.querySelectorAll("#dynamic-fields [data-field]").forEach((input) => { attributes[input.dataset.field] = input.value; });
-      try {
-        await api("/api/orders", { method: "POST", body: JSON.stringify({ service_type, attributes }) });
-        document.getElementById("new-order-card").style.display = "none";
-        document.getElementById("new-order-btn").style.display = "inline-block";
-        await loadOrders();
-      } catch (e) { errorEl.textContent = e.message; errorEl.style.display = "block"; }
+      await api("/api/orders", { method: "POST", body: JSON.stringify({ service_type, attributes }) });
+      show("new-order-card", false);
+      $("new-order-btn").style.display = "inline-block";
+      renderDynamicFields(service_type);
+      state.offset = 0;
+      await Promise.all([loadOrders(), loadSummary()]);
+    }));
+
+    document.querySelectorAll("#filters button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#filters button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.filter = btn.dataset.filter;
+        state.offset = 0;
+        loadOrders();
+      });
     });
+
     (async () => {
       currentUser = await requireAuth(); if (!currentUser) return;
       if (isStaff(currentUser)) { window.location.href = "/staff.html"; return; }
       renderTopbar(currentUser, "/orders.html");
-      if (currentUser.org) document.getElementById("page-title").textContent = `${currentUser.org.name} — orders`;
-      serviceTypeFields = await api("/api/meta/service-types");
-      const select = document.getElementById("service-type");
-      select.innerHTML = Object.keys(serviceTypeFields).map((t) => `<option value="${t}">${fieldLabel(t)}</option>`).join("");
+      if (currentUser.org) $("page-title").textContent = `${currentUser.org.name} — orders`;
+      serviceTypes = await api("/api/meta/service-types");
+      const select = $("service-type");
+      select.innerHTML = Object.entries(serviceTypes).map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
       renderDynamicFields(select.value);
-      await loadOrders();
+      await Promise.all([loadOrders(), loadSummary()]);
     })();
   </script>
 </body></html>'''
 
-STAFF_TEMPLATE = '''<!doctype html>
+
+STAFF_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Staff queue — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
-    <div class="page-head"><h1>Staff queue</h1></div>
-    <div class="tabs">
+    <div class="page-head"><h1>Staff queue</h1><div class="muted" id="queue-count"></div></div>
+    <div class="tabs" id="filters">
       <button data-filter="unassigned" class="active">Unassigned</button>
       <button data-filter="me">Mine</button>
-      <button data-filter="all">All orders</button>
+      <button data-filter="open">All open</button>
+      <button data-filter="all">Everything</button>
     </div>
-    <div class="card"><div id="orders-list">Loading&hellip;</div></div>
+    <div class="toolbar">
+      <input class="grow" id="search" type="search" placeholder="Search customer, organisation, order details or #id" />
+      <select id="service-filter"><option value="">All services</option></select>
+      <select id="status-filter">
+        <option value="">Any status</option>
+        <option value="requested">Requested</option>
+        <option value="quoted">Quoted</option>
+        <option value="confirmed">Confirmed</option>
+        <option value="in_progress">In progress</option>
+        <option value="on_hold">On hold</option>
+        <option value="completed">Completed</option>
+        <option value="closed">Closed</option>
+        <option value="cancelled">Cancelled</option>
+      </select>
+      <select id="sort">
+        <option value="created_at">Newest first</option>
+        <option value="due_at">Due date</option>
+        <option value="total_amount">Largest value</option>
+      </select>
+    </div>
+    <div id="list-error" class="error-banner" style="display:none"></div>
+    <div class="card"><div id="orders-list">Loading&hellip;</div><div class="pager" id="orders-pager"></div></div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    let activeFilter = "unassigned";
-    async function loadOrders() {
-      const params = new URLSearchParams();
-      if (activeFilter === "unassigned") params.set("assigned_to", "unassigned");
-      if (activeFilter === "me") params.set("assigned_to", "me");
-      const orders = await api(`/api/orders?${params.toString()}`);
-      const list = document.getElementById("orders-list");
-      if (orders.length === 0) { list.innerHTML = `<div class="empty-state">Nothing here.</div>`; return; }
-      list.innerHTML = orders.map((o) => {
-        const customerLabel = o.organization ? `${o.customer.name} · ${o.organization.name}` : o.customer.name;
-        const assignedLabel = o.assigned_staff ? o.assigned_staff.name : "Unassigned";
-        const claimBtn = !o.assigned_staff ? `<button class="small" onclick="claimOrder(event, ${o.id})">Claim</button>` : "";
-        return `
-          <a class="order-row" href="/order.html?id=${o.id}" style="grid-template-columns: 1.4fr 1fr auto auto auto; text-decoration:none; color:inherit;">
-            <div><div class="service">${o.service_type}</div><div class="meta">Order #${o.id} &middot; ${customerLabel}</div></div>
-            <div class="meta">${assignedLabel}</div><div>${statusBadge(o.status)}</div>
-            <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "—"}</div>
-            <div>${claimBtn}</div>
-          </a>`;
-      }).join("");
+    let state = { filter: "unassigned", q: "", service: "", status: "", sort: "created_at", offset: 0, limit: 15, total: 0 };
+    let searchTimer = null;
+
+    function buildQuery() {
+      const params = new URLSearchParams({ limit: state.limit, offset: state.offset, sort: state.sort });
+      if (state.sort === "due_at") params.set("dir", "asc");
+      if (state.filter === "unassigned") params.set("assigned_to", "unassigned");
+      if (state.filter === "me") params.set("assigned_to", "me");
+      if (state.filter === "open" && !state.status) params.set("status", "open");
+      if (state.status) params.set("status", state.status);
+      if (state.service) params.set("service_type", state.service);
+      if (state.q) params.set("q", state.q);
+      return params.toString();
     }
+
+    function dueLabel(order) {
+      if (!order.due_at) return "";
+      const today = new Date().toISOString().slice(0, 10);
+      const late = order.due_at < today && !["completed", "closed", "cancelled"].includes(order.status);
+      return `<span class="${late ? "" : "muted"}" style="${late ? "color:var(--danger);font-weight:600;" : ""}">Due ${formatDate(order.due_at)}</span>`;
+    }
+
+    async function loadOrders() {
+      hideError("list-error");
+      try {
+        const data = await api(`/api/orders?${buildQuery()}`);
+        if (!data) return;
+        state.total = data.total;
+        $("queue-count").textContent = `${data.total} order${data.total === 1 ? "" : "s"}`;
+        const list = $("orders-list");
+        list.innerHTML = data.items.length === 0
+          ? `<div class="empty-state">Nothing here.</div>`
+          : data.items.map((o) => {
+              const who = o.organization ? `${esc(o.customer.name)} &middot; ${esc(o.organization.name)}` : esc(o.customer.name);
+              const assigned = o.assigned_staff ? esc(o.assigned_staff.name) : "Unassigned";
+              const claim = o.assigned_staff ? "" : `<button class="small" onclick="claimOrder(event, ${o.id})">Claim</button>`;
+              return `
+                <a class="order-row" href="/order.html?id=${o.id}" style="grid-template-columns: 1.5fr 1fr auto auto auto; text-decoration:none; color:inherit;">
+                  <div><div class="service">${esc(o.service_label)}</div>
+                    <div class="meta">#${o.id} &middot; ${who} ${o.due_at ? "&middot; " + dueLabel(o) : ""}</div></div>
+                  <div class="meta">${assigned}${o.vendor ? `<div>via ${esc(o.vendor.name)}</div>` : ""}</div>
+                  <div>${statusBadge(o.status)}</div>
+                  <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "&mdash;"}</div>
+                  <div>${claim}</div>
+                </a>`;
+            }).join("");
+        renderPager("orders-pager", state, (offset) => { state.offset = offset; loadOrders(); });
+      } catch (e) { showError("list-error", e.message); }
+    }
+
     async function claimOrder(event, orderId) {
       event.preventDefault(); event.stopPropagation();
-      await api(`/api/orders/${orderId}/claim`, { method: "POST" });
-      await loadOrders();
+      try { await api(`/api/orders/${orderId}/claim`, { method: "POST" }); await loadOrders(); }
+      catch (e) { showError("list-error", e.message); }
     }
-    document.querySelectorAll(".tabs button").forEach((btn) => {
+
+    document.querySelectorAll("#filters button").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".tabs button").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active"); activeFilter = btn.dataset.filter; loadOrders();
+        document.querySelectorAll("#filters button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.filter = btn.dataset.filter; state.offset = 0; loadOrders();
       });
     });
+    function selectTab(filter) {
+      state.filter = filter;
+      document.querySelectorAll("#filters button").forEach((b) =>
+        b.classList.toggle("active", b.dataset.filter === filter));
+    }
+    $("search").addEventListener("input", (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.q = e.target.value.trim();
+        // A search that only looked inside the current tab would quietly hide
+        // the order someone is trying to find, so widen to everything.
+        if (state.q) selectTab("all");
+        state.offset = 0;
+        loadOrders();
+      }, 250);
+    });
+    $("service-filter").addEventListener("change", (e) => { state.service = e.target.value; state.offset = 0; loadOrders(); });
+    $("status-filter").addEventListener("change", (e) => { state.status = e.target.value; state.offset = 0; loadOrders(); });
+    $("sort").addEventListener("change", (e) => { state.sort = e.target.value; state.offset = 0; loadOrders(); });
+
     (async () => {
       const user = await requireAuth(); if (!user) return;
       if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
       renderTopbar(user, "/staff.html");
+      const types = await api("/api/meta/service-types");
+      $("service-filter").innerHTML = `<option value="">All services</option>` +
+        Object.entries(types).map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
       await loadOrders();
     })();
   </script>
 </body></html>'''
 
-ORDER_TEMPLATE = '''<!doctype html>
+
+DASHBOARD_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Dashboard — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Dashboard</h1><div class="muted">Across every service line</div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="stat-grid" id="stats"></div>
+    <div class="grid-2 section-title">
+      <div class="card"><h2>Orders by status</h2><div id="by-status"></div></div>
+      <div class="card"><h2>Revenue by service</h2><div id="by-service"></div></div>
+    </div>
+    <div class="card section-title"><h2>Needs attention</h2>
+      <p class="muted" style="margin-top:-6px;">Unassigned work, and anything due in the next week.</p>
+      <div id="attention"></div></div>
+    <div class="grid-2 section-title">
+      <div class="card"><h2>Team load</h2><div id="staff-load"></div></div>
+      <div class="card"><h2>Latest orders</h2><div id="recent"></div></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    function bars(entries, formatValue) {
+      const max = Math.max(...entries.map(([, value]) => value), 1);
+      return entries.map(([label, value]) => `
+        <div class="bar-row">
+          <div>${esc(label)}</div>
+          <div class="bar"><span style="width:${Math.round((value / max) * 100)}%"></span></div>
+          <div class="num">${formatValue ? formatValue(value) : value}</div>
+        </div>`).join("");
+    }
+
+    function orderLine(o) {
+      return `<a class="order-row" href="/order.html?id=${o.id}" style="grid-template-columns:1fr auto auto;text-decoration:none;color:inherit;">
+        <div><div class="service">${esc(o.service_label)}</div>
+          <div class="meta">#${o.id} &middot; ${esc(o.customer ? o.customer.name : "")}${o.due_at ? " &middot; due " + formatDate(o.due_at) : ""}</div></div>
+        <div>${statusBadge(o.status)}</div>
+        <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "&mdash;"}</div>
+      </a>`;
+    }
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
+      renderTopbar(user, "/dashboard.html");
+      try {
+        const data = await api("/api/stats");
+        if (!data) return;
+        const t = data.totals;
+        $("stats").innerHTML = `
+          <div class="stat"><div class="stat-label">Open orders</div><div class="stat-value">${t.open}</div>
+            <div class="stat-note">${t.unassigned} unassigned</div></div>
+          <div class="stat"><div class="stat-label">Due this week</div><div class="stat-value">${t.due_soon}</div>
+            <div class="stat-note">${t.overdue} past due</div></div>
+          <div class="stat"><div class="stat-label">Delivered revenue</div><div class="stat-value">${formatMoney(t.revenue)}</div>
+            <div class="stat-note">completed &amp; closed orders</div></div>
+          <div class="stat"><div class="stat-label">Margin after vendors</div><div class="stat-value">${formatMoney(t.margin)}</div>
+            <div class="stat-note">${formatMoney(t.vendor_cost)} vendor cost</div></div>
+          <div class="stat"><div class="stat-label">Collected</div><div class="stat-value">${formatMoney(t.collected)}</div></div>
+          <div class="stat"><div class="stat-label">Outstanding</div><div class="stat-value">${formatMoney(t.outstanding)}</div>
+            <div class="stat-note">${data.invoices.overdue} invoice(s) overdue</div></div>`;
+
+        $("by-status").innerHTML = bars(Object.entries(data.by_status).filter(([, n]) => n > 0)
+          .map(([status, n]) => [STATUS_LABELS[status] || status, n]));
+        $("by-service").innerHTML = bars(Object.entries(data.by_service).map(([key, v]) => [fieldLabel(key), v.revenue]),
+          (value) => formatMoney(value).replace("THB ", ""));
+
+        $("attention").innerHTML = data.needs_attention.length
+          ? data.needs_attention.map(orderLine).join("")
+          : `<div class="empty-state">Everything is assigned and on schedule.</div>`;
+        $("recent").innerHTML = data.recent_orders.map(orderLine).join("");
+        $("staff-load").innerHTML = data.staff_load.length
+          ? bars(data.staff_load.map((s) => [s.name, s.open_orders || 0]))
+          : `<div class="empty-state">No staff accounts yet.</div>`;
+      } catch (e) { showError("error", e.message); }
+    })();
+  </script>
+</body></html>'''
+
+
+ORDER_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Order detail — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
@@ -1044,187 +2668,923 @@ ORDER_TEMPLATE = '''<!doctype html>
     <p><a href="#" id="back-link">&larr; Back</a></p>
     <div class="page-head"><h1 id="order-title">Loading&hellip;</h1><div id="order-badges"></div></div>
     <div class="card" id="details-card"></div>
+
+    <div class="card section-title" id="customer-actions" style="display:none;">
+      <h2 id="customer-actions-title">Your turn</h2>
+      <div id="customer-actions-body"></div>
+      <div id="customer-error" class="field-error" style="display:none"></div>
+    </div>
+
     <div class="card section-title" id="staff-controls" style="display:none;">
       <h2>Staff controls</h2>
-      <div class="grid-2">
-        <div><label for="assign-select">Assigned to</label><select id="assign-select"></select></div>
-        <div><label for="total-amount">Total amount (THB)</label><input id="total-amount" type="number" step="0.01" /></div>
+      <div class="subcard" id="quote-box" style="display:none;">
+        <h3>Send a quote</h3>
+        <div class="grid-3">
+          <div><label for="quote-amount">Price (THB)</label><input id="quote-amount" type="number" step="0.01" min="0" /></div>
+          <div><label for="quote-cost">Vendor cost (optional)</label><input id="quote-cost" type="number" step="0.01" min="0" /></div>
+          <div><label for="quote-note">Note to customer</label><input id="quote-note" type="text" placeholder="e.g. Includes certified stamp" /></div>
+        </div>
+        <div class="actions"><button class="primary small" id="send-quote-btn">Send quote</button></div>
+        <div id="quote-error" class="field-error" style="display:none"></div>
       </div>
-      <button class="small" style="margin-top:12px;" id="save-assignment-btn">Save</button>
-      <div id="assignment-error" class="field-error" style="display:none"></div>
-      <div style="margin-top:22px; border-top:1px solid var(--border); padding-top:16px;">
-        <label for="status-select">Move to status</label>
-        <select id="status-select"></select>
-        <label for="status-note">Note (optional)</label>
-        <input id="status-note" type="text" placeholder="e.g. Quoted at 5,000 THB" />
-        <button class="small primary" style="margin-top:12px;" id="update-status-btn">Update status</button>
+
+      <div class="subcard">
+        <h3>Assignment &amp; billing</h3>
+        <div class="grid-2">
+          <div><label for="assign-select">Assigned to</label><select id="assign-select"></select></div>
+          <div><label for="vendor-select">Vendor</label><select id="vendor-select"></select></div>
+          <div><label for="total-amount">Total amount (THB)</label><input id="total-amount" type="number" step="0.01" min="0" /></div>
+          <div><label for="vendor-cost">Vendor cost (THB)</label><input id="vendor-cost" type="number" step="0.01" min="0" /></div>
+          <div><label for="po-number">PO number</label><input id="po-number" type="text" /></div>
+          <div><label for="due-at">Due date</label><input id="due-at" type="date" /></div>
+        </div>
+        <div class="actions"><button class="small" id="save-assignment-btn">Save</button><span class="muted" id="margin-hint"></span></div>
+        <div id="assignment-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="subcard">
+        <h3>Move the order on</h3>
+        <div class="grid-2">
+          <div><label for="status-select">Move to status</label><select id="status-select"></select></div>
+          <div><label for="status-note">Note (optional)</label><input id="status-note" type="text" placeholder="e.g. Draft delivered for review" /></div>
+        </div>
+        <div class="actions"><button class="small primary" id="update-status-btn">Update status</button></div>
         <div id="status-error" class="field-error" style="display:none"></div>
       </div>
-      <div style="margin-top:22px; border-top:1px solid var(--border); padding-top:16px;">
-        <label for="payment-amount">Record a payment</label>
-        <div class="grid-2">
-          <input id="payment-amount" type="number" step="0.01" placeholder="Amount" />
-          <select id="payment-method">
-            <option value="card">Card</option><option value="bank_transfer">Bank transfer</option>
-            <option value="cash">Cash</option><option value="refund">Refund (use negative amount)</option>
-          </select>
+
+      <div class="subcard">
+        <h3>Record a payment</h3>
+        <div class="grid-3">
+          <div><label for="payment-amount">Amount</label><input id="payment-amount" type="number" step="0.01" placeholder="Negative to refund" /></div>
+          <div><label for="payment-method">Method</label>
+            <select id="payment-method">
+              <option value="card">Card</option><option value="bank_transfer">Bank transfer</option>
+              <option value="cash">Cash</option><option value="invoice">Invoice settlement</option>
+              <option value="refund">Refund (use a negative amount)</option>
+            </select></div>
+          <div><label for="payment-reference">Reference</label><input id="payment-reference" type="text" /></div>
         </div>
-        <button class="small" style="margin-top:12px;" id="record-payment-btn">Record payment</button>
+        <div class="actions"><button class="small" id="record-payment-btn">Record payment</button></div>
         <div id="payment-error" class="field-error" style="display:none"></div>
       </div>
     </div>
+
+    <div class="card section-title">
+      <h2>Messages</h2>
+      <div class="thread" id="thread"></div>
+      <textarea id="message-body" placeholder="Write a message&hellip;"></textarea>
+      <div class="actions">
+        <button class="small primary" id="send-message-btn">Send</button>
+        <label class="inline" id="internal-wrap" style="display:none;"><input type="checkbox" id="message-internal" /> Internal note (staff only)</label>
+      </div>
+      <div id="message-error" class="field-error" style="display:none"></div>
+    </div>
+
     <div class="card section-title"><h2>Payments</h2><div id="payments-list" class="muted">Loading&hellip;</div></div>
     <div class="card section-title"><h2>Status history</h2><ul class="timeline" id="history-list"></ul></div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
   <script>
-    const ALLOWED_TRANSITIONS = {
-      requested: ["quoted", "confirmed", "cancelled"], quoted: ["confirmed", "cancelled"],
-      confirmed: ["in_progress", "on_hold", "cancelled"], in_progress: ["completed", "on_hold", "cancelled"],
-      on_hold: ["in_progress", "cancelled"], completed: ["closed"], closed: [], cancelled: [],
-    };
     const params = new URLSearchParams(window.location.search);
     const orderId = params.get("id");
-    let currentUser = null; let currentOrder = null;
-    function fieldLabel(name) { return name.replace(/_/g, " ").replace(/\\b\\w/g, (c) => c.toUpperCase()); }
+    let currentUser = null, currentOrder = null, vendors = [];
+
     function renderOrder(order) {
       currentOrder = order;
-      document.getElementById("order-title").textContent = `${fieldLabel(order.service_type)} — Order #${order.id}`;
-      document.getElementById("order-badges").innerHTML = statusBadge(order.status) + " " + paymentBadge(order.payment_status);
-      const attrRows = Object.entries(order.attributes).map(([k, v]) => `<div><span class="muted">${fieldLabel(k)}:</span> ${escapeHtml(v)}</div>`).join("");
-      document.getElementById("details-card").innerHTML = `
+      $("order-title").textContent = `${order.service_label} — Order #${order.id}`;
+      $("order-badges").innerHTML = statusBadge(order.status) + " " + paymentBadge(order.payment_status);
+
+      const attrRows = Object.entries(order.attributes)
+        .map(([k, v]) => `<div><span class="muted">${fieldLabel(k)}:</span> ${esc(v)}</div>`).join("") ||
+        `<div class="muted">No details captured.</div>`;
+      $("details-card").innerHTML = `
         <div class="grid-2">
-          <div><h3>Customer</h3><div>${order.customer.name}</div><div class="muted">${order.customer.email}</div>
-            ${order.organization ? `<div class="muted">${order.organization.name} (${order.organization.billing_type} billing)</div>` : ""}</div>
+          <div><h3>Customer</h3><div>${esc(order.customer.name)}</div><div class="muted">${esc(order.customer.email)}</div>
+            ${order.organization ? `<div class="muted">${esc(order.organization.name)} (${esc(order.organization.billing_type)} billing)</div>` : ""}</div>
           <div><h3>Order info</h3><div>Submitted ${formatDate(order.created_at)}</div>
-            <div>Assigned to: ${order.assigned_staff ? order.assigned_staff.name : "Unassigned"}</div>
+            <div>Assigned to: ${order.assigned_staff ? esc(order.assigned_staff.name) : "Unassigned"}</div>
+            ${order.due_at ? `<div>Due: ${formatDate(order.due_at)}</div>` : ""}
             <div>Total: ${order.total_amount > 0 ? formatMoney(order.total_amount, order.currency) : "Not quoted yet"}</div>
-            ${order.po_number ? `<div>PO: ${escapeHtml(order.po_number)}</div>` : ""}</div>
+            ${order.amount_due > 0 ? `<div>Outstanding: ${formatMoney(order.amount_due, order.currency)}</div>` : ""}
+            ${order.po_number ? `<div>PO: ${esc(order.po_number)}</div>` : ""}
+            ${order.invoice_id ? `<div>Billed on <a href="/invoices.html">invoice #${order.invoice_id}</a></div>` : ""}
+            ${order.vendor ? `<div>Vendor: ${esc(order.vendor.name)}</div>` : ""}</div>
         </div>
         <h3 class="section-title">Details</h3>${attrRows}`;
-      if (isStaff(currentUser)) {
-        document.getElementById("staff-controls").style.display = "block";
-        document.getElementById("total-amount").value = order.total_amount || "";
-        const statusSelect = document.getElementById("status-select");
-        const nextOptions = ALLOWED_TRANSITIONS[order.status] || [];
-        statusSelect.innerHTML = nextOptions.length ? nextOptions.map((s) => `<option value="${s}">${fieldLabel(s)}</option>`).join("") : `<option disabled selected>No further transitions</option>`;
-        document.getElementById("update-status-btn").disabled = nextOptions.length === 0;
-      }
+
+      if (isStaff(currentUser)) renderStaffControls(order); else renderCustomerActions(order);
     }
+
+    /* ---------- customer side ---------- */
+    function renderCustomerActions(order) {
+      const actions = [];
+      if (order.next_statuses.includes("confirmed")) {
+        actions.push(`<button class="primary" onclick="moveStatus('confirmed')">Accept quote &mdash; ${formatMoney(order.total_amount, order.currency)}</button>`);
+      }
+      if (order.next_statuses.includes("cancelled")) {
+        const label = order.status === "quoted" ? "Decline quote" : "Cancel this request";
+        actions.push(`<button class="danger" onclick="moveStatus('cancelled')">${label}</button>`);
+      }
+      const invoiceBilled = order.organization && order.organization.billing_type === "invoice";
+      let payBox = "";
+      if (order.amount_due > 0 && !invoiceBilled && !["requested", "cancelled"].includes(order.status)) {
+        payBox = `<div class="subcard"><h3>Pay ${formatMoney(order.amount_due, order.currency)}</h3>
+          <div class="grid-2">
+            <div><label for="pay-amount">Amount</label><input id="pay-amount" type="number" step="0.01" value="${order.amount_due}" /></div>
+            <div><label for="pay-method">Method</label><select id="pay-method">
+              <option value="card">Card</option><option value="bank_transfer">Bank transfer</option></select></div>
+          </div>
+          <div class="actions"><button class="primary small" id="pay-btn">Pay now</button></div>
+          <p class="muted" style="font-size:13px;">Demo checkout — no real charge is made.</p></div>`;
+      } else if (order.amount_due > 0 && invoiceBilled) {
+        payBox = `<div class="info-banner">This order is billed to ${esc(order.organization.name)} on the monthly invoice — nothing to pay here.</div>`;
+      }
+      const body = (actions.length ? `<div class="actions">${actions.join("")}</div>` : "") + payBox;
+      show("customer-actions", !!body);
+      $("customer-actions-title").textContent = order.status === "quoted" ? "Your quote is ready" : "Order actions";
+      $("customer-actions-body").innerHTML = body || "";
+      const payBtn = $("pay-btn");
+      if (payBtn) payBtn.addEventListener("click", () => guard("customer-error", async () => {
+        const updated = await api(`/api/orders/${orderId}/pay`, { method: "POST", body: JSON.stringify({
+          amount: Number($("pay-amount").value), method: $("pay-method").value }) });
+        renderOrder(updated); await Promise.all([loadPayments(), loadHistory()]);
+      }));
+    }
+
+    async function moveStatus(status, note) {
+      await guard("customer-error", async () => {
+        const updated = await api(`/api/orders/${orderId}/status`, { method: "POST", body: JSON.stringify({ status, note: note || "" }) });
+        renderOrder(updated); await loadHistory();
+      });
+    }
+
+    /* ---------- staff side ---------- */
+    function renderStaffControls(order) {
+      show("staff-controls", true);
+      show("internal-wrap", true);
+      $("internal-wrap").style.display = "inline-flex";
+      show("quote-box", ["requested", "quoted"].includes(order.status));
+      $("quote-amount").value = order.total_amount || "";
+      $("quote-cost").value = order.vendor_cost || "";
+      $("total-amount").value = order.total_amount || "";
+      $("vendor-cost").value = order.vendor_cost || "";
+      $("po-number").value = order.po_number || "";
+      $("due-at").value = order.due_at || "";
+      $("margin-hint").textContent = order.total_amount
+        ? `Margin: ${formatMoney(order.margin, order.currency)}` : "";
+
+      const statusSelect = $("status-select");
+      statusSelect.innerHTML = order.next_statuses.length
+        ? order.next_statuses.map((s) => `<option value="${s}">${STATUS_LABELS[s] || s}</option>`).join("")
+        : `<option disabled selected>No further transitions</option>`;
+      $("update-status-btn").disabled = order.next_statuses.length === 0;
+      renderVendorSelect(order);
+    }
+
+    function renderVendorSelect(order) {
+      const select = $("vendor-select");
+      const relevant = vendors.filter((v) => v.service_types.includes(order.service_type) || v.id === (order.vendor && order.vendor.id));
+      const list = relevant.length ? relevant : vendors;
+      select.innerHTML = `<option value="">No vendor</option>` +
+        list.map((v) => `<option value="${v.id}">${esc(v.name)}${v.is_active ? "" : " (inactive)"}</option>`).join("");
+      select.value = order.vendor ? String(order.vendor.id) : "";
+    }
+
+    async function loadStaffList() {
+      const staff = await api("/api/users");
+      const select = $("assign-select");
+      select.innerHTML = `<option value="">Unassigned</option>` +
+        staff.map((s) => `<option value="${s.id}">${esc(s.name)} (${s.open_orders} open)</option>`).join("");
+      select.value = currentOrder.assigned_staff ? String(currentOrder.assigned_staff.id) : "";
+    }
+
+    async function loadVendors() {
+      vendors = (await api("/api/vendors")) || [];
+      if (currentOrder) renderVendorSelect(currentOrder);
+    }
+
+    /* ---------- shared panels ---------- */
+    async function loadMessages() {
+      const messages = await api(`/api/orders/${orderId}/messages`);
+      if (!messages) return;
+      $("thread").innerHTML = messages.length === 0
+        ? `<div class="muted">No messages yet. Ask a question or share an update here.</div>`
+        : messages.map((m) => {
+            const mine = m.author_id === currentUser.id;
+            const classes = ["msg", mine ? "mine" : "", m.internal ? "internal" : ""].filter(Boolean).join(" ");
+            return `<div class="${classes}">
+              <div class="msg-meta">${esc(m.author_name)} &middot; ${formatDateTime(m.created_at)}${m.internal ? " &middot; internal note" : ""}</div>
+              <div class="msg-body">${esc(m.body)}</div></div>`;
+          }).join("");
+    }
+
     async function loadPayments() {
       const payments = await api(`/api/orders/${orderId}/payments`);
-      const list = document.getElementById("payments-list");
-      if (payments.length === 0) { list.innerHTML = `<div class="muted">No payments recorded yet.</div>`; return; }
-      list.innerHTML = payments.map((p) => `
-        <div class="order-row" style="grid-template-columns: 1fr auto auto;">
-          <div>${fieldLabel(p.method)}</div><div class="muted">${formatDate(p.paid_at)}</div>
-          <div class="amount">${formatMoney(p.amount, p.currency)}</div>
-        </div>`).join("");
+      if (!payments) return;
+      $("payments-list").innerHTML = payments.length === 0
+        ? `<div class="muted">No payments recorded yet.</div>`
+        : `<table class="data"><thead><tr><th>Method</th><th>Reference</th><th>When</th><th class="num">Amount</th></tr></thead><tbody>` +
+          payments.map((p) => `<tr>
+            <td>${fieldLabel(p.method)}</td>
+            <td class="muted">${esc(p.reference || "")}${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}</td>
+            <td class="muted nowrap">${formatDate(p.paid_at)}</td>
+            <td class="num" style="${p.amount < 0 ? "color:var(--danger)" : ""}">${formatMoney(p.amount, p.currency)}</td>
+          </tr>`).join("") + `</tbody></table>`;
     }
+
     async function loadHistory() {
       const history = await api(`/api/orders/${orderId}/history`);
-      document.getElementById("history-list").innerHTML = history.map((h) => `
-        <li><div class="ts-status">${fieldLabel(h.status)}</div>
-          <div class="ts-meta">${formatDate(h.changed_at)}${h.changed_by_name ? " &middot; " + h.changed_by_name : ""}${h.note ? " &middot; " + escapeHtml(h.note) : ""}</div>
+      if (!history) return;
+      $("history-list").innerHTML = history.map((h) => `
+        <li><div class="ts-status">${STATUS_LABELS[h.status] || fieldLabel(h.status)}</div>
+          <div class="ts-meta">${formatDateTime(h.changed_at)}${h.changed_by_name ? " &middot; " + esc(h.changed_by_name) : ""}${h.note ? " &middot; " + esc(h.note) : ""}</div>
         </li>`).join("");
     }
-    async function loadStaffList() {
-      if (!isStaff(currentUser)) return;
-      const staff = await api("/api/users");
-      const select = document.getElementById("assign-select");
-      select.innerHTML = `<option value="">Unassigned</option>` + staff.map((s) => `<option value="${s.id}">${s.name}</option>`).join("");
-      if (currentOrder.assigned_staff) select.value = currentOrder.assigned_staff.id;
-    }
-    document.getElementById("save-assignment-btn").addEventListener("click", async () => {
-      const errorEl = document.getElementById("assignment-error"); errorEl.style.display = "none";
-      const assigned = document.getElementById("assign-select").value;
-      const total = document.getElementById("total-amount").value;
-      try {
-        const updated = await api(`/api/orders/${orderId}`, { method: "PATCH", body: JSON.stringify({ assigned_staff_id: assigned ? Number(assigned) : null, total_amount: total ? Number(total) : 0 }) });
-        renderOrder(updated); await loadHistory();
-      } catch (e) { errorEl.textContent = e.message; errorEl.style.display = "block"; }
-    });
-    document.getElementById("update-status-btn").addEventListener("click", async () => {
-      const errorEl = document.getElementById("status-error"); errorEl.style.display = "none";
-      const status = document.getElementById("status-select").value;
-      const note = document.getElementById("status-note").value;
-      try {
-        const updated = await api(`/api/orders/${orderId}/status`, { method: "POST", body: JSON.stringify({ status, note }) });
-        renderOrder(updated); document.getElementById("status-note").value = ""; await loadHistory();
-      } catch (e) { errorEl.textContent = e.message; errorEl.style.display = "block"; }
-    });
-    document.getElementById("record-payment-btn").addEventListener("click", async () => {
-      const errorEl = document.getElementById("payment-error"); errorEl.style.display = "none";
-      const amount = Number(document.getElementById("payment-amount").value);
-      const method = document.getElementById("payment-method").value;
-      if (!amount) { errorEl.textContent = "Enter a non-zero amount first"; errorEl.style.display = "block"; return; }
-      try {
-        const updated = await api(`/api/orders/${orderId}/payments`, { method: "POST", body: JSON.stringify({ amount, method }) });
-        renderOrder(updated); document.getElementById("payment-amount").value = ""; await loadPayments();
-      } catch (e) { errorEl.textContent = e.message; errorEl.style.display = "block"; }
-    });
+
+    /* ---------- handlers ---------- */
+    $("send-quote-btn").addEventListener("click", () => guard("quote-error", async () => {
+      const updated = await api(`/api/orders/${orderId}/quote`, { method: "POST", body: JSON.stringify({
+        amount: Number($("quote-amount").value), vendor_cost: Number($("quote-cost").value || 0),
+        note: $("quote-note").value }) });
+      renderOrder(updated); $("quote-note").value = ""; await loadHistory();
+    }));
+
+    $("save-assignment-btn").addEventListener("click", () => guard("assignment-error", async () => {
+      const assigned = $("assign-select").value, vendor = $("vendor-select").value;
+      const updated = await api(`/api/orders/${orderId}`, { method: "PATCH", body: JSON.stringify({
+        assigned_staff_id: assigned ? Number(assigned) : null,
+        vendor_id: vendor ? Number(vendor) : null,
+        total_amount: Number($("total-amount").value || 0),
+        vendor_cost: Number($("vendor-cost").value || 0),
+        po_number: $("po-number").value,
+        due_at: $("due-at").value }) });
+      renderOrder(updated); await Promise.all([loadStaffList(), loadHistory()]);
+    }));
+
+    $("update-status-btn").addEventListener("click", () => guard("status-error", async () => {
+      const updated = await api(`/api/orders/${orderId}/status`, { method: "POST", body: JSON.stringify({
+        status: $("status-select").value, note: $("status-note").value }) });
+      renderOrder(updated); $("status-note").value = ""; await loadHistory();
+    }));
+
+    $("record-payment-btn").addEventListener("click", () => guard("payment-error", async () => {
+      const amount = Number($("payment-amount").value);
+      if (!amount) throw new Error("Enter a non-zero amount first");
+      const updated = await api(`/api/orders/${orderId}/payments`, { method: "POST", body: JSON.stringify({
+        amount, method: $("payment-method").value, reference: $("payment-reference").value }) });
+      renderOrder(updated); $("payment-amount").value = ""; $("payment-reference").value = "";
+      await loadPayments();
+    }));
+
+    $("send-message-btn").addEventListener("click", () => guard("message-error", async () => {
+      const text = $("message-body").value.trim();
+      if (!text) throw new Error("Write something first");
+      const internalBox = $("message-internal");
+      await api(`/api/orders/${orderId}/messages`, { method: "POST", body: JSON.stringify({
+        body: text, internal: internalBox ? internalBox.checked : false }) });
+      $("message-body").value = "";
+      if (internalBox) internalBox.checked = false;
+      await loadMessages();
+    }));
+
     (async () => {
       currentUser = await requireAuth(); if (!currentUser) return;
       renderTopbar(currentUser, isStaff(currentUser) ? "/staff.html" : "/orders.html");
-      document.getElementById("back-link").href = isStaff(currentUser) ? "/staff.html" : "/orders.html";
+      $("back-link").href = isStaff(currentUser) ? "/staff.html" : "/orders.html";
       try {
         const order = await api(`/api/orders/${orderId}`);
-        renderOrder(order); await loadStaffList(); await loadPayments(); await loadHistory();
+        if (!order) return;
+        renderOrder(order);
+        if (isStaff(currentUser)) await Promise.all([loadStaffList(), loadVendors()]);
+        await Promise.all([loadMessages(), loadPayments(), loadHistory()]);
       } catch (e) {
-        document.getElementById("order-title").textContent = "Order not found";
-        document.getElementById("details-card").innerHTML = `<div class="error-banner">${e.message}</div>`;
+        $("order-title").textContent = "Order not available";
+        $("details-card").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
       }
     })();
   </script>
 </body></html>'''
 
 
+INVOICES_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Invoices — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Invoices</h1><div class="muted" id="subtitle"></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="card" id="generate-card" style="display:none;">
+      <h2>Generate an invoice</h2>
+      <p class="muted" style="margin-top:-6px;">Bundles every completed or closed order in the period that hasn't been billed yet.</p>
+      <div class="grid-2">
+        <div><label for="org-select">Organisation</label><select id="org-select"></select></div>
+        <div><label for="due-date">Due date (optional)</label><input id="due-date" type="date" /></div>
+        <div><label for="period-start">Period start</label><input id="period-start" type="date" /></div>
+        <div><label for="period-end">Period end</label><input id="period-end" type="date" /></div>
+      </div>
+      <div class="actions"><button class="primary small" id="generate-btn">Generate</button></div>
+      <div id="generate-error" class="field-error" style="display:none"></div>
+      <div id="generate-ok" class="field-ok" style="display:none"></div>
+    </div>
+    <div class="card section-title"><div id="invoice-list">Loading&hellip;</div></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let currentUser = null;
+
+    function invoiceCard(inv) {
+      const lines = inv.orders.map((o) => `<tr>
+          <td><a href="/order.html?id=${o.id}">#${o.id}</a></td>
+          <td>${esc(o.service_label)}</td>
+          <td class="muted nowrap">${formatDate(o.created_at)}</td>
+          <td class="num">${formatMoney(o.total_amount)}</td>
+        </tr>`).join("");
+      const actions = isStaff(currentUser) && inv.status !== "paid"
+        ? `<div class="actions">
+             ${inv.status === "open" ? `<button class="small" onclick="setInvoiceStatus(${inv.id}, 'sent')">Mark sent</button>` : ""}
+             <button class="small primary" onclick="setInvoiceStatus(${inv.id}, 'paid')">Mark paid</button>
+           </div>`
+        : "";
+      return `<div class="subcard">
+        <div class="card-head">
+          <div><strong>${esc(inv.reference || `Invoice #${inv.id}`)}</strong>
+            <div class="muted">${esc(inv.organization ? inv.organization.name : "")} &middot; ${formatDate(inv.period_start)} &ndash; ${formatDate(inv.period_end)}</div></div>
+          <div style="text-align:right;">
+            <div>${invoiceBadge(inv.display_status)}</div>
+            <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount)}</div>
+            <div class="muted" style="font-size:12.5px;">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
+          </div>
+        </div>
+        ${lines ? `<table class="data" style="margin-top:10px;"><thead><tr><th>Order</th><th>Service</th><th>Raised</th><th class="num">Amount</th></tr></thead><tbody>${lines}</tbody></table>` : `<div class="muted" style="margin-top:8px;">No line items.</div>`}
+        ${actions}</div>`;
+    }
+
+    async function loadInvoices() {
+      const invoices = await api("/api/invoices");
+      if (!invoices) return;
+      $("invoice-list").innerHTML = invoices.length === 0
+        ? `<div class="empty-state">No invoices yet.</div>`
+        : invoices.map(invoiceCard).join("");
+    }
+
+    async function setInvoiceStatus(invoiceId, status) {
+      hideError("error");
+      try { await api(`/api/invoices/${invoiceId}/status`, { method: "POST", body: JSON.stringify({ status }) }); await loadInvoices(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    (async () => {
+      currentUser = await requireAuth(); if (!currentUser) return;
+      if (!isStaff(currentUser) && currentUser.role !== "business_admin") { window.location.href = "/orders.html"; return; }
+      renderTopbar(currentUser, "/invoices.html");
+      $("subtitle").textContent = isStaff(currentUser)
+        ? "Monthly billing for invoice-billed organisations"
+        : (currentUser.org ? `${currentUser.org.name} — billed every ${currentUser.org.billing_terms_days} days` : "");
+
+      if (isStaff(currentUser)) {
+        show("generate-card", true);
+        const orgs = await api("/api/organizations");
+        const billable = (orgs || []).filter((o) => o.billing_type === "invoice");
+        $("org-select").innerHTML = billable.length
+          ? billable.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join("")
+          : `<option value="">No invoice-billed organisations</option>`;
+        const today = new Date();
+        const firstOfMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+        const lastMonthStart = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+        $("period-start").value = lastMonthStart.toISOString().slice(0, 10);
+        $("period-end").value = new Date(firstOfMonth.getTime() - 86400000).toISOString().slice(0, 10);
+        $("generate-btn").addEventListener("click", () => guard("generate-error", async () => {
+          show("generate-ok", false);
+          const invoice = await api(`/api/organizations/${$("org-select").value}/invoices/generate`, {
+            method: "POST", body: JSON.stringify({
+              period_start: $("period-start").value, period_end: $("period-end").value,
+              due_date: $("due-date").value || null }) });
+          $("generate-ok").textContent = `Created ${invoice.reference} for ${formatMoney(invoice.total_amount)} (${invoice.orders.length} order(s)).`;
+          show("generate-ok", true);
+          await loadInvoices();
+        }));
+      }
+      await loadInvoices();
+    })();
+  </script>
+</body></html>'''
+
+
+VENDORS_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vendors — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Vendors</h1><button class="primary" id="add-btn">Add vendor</button></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="card" id="form-card" style="display:none;">
+      <h2 id="form-title">Add vendor</h2>
+      <div class="grid-2">
+        <div><label for="v-name">Name</label><input id="v-name" type="text" /></div>
+        <div><label for="v-types">Service types</label><select id="v-types" multiple size="4"></select></div>
+        <div><label for="v-contact">Contact name</label><input id="v-contact" type="text" /></div>
+        <div><label for="v-email">Contact email</label><input id="v-email" type="email" /></div>
+        <div><label for="v-phone">Contact phone</label><input id="v-phone" type="text" /></div>
+        <div><label for="v-active">Status</label><select id="v-active"><option value="1">Active</option><option value="0">Inactive</option></select></div>
+      </div>
+      <label for="v-notes">Notes</label><textarea id="v-notes" placeholder="Rates, lead times, who to call"></textarea>
+      <div class="actions"><button class="primary small" id="save-btn">Save vendor</button><button class="small" id="cancel-btn">Cancel</button></div>
+      <div id="form-error" class="field-error" style="display:none"></div>
+    </div>
+    <div class="card section-title"><div id="vendor-list">Loading&hellip;</div></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let vendors = [], editingId = null, serviceTypes = {};
+
+    function openForm(vendor) {
+      editingId = vendor ? vendor.id : null;
+      $("form-title").textContent = vendor ? `Edit ${vendor.name}` : "Add vendor";
+      $("v-name").value = vendor ? vendor.name : "";
+      $("v-contact").value = vendor ? (vendor.contact_name || "") : "";
+      $("v-email").value = vendor ? (vendor.contact_email || "") : "";
+      $("v-phone").value = vendor ? (vendor.contact_phone || "") : "";
+      $("v-notes").value = vendor ? (vendor.notes || "") : "";
+      $("v-active").value = vendor && !vendor.is_active ? "0" : "1";
+      Array.from($("v-types").options).forEach((opt) => {
+        opt.selected = vendor ? vendor.service_types.includes(opt.value) : false;
+      });
+      show("form-card", true);
+      hideError("form-error");
+      $("v-name").focus();
+    }
+
+    function renderVendors() {
+      $("vendor-list").innerHTML = vendors.length === 0
+        ? `<div class="empty-state">No vendors yet. Add the hotels, venues and transport firms you book through.</div>`
+        : `<table class="data"><thead><tr><th>Vendor</th><th>Services</th><th>Contact</th><th class="num">Orders</th><th class="num">Spend</th><th></th></tr></thead><tbody>` +
+          vendors.map((v) => `<tr>
+            <td><strong>${esc(v.name)}</strong> ${v.is_active ? "" : `<span class="badge plain">Inactive</span>`}
+              ${v.notes ? `<div class="muted">${esc(v.notes)}</div>` : ""}</td>
+            <td>${v.service_types.map((t) => `<span class="badge plain">${esc(fieldLabel(t))}</span>`).join(" ")}</td>
+            <td class="muted">${esc(v.contact_name || "")}${v.contact_email ? `<div>${esc(v.contact_email)}</div>` : ""}${v.contact_phone ? `<div>${esc(v.contact_phone)}</div>` : ""}</td>
+            <td class="num">${v.order_count}</td>
+            <td class="num">${formatMoney(v.spend)}</td>
+            <td><button class="small" onclick="editVendor(${v.id})">Edit</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    function editVendor(id) { openForm(vendors.find((v) => v.id === id)); }
+
+    async function loadVendors() {
+      vendors = (await api("/api/vendors")) || [];
+      renderVendors();
+    }
+
+    $("add-btn").addEventListener("click", () => openForm(null));
+    $("cancel-btn").addEventListener("click", () => show("form-card", false));
+    $("save-btn").addEventListener("click", () => guard("form-error", async () => {
+      const payload = {
+        name: $("v-name").value.trim(),
+        service_types: Array.from($("v-types").selectedOptions).map((o) => o.value),
+        contact_name: $("v-contact").value, contact_email: $("v-email").value,
+        contact_phone: $("v-phone").value, notes: $("v-notes").value,
+        is_active: $("v-active").value === "1",
+      };
+      if (editingId) await api(`/api/vendors/${editingId}`, { method: "PATCH", body: JSON.stringify(payload) });
+      else await api("/api/vendors", { method: "POST", body: JSON.stringify(payload) });
+      show("form-card", false);
+      await loadVendors();
+    }));
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
+      renderTopbar(user, "/vendors.html");
+      serviceTypes = await api("/api/meta/service-types");
+      const meta = await api("/api/meta/lifecycle");
+      const preferred = meta ? meta.vendor_service_types : Object.keys(serviceTypes);
+      $("v-types").innerHTML = Object.entries(serviceTypes)
+        .sort(([a], [b]) => (preferred.includes(b) ? 1 : 0) - (preferred.includes(a) ? 1 : 0))
+        .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+      await loadVendors();
+    })();
+  </script>
+</body></html>'''
+
+
+ACCOUNT_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Account</h1></div>
+    <div class="card"><h2>Profile</h2><div id="profile" class="muted">Loading&hellip;</div></div>
+    <div class="card section-title">
+      <h2>Change password</h2>
+      <label for="current">Current password</label><input id="current" type="password" autocomplete="current-password" />
+      <label for="next">New password</label><input id="next" type="password" autocomplete="new-password" />
+      <label for="confirm">Confirm new password</label><input id="confirm" type="password" autocomplete="new-password" />
+      <div class="actions"><button class="primary small" id="save-btn">Update password</button></div>
+      <div id="pw-error" class="field-error" style="display:none"></div>
+      <div id="pw-ok" class="field-ok" style="display:none">Password updated.</div>
+    </div>
+    <div class="card section-title"><h2>Notifications</h2><div id="notifications">Loading&hellip;</div></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    $("save-btn").addEventListener("click", () => guard("pw-error", async () => {
+      show("pw-ok", false);
+      if ($("next").value !== $("confirm").value) throw new Error("The new passwords don't match");
+      await api("/api/auth/password", { method: "POST", body: JSON.stringify({
+        current_password: $("current").value, new_password: $("next").value }) });
+      ["current", "next", "confirm"].forEach((id) => { $(id).value = ""; });
+      show("pw-ok", true);
+    }));
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/account.html");
+      $("profile").innerHTML = `
+        <div><strong>${esc(user.name)}</strong></div>
+        <div>${esc(user.email)}</div>
+        <div>Role: ${esc(fieldLabel(user.role))}${user.org ? ` &middot; ${esc(user.org.name)} (${esc(user.org.billing_type)} billing)` : ""}</div>
+        <div class="muted">Member since ${formatDate(user.created_at)}${user.last_login_at ? ` &middot; last signed in ${formatDateTime(user.last_login_at)}` : ""}</div>`;
+      const data = await api("/api/notifications?limit=25");
+      if (!data) return;
+      $("notifications").innerHTML = data.items.length === 0
+        ? `<div class="empty-state">Nothing yet.</div>`
+        : data.items.map((n) => `
+          <div class="order-row" style="grid-template-columns:1fr auto;">
+            <div>${n.order_id ? `<a href="/order.html?id=${n.order_id}">${esc(n.body)}</a>` : esc(n.body)}
+              <div class="meta">${esc(fieldLabel(n.kind))}${n.read_at ? "" : " &middot; unread"}</div></div>
+            <div class="meta nowrap">${formatDateTime(n.created_at)}</div>
+          </div>`).join("");
+    })();
+  </script>
+</body></html>'''
+
+
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#2F5D50"/>'
+    '<path d="M9 16.5l4.5 4.5L23 11.5" fill="none" stroke="#FFFFFF" stroke-width="3"'
+    ' stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
+
+
 def render_page(template):
-    return template.replace("/*STYLE_PLACEHOLDER*/", STYLE_CSS).replace("/*API_JS_PLACEHOLDER*/", API_JS)
+    return (template
+            .replace("<style>", FAVICON_LINK + "<style>", 1)
+            .replace("/*STYLE_PLACEHOLDER*/", STYLE_CSS)
+            .replace("/*API_JS_PLACEHOLDER*/", API_JS))
 
 
-LOGIN_PAGE = render_page(LOGIN_TEMPLATE)
-ORDERS_PAGE = render_page(ORDERS_TEMPLATE)
-STAFF_PAGE = render_page(STAFF_TEMPLATE)
-ORDER_PAGE = render_page(ORDER_TEMPLATE)
+PAGES = {
+    "/login.html": render_page(LOGIN_TEMPLATE),
+    "/orders.html": render_page(ORDERS_TEMPLATE),
+    "/staff.html": render_page(STAFF_TEMPLATE),
+    "/order.html": render_page(ORDER_TEMPLATE),
+    "/dashboard.html": render_page(DASHBOARD_TEMPLATE),
+    "/invoices.html": render_page(INVOICES_TEMPLATE),
+    "/vendors.html": render_page(VENDORS_TEMPLATE),
+    "/account.html": render_page(ACCOUNT_TEMPLATE),
+}
+
+
+def _page_view(html):
+    def view():
+        return Response(html, mimetype="text/html")
+    return view
+
+
+for _path, _html in PAGES.items():
+    app.add_url_rule(_path, endpoint=f"page_{_path.strip('/').replace('.', '_')}",
+                     view_func=_page_view(_html), methods=["GET"])
 
 
 @app.get("/")
 def root():
-    return Response(LOGIN_PAGE, mimetype="text/html")
+    return Response(PAGES["/login.html"], mimetype="text/html")
 
 
-@app.get("/login.html")
-def login_page():
-    return Response(LOGIN_PAGE, mimetype="text/html")
+@app.get("/favicon.svg")
+def favicon_svg():
+    return Response(FAVICON_SVG, mimetype="image/svg+xml")
 
 
-@app.get("/orders.html")
-def orders_page():
-    return Response(ORDERS_PAGE, mimetype="text/html")
-
-
-@app.get("/staff.html")
-def staff_page():
-    return Response(STAFF_PAGE, mimetype="text/html")
-
-
-@app.get("/order.html")
-def order_page():
-    return Response(ORDER_PAGE, mimetype="text/html")
+@app.get("/favicon.ico")
+def favicon_ico():
+    return Response(FAVICON_SVG, mimetype="image/svg+xml")
 
 
 @app.errorhandler(404)
 def not_found(e):
     if request.path.startswith("/api/"):
         return jsonify({"error": "Not found"}), 404
-    return Response(LOGIN_PAGE, mimetype="text/html")
+    return Response(PAGES["/login.html"], mimetype="text/html"), 404
+
+
+# --------------------------------------------------------------------------
+# Self-test — exercises the API end to end against a throwaway database.
+# Run it after changing anything in here: python3 order_portal.py --selftest
+# --------------------------------------------------------------------------
+
+def run_selftest():
+    global DB_PATH, PBKDF2_ITERATIONS
+    import shutil
+    import tempfile
+
+    workdir = Path(tempfile.mkdtemp(prefix="order-portal-selftest-"))
+    DB_PATH = workdir / "selftest.db"
+    PBKDF2_ITERATIONS = 10_000  # the suite hashes a lot; production keeps the real cost
+    passed, failures = 0, []
+
+    def check(name, condition, detail=""):
+        nonlocal passed
+        if condition:
+            passed += 1
+        else:
+            failures.append(f"{name}{' — ' + str(detail) if detail else ''}")
+
+    try:
+        init_db(reset=True, quiet=True)
+        app.config.update(TESTING=True)
+        client = app.test_client()
+
+        def call(method, path, token=None, payload=None):
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            res = client.open(path, method=method, json=payload, headers=headers)
+            return res.status_code, (res.get_json(silent=True) or {})
+
+        def login(email, password):
+            status, data = call("POST", "/api/auth/login", payload={"email": email, "password": password})
+            assert status == 200, f"login failed for {email}: {data}"
+            return data["token"]
+
+        # --- auth -----------------------------------------------------------
+        status, _ = call("GET", "/api/health")
+        check("health endpoint responds", status == 200, status)
+        status, _ = call("POST", "/api/auth/login", payload={"email": "somchai@example.com", "password": "wrong"})
+        check("bad password is rejected", status == 401, status)
+        status, _ = call("GET", "/api/orders", token="not-a-real-token")
+        check("garbage token is rejected", status == 401, status)
+
+        staff_token = login("ploy@portal.local", "staff123")
+        staff2_token = login("beam@portal.local", "staff123")
+        admin_token = login("admin@portal.local", "admin123")
+        customer_token = login("somchai@example.com", "password123")
+        biz_admin_token = login("alex@globex.example", "password123")
+        biz_user_token = login("jordan@globex.example", "password123")
+
+        status, data = call("POST", "/api/auth/register",
+                            payload={"name": "Nid Newcomer", "email": "nid@example.com", "password": "hunter2hunter2"})
+        check("self-registration works", status == 201 and data["user"]["role"] == "individual", data)
+        new_token = data.get("token")
+        status, _ = call("POST", "/api/auth/register",
+                         payload={"name": "Nid Again", "email": "nid@example.com", "password": "hunter2hunter2"})
+        check("duplicate email is refused", status == 409, status)
+        status, _ = call("POST", "/api/auth/register",
+                         payload={"name": "Shorty", "email": "shorty@example.com", "password": "short"})
+        check("short password is refused", status == 400, status)
+
+        status, data = call("GET", "/api/auth/me", customer_token)
+        check("me returns the signed-in customer", status == 200 and data["email"] == "somchai@example.com", data)
+
+        # --- raising an order -----------------------------------------------
+        status, data = call("POST", "/api/orders", customer_token,
+                            {"service_type": "translation", "attributes": {"source_language": "Thai"}})
+        check("missing required fields are caught", status == 400, data)
+        status, data = call("POST", "/api/orders", customer_token,
+                            {"service_type": "space_flight", "attributes": {}})
+        check("unknown service types are caught", status == 400, data)
+
+        status, order = call("POST", "/api/orders", customer_token, {
+            "service_type": "translation",
+            "attributes": {"source_language": "English", "target_language": "Thai", "word_count": "1200",
+                           "deadline": (date.today() + timedelta(days=5)).isoformat(),
+                           "notes": "Contract addendum", "ignored_field": "dropped"}})
+        check("customer can raise an order", status == 201 and order["status"] == "requested", order)
+        check("unknown attributes are dropped", "ignored_field" not in order.get("attributes", {}), order.get("attributes"))
+        check("due date is derived from the deadline", bool(order.get("due_at")), order.get("due_at"))
+        order_id = order["id"]
+
+        status, data = call("GET", f"/api/orders/{order_id}", new_token)
+        check("another customer can't read the order", status == 403, status)
+        status, data = call("GET", "/api/orders", new_token)
+        check("a new customer's list is empty", status == 200 and data["total"] == 0, data)
+
+        # --- the staff queue --------------------------------------------------
+        status, data = call("GET", "/api/orders?assigned_to=unassigned", staff_token)
+        check("staff see the unassigned queue", status == 200 and any(o["id"] == order_id for o in data["items"]), data)
+        status, data = call("GET", f"/api/orders?q={order_id}", staff_token)
+        check("search by order id works", status == 200 and data["total"] == 1, data)
+        status, data = call("GET", "/api/orders?q=Somchai", staff_token)
+        check("search by customer name works", status == 200 and data["total"] >= 1, data)
+        status, data = call("GET", "/api/orders?limit=2", staff_token)
+        check("pagination caps the page size", status == 200 and len(data["items"]) == 2 and data["total"] > 2, data)
+        status, data = call("GET", "/api/orders?status=nonsense", staff_token)
+        check("unknown status filters are rejected", status == 400, status)
+
+        status, data = call("POST", f"/api/orders/{order_id}/claim", staff_token)
+        check("staff can claim an order", status == 200 and data["assigned_staff"]["name"] == "Ploy", data)
+        status, data = call("POST", f"/api/orders/{order_id}/claim", staff2_token)
+        check("a claimed order can't be stolen", status == 409, status)
+
+        # --- quoting and acceptance -------------------------------------------
+        status, data = call("POST", f"/api/orders/{order_id}/quote", customer_token, {"amount": 1})
+        check("customers can't quote their own order", status == 403, status)
+        status, data = call("POST", f"/api/orders/{order_id}/quote", staff_token, {"amount": 0})
+        check("a zero quote is refused", status == 400, status)
+        status, quoted = call("POST", f"/api/orders/{order_id}/quote", staff_token,
+                              {"amount": 2400, "note": "Includes certification"})
+        check("staff can quote", status == 200 and quoted["status"] == "quoted" and quoted["total_amount"] == 2400, quoted)
+
+        status, data = call("GET", "/api/notifications?unread=1", customer_token)
+        check("the quote notifies the customer", status == 200 and data["unread"] >= 1, data)
+
+        status, data = call("POST", f"/api/orders/{order_id}/status", customer_token, {"status": "completed"})
+        check("customers can't jump the lifecycle", status == 400, status)
+        status, data = call("POST", f"/api/orders/{order_id}/status", customer_token, {"status": "confirmed"})
+        check("customer accepts the quote", status == 200 and data["status"] == "confirmed", data)
+
+        # --- money ------------------------------------------------------------
+        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 99999})
+        check("overpaying is refused", status == 400, status)
+        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 400})
+        check("a part payment lands", status == 201 and data["payment_status"] == "partially_paid", data)
+        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {})
+        check("paying the balance settles the order",
+              status == 201 and data["payment_status"] == "paid" and data["amount_due"] == 0, data)
+        status, data = call("POST", f"/api/orders/{order_id}/pay", customer_token, {"amount": 100})
+        check("a settled order refuses more money", status == 400, status)
+
+        status, data = call("GET", f"/api/orders/{order_id}", customer_token)
+        check("customers never see vendor cost", "vendor_cost" not in data, list(data))
+        status, data = call("GET", f"/api/orders/{order_id}", staff_token)
+        check("staff see margin", data.get("margin") == 2400, data.get("margin"))
+
+        # --- messages ---------------------------------------------------------
+        status, _ = call("POST", f"/api/orders/{order_id}/messages", customer_token, {"body": "When can I collect it?"})
+        check("customer can post a message", status == 201, status)
+        status, _ = call("POST", f"/api/orders/{order_id}/messages", staff_token,
+                         {"body": "Deadline is tight, start today", "internal": True})
+        check("staff can post an internal note", status == 201, status)
+        status, staff_view = call("GET", f"/api/orders/{order_id}/messages", staff_token)
+        status2, customer_view = call("GET", f"/api/orders/{order_id}/messages", customer_token)
+        check("staff see internal notes", len(staff_view) == 2, staff_view)
+        check("customers don't see internal notes", len(customer_view) == 1, customer_view)
+        status, _ = call("POST", f"/api/orders/{order_id}/messages", customer_token, {"body": "   "})
+        check("empty messages are refused", status == 400, status)
+
+        # --- the rest of the lifecycle -----------------------------------------
+        for target in ("in_progress", "completed", "closed"):
+            status, data = call("POST", f"/api/orders/{order_id}/status", staff_token, {"status": target})
+            check(f"staff move the order to {target}", status == 200 and data["status"] == target, data)
+        status, data = call("POST", f"/api/orders/{order_id}/status", staff_token, {"status": "in_progress"})
+        check("a closed order is final", status == 400, status)
+
+        status, history = call("GET", f"/api/orders/{order_id}/history", customer_token)
+        check("the audit trail is complete", status == 200 and len(history) >= 6, len(history))
+
+        # --- refunds ------------------------------------------------------------
+        status, refund_order = call("POST", "/api/orders", staff_token, {
+            "service_type": "transport", "customer_id": 4,
+            "attributes": {"pickup": "Hotel", "dropoff": "Airport", "datetime": "2026-01-01 09:00",
+                           "vehicle_type": "Sedan"}})
+        check("staff can raise an order for a customer", status == 201, refund_order)
+        refund_id = refund_order["id"]
+        call("PATCH", f"/api/orders/{refund_id}", staff_token, {"total_amount": 1000})
+        status, data = call("POST", f"/api/orders/{refund_id}/payments", staff_token, {"amount": 1000, "method": "cash"})
+        check("staff record a payment", status == 201 and data["payment_status"] == "paid", data)
+        status, data = call("POST", f"/api/orders/{refund_id}/payments", staff_token, {"amount": -1000, "method": "refund"})
+        check("a full refund reads as refunded", status == 201 and data["payment_status"] == "refunded", data)
+        status, data = call("POST", f"/api/orders/{refund_id}/payments", customer_token, {"amount": 10})
+        check("customers can't record payments", status == 403, status)
+
+        # --- vendors -------------------------------------------------------------
+        status, data = call("GET", "/api/vendors", customer_token)
+        check("customers can't see vendors", status == 403, status)
+        status, vendor = call("POST", "/api/vendors", staff_token, {
+            "name": "Chao Phraya Cruises", "service_types": ["venue", "transport"],
+            "contact_email": "book@cruises.example"})
+        check("staff can add a vendor", status == 201 and vendor["service_types"] == ["venue", "transport"], vendor)
+        status, data = call("POST", "/api/vendors", staff_token, {"name": "No services", "service_types": []})
+        check("a vendor needs a service type", status == 400, status)
+        status, data = call("PATCH", f"/api/orders/{refund_id}", staff_token,
+                            {"vendor_id": vendor["id"], "vendor_cost": 600})
+        check("an order can be sourced to a vendor",
+              status == 200 and data["vendor"]["id"] == vendor["id"] and data["margin"] == 400, data)
+        status, data = call("PATCH", f"/api/orders/{refund_id}", staff_token, {"assigned_staff_id": 4})
+        check("orders can't be assigned to a customer", status == 400, status)
+        status, data = call("PATCH", f"/api/vendors/{vendor['id']}", staff_token, {"is_active": False})
+        check("a vendor can be retired", status == 200 and data["is_active"] is False, data)
+
+        # --- business billing -------------------------------------------------------
+        status, order = call("POST", "/api/orders", biz_user_token, {
+            "service_type": "hotel",
+            "attributes": {"check_in": date.today().isoformat(), "check_out": (date.today() + timedelta(days=2)).isoformat(),
+                           "room_type": "Standard", "guests": "1"}})
+        check("business users raise org orders", status == 201 and order["organization"]["name"] == "Globex Trading Co.", order)
+        biz_order_id = order["id"]
+        status, data = call("GET", f"/api/orders/{biz_order_id}", biz_admin_token)
+        check("the org admin sees a colleague's order", status == 200, status)
+        status, data = call("GET", f"/api/orders/{biz_order_id}", customer_token)
+        check("an outsider doesn't", status == 403, status)
+
+        status, data = call("POST", f"/api/orders/{biz_order_id}/pay", biz_admin_token, {"amount": 10})
+        check("invoice-billed orders refuse per-order payment", status == 400, data)
+
+        call("POST", f"/api/orders/{biz_order_id}/quote", staff_token, {"amount": 8000})
+        call("POST", f"/api/orders/{biz_order_id}/status", biz_admin_token, {"status": "confirmed"})
+        for target in ("in_progress", "completed"):
+            call("POST", f"/api/orders/{biz_order_id}/status", staff_token, {"status": target})
+
+        period_start = (date.today() - timedelta(days=1)).isoformat()
+        period_end = (date.today() + timedelta(days=1)).isoformat()
+        status, invoice = call("POST", "/api/organizations/1/invoices/generate", staff_token,
+                               {"period_start": period_start, "period_end": period_end})
+        check("an invoice bundles the period's delivered orders",
+              status == 201 and invoice["total_amount"] == 8000 and len(invoice["orders"]) == 1, invoice)
+        status, data = call("POST", "/api/organizations/1/invoices/generate", staff_token,
+                            {"period_start": period_start, "period_end": period_end})
+        check("orders are only invoiced once", status == 400, status)
+        status, data = call("POST", "/api/organizations/1/invoices/generate", biz_admin_token,
+                            {"period_start": period_start, "period_end": period_end})
+        check("customers can't generate invoices", status == 403, status)
+
+        status, data = call("GET", "/api/invoices", biz_admin_token)
+        check("the org admin sees their invoices", status == 200 and len(data) >= 1, data)
+        status, data = call("GET", "/api/invoices", customer_token)
+        check("individuals have no invoice view", status == 403, status)
+
+        status, data = call("POST", f"/api/invoices/{invoice['id']}/status", staff_token, {"status": "paid"})
+        check("settling an invoice marks it paid", status == 200 and data["status"] == "paid", data)
+        status, data = call("GET", f"/api/orders/{biz_order_id}", staff_token)
+        check("settling an invoice settles its orders", data["payment_status"] == "paid", data)
+
+        # --- notifications + stats -----------------------------------------------
+        status, data = call("GET", "/api/notifications", customer_token)
+        check("notifications are listed", status == 200 and len(data["items"]) > 0, data)
+        status, data = call("POST", "/api/notifications/read", customer_token, {})
+        check("notifications can be cleared", status == 200 and data["unread"] == 0, data)
+
+        status, data = call("GET", "/api/stats", admin_token)
+        check("stats add up", status == 200 and data["totals"]["orders"] > 0 and data["totals"]["revenue"] > 0, data)
+        status, _ = call("GET", "/api/stats", customer_token)
+        check("stats are staff-only", status == 403, status)
+
+        # --- pages ------------------------------------------------------------------
+        for path in PAGES:
+            res = client.get(path)
+            check(f"{path} renders", res.status_code == 200 and b"Order Portal" in res.data, res.status_code)
+        res = client.get("/api/nope")
+        check("unknown API paths return JSON", res.status_code == 404 and res.is_json, res.status_code)
+
+        # --- schema upgrade path --------------------------------------------------
+        legacy = workdir / "legacy.db"
+        conn = connect_db(legacy)
+        conn.executescript("""CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, password_salt TEXT NOT NULL,
+            role TEXT NOT NULL, org_id INTEGER, skills TEXT, created_at TEXT);""")
+        conn.commit()
+        ensure_schema(conn)
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+        check("an older database gains new columns", {"is_active", "last_login_at"} <= columns, columns)
+        tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        check("an older database gains new tables", {"vendors", "messages", "notifications"} <= tables, tables)
+        conn.close()
+
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print(f"\n{passed} checks passed, {len(failures)} failed")
+    for failure in failures:
+        print(f"  FAIL: {failure}")
+    return 1 if failures else 0
 
 
 # --------------------------------------------------------------------------
 # Entry point
 # --------------------------------------------------------------------------
 
+def parse_args(argv):
+    options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
+               "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv}
+    for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
+        if flag in argv:
+            index = argv.index(flag)
+            if index + 1 >= len(argv):
+                raise SystemExit(f"{flag} needs a value")
+            options[key] = cast(argv[index + 1])
+    return options
+
+
 if __name__ == "__main__":
-    init_db(reset="--reset" in sys.argv)
-    app.run(debug=True, port=5000)
+    opts = parse_args(sys.argv[1:])
+    if opts["selftest"]:
+        sys.exit(run_selftest())
+    init_db(reset=opts["reset"])
+    if JWT_SECRET_KEY == DEV_SECRET_KEY:
+        print("! Using the built-in development signing key — set PORTAL_SECRET_KEY before deploying.")
+    print(f"Order Portal on http://{opts['host']}:{opts['port']}  (database: {DB_PATH})")
+    app.run(debug=opts["debug"], host=opts["host"], port=opts["port"])
