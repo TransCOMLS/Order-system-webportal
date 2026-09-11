@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (243 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (256 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -84,7 +84,12 @@ monthly invoicing (and sets the payment terms) once it's approved.
   settles its orders, so an order's payment state never disagrees with the
   invoice it was billed on.
 - **Vendors.** Hotel/venue/transport orders carry a supplier and a cost, which
-  gives staff a per-order margin and a revenue dashboard that nets it off.
+  gives staff a per-order margin and a revenue dashboard that nets it off. One
+  click composes the booking request — dates, rooms and who is in them —
+  emails it to the supplier and keeps a copy on the order's timeline.
+- **Find anyone fast.** The staff queue searches travellers' names, passport
+  numbers and flight numbers as well as customers and order details, so the
+  person who just phoned can be found from what they tell you.
 - **A roster per order.** Who is travelling, with passport, nationality,
   dietary and medical notes, emergency contact, and their arrival and
   departure flights. Paste twenty names in at once, then fill in the details.
@@ -123,6 +128,9 @@ monthly invoicing (and sets the payment terms) once it's approved.
   transport runs with their route, sessions starting and ending, every
   arrival and departure with flight number and time — grouped by day and
   printable.
+- **Exports for the back office.** Rooming lists and movements per order, and
+  every payment with the rate it went through at and the receipt it was issued
+  under, all as CSV.
 - **Staff queue** with search, filters, sorting and pagination, plus a
   dashboard: open work, what's due, revenue, margin, outstanding money, team
   load and what needs attention.
@@ -231,7 +239,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 243 checks: signup for both account types (and that signup
+database and runs 256 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

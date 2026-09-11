@@ -952,6 +952,10 @@ def approx_thb(amount, currency, fx=None):
     return convert_amount(amount, fx["rate"])
 
 
+def fieldLabel_py(name):
+    return str(name or "").replace("_", " ").capitalize()
+
+
 def service_label(service_type):
     spec = SERVICE_TYPES.get(service_type)
     return spec["label"] if spec else str(service_type).replace("_", " ").title()
@@ -2494,8 +2498,11 @@ def list_orders():
             clauses.append("o.id = ?"); params.append(int(number))
         else:
             like = f"%{search}%"
-            clauses.append("(u.name LIKE ? OR u.email LIKE ? OR org.name LIKE ? OR d.attributes LIKE ?)")
-            params.extend([like, like, like, like])
+            clauses.append("""(u.name LIKE ? OR u.email LIKE ? OR org.name LIKE ? OR d.attributes LIKE ?
+                               OR EXISTS (SELECT 1 FROM participants pt WHERE pt.order_id = o.id
+                                          AND (pt.full_name LIKE ? OR pt.passport_no LIKE ?
+                                               OR pt.arrival_flight LIKE ? OR pt.departure_flight LIKE ?)))""")
+            params.extend([like] * 8)
 
     joins = ("FROM orders o JOIN users u ON u.id = o.customer_id "
              "LEFT JOIN organizations org ON org.id = o.org_id "
@@ -2872,6 +2879,36 @@ def rooming_csv(order_id):
                         f"order-{order_id}-rooming.csv")
 
 
+@app.get("/api/payments.csv")
+@require_auth
+@require_role(*STAFF_ROLES)
+def payments_csv():
+    """Every settled payment for the bookkeeper, with the rate each went
+    through at and the receipt it was issued under."""
+    conn = db()
+    start = clean_text(request.args.get("from"), max_length=10) or "0000-01-01"
+    end = clean_text(request.args.get("to"), max_length=10) or "9999-12-31"
+    rows = conn.execute(
+        """SELECT p.*, u.name AS recorded_by_name, v.name AS verified_by_name, o.org_id,
+                  c.name AS customer_name, org.name AS org_name
+           FROM payments p JOIN orders o ON o.id = p.order_id
+           JOIN users c ON c.id = o.customer_id
+           LEFT JOIN organizations org ON org.id = o.org_id
+           LEFT JOIN users u ON u.id = p.recorded_by
+           LEFT JOIN users v ON v.id = p.verified_by
+           WHERE date(p.paid_at) BETWEEN date(?) AND date(?)
+           ORDER BY p.paid_at, p.id""", (start, end)).fetchall()
+    return csv_response(
+        [[r["paid_at"], r["receipt_no"] or "", r["order_id"], r["org_name"] or r["customer_name"],
+          r["method"], r["status"], r["source"], f"{r['amount']:.2f}", r["currency"],
+          f"{r['fx_amount']:.2f}" if r["fx_amount"] else "", r["fx_currency"] or "",
+          f"{r['fx_rate']:.6f}" if r["fx_rate"] else "", r["fx_source"] or "",
+          r["reference"] or "", r["verified_by_name"] or "", r["verified_at"] or ""] for r in rows],
+        ["Paid at", "Receipt", "Order", "Customer", "Method", "Status", "Source", "Amount", "Currency",
+         "Converted", "Converted currency", "Rate", "Rate source", "Reference", "Verified by", "Verified at"],
+        f"payments-{start}-to-{end}.csv")
+
+
 @app.get("/api/orders/<int:order_id>/movements.csv")
 @require_auth
 def movements_csv(order_id):
@@ -3102,6 +3139,7 @@ def quote_order(order_id):
     )
     refresh_payment_status(conn, order_id, amount)
     log_event(conn, order_id, "quoted", user["sub"], note or f"Quoted at {fmt_money(amount, row['currency'])}")
+    audit(conn, "order.quoted", "order", order_id, fmt_money(amount, row["currency"]))
     notify(conn, order_customer_ids(conn, row), "quote",
            f"Order #{order_id} has been quoted at {fmt_money(amount, row['currency'])} — accept it to get started.",
            order_id, exclude=user["sub"])
@@ -3132,6 +3170,8 @@ def change_status(order_id):
 
     conn.execute("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?", (new_status, order_id))
     log_event(conn, order_id, new_status, user["sub"], note)
+    audit(conn, f"order.{new_status}", "order", order_id,
+          f"{row['status']} -> {new_status}" + (f" ({note})" if note else ""))
 
     label = new_status.replace("_", " ")
     if is_staff(user):
@@ -4265,6 +4305,91 @@ def order_events(conn, order_row, customer_name, org_name=None):
     return events
 
 
+@app.get("/api/orders/<int:order_id>/schedule")
+@require_auth
+def order_schedule(order_id):
+    """The customer's own itinerary: their order, day by day."""
+    conn = db()
+    row = load_visible_order(conn, order_id, g.current_user)
+    customer = conn.execute("SELECT name FROM users WHERE id = ?", (row["customer_id"],)).fetchone()
+    events = order_events(conn, row, customer["name"] if customer else "")
+    events.sort(key=lambda e: (e["date"], e["time"] or "", e["title"]))
+    by_date = {}
+    for event in events:
+        by_date.setdefault(event["date"], []).append(event)
+    return jsonify({"dates": [{"date": d, "events": by_date[d]} for d in sorted(by_date)]})
+
+
+@app.post("/api/orders/<int:order_id>/vendor-request")
+@require_auth
+@require_role(*STAFF_ROLES)
+def vendor_request(order_id):
+    """Compose the booking request for the supplier: dates, rooms, and who is
+    in them. Queued to the vendor by email when mail is configured, and always
+    returned as text so it can be copied into whatever the vendor prefers.
+    """
+    data = body()
+    user = g.current_user
+    conn = db()
+    row = load_order(conn, order_id)
+    vendor = conn.execute("SELECT * FROM vendors WHERE id = ?", (row["vendor_id"],)).fetchone() \
+        if row["vendor_id"] else None
+    if not vendor:
+        raise ApiError("Put a vendor on this order first")
+
+    items = load_order_items(conn, order_id)
+    people = load_participants(conn, order_id)
+    plan = rooming_plan(conn, order_id, items, people)
+    customer = conn.execute("SELECT name FROM users WHERE id = ?", (row["customer_id"],)).fetchone()
+    org = conn.execute("SELECT name FROM organizations WHERE id = ?", (row["org_id"],)).fetchone() \
+        if row["org_id"] else None
+
+    lines = [f"Booking request from {COMPANY['name']} — our reference {payment_reference(order_id)}", ""]
+    lines.append(f"Group: {org['name'] if org else (customer['name'] if customer else '')}")
+    attributes = json.loads(conn.execute(
+        "SELECT attributes FROM order_details WHERE order_id = ?", (order_id,)).fetchone()["attributes"] or "{}")
+    if attributes.get("group_name"):
+        lines.append(f"Party: {attributes['group_name']}")
+    lines.append("")
+    for item in items:
+        detail = " · ".join(f"{fieldLabel_py(k)}: {v}" for k, v in item["details"].items())
+        lines.append(f"{item['code'] or ''} {item['description']}".strip())
+        lines.append(f"  {item['calculation'].split(' x ', 1)[-1] if ' x ' in item['calculation'] else ''}".rstrip())
+        if detail:
+            lines.append(f"  {detail}")
+    lines.append("")
+    for line in plan:
+        if not any(unit["people"] for unit in line["units"]):
+            continue
+        lines.append(f"{line['code'] or ''} {line['description']}".strip())
+        for unit in line["units"]:
+            if unit["people"]:
+                names = ", ".join(f"{p['full_name']}" + (f" ({p['passport_no']})" if p["passport_no"] else "")
+                                  for p in unit["people"])
+                lines.append(f"  {unit['label']}: {names}")
+        lines.append("")
+    note = clean_text(data.get("note"), max_length=500)
+    if note:
+        lines += [note, ""]
+    lines += [f"Please confirm by reply.", "",
+              f"{user['name']} — {COMPANY['name']}", f"{COMPANY['email']} · {COMPANY['phone']}"]
+    text = "\n".join(lines)
+
+    subject = f"Booking request {payment_reference(order_id)} — {COMPANY['name']}"
+    queued = None
+    if vendor["contact_email"]:
+        queued = queue_email(conn, vendor["contact_email"], subject, text,
+                             to_name=vendor["contact_name"], order_id=order_id, kind="vendor_request")
+    log_event(conn, order_id, row["status"], user["sub"],
+              f"Booking request sent to {vendor['name']}" if queued else
+              f"Booking request prepared for {vendor['name']}", event="note")
+    audit(conn, "vendor.request", "order", order_id, vendor["name"])
+    conn.commit()
+    return jsonify({"vendor": {"id": vendor["id"], "name": vendor["name"], "email": vendor["contact_email"]},
+                    "subject": subject, "text": text, "queued": bool(queued),
+                    "email_configured": email_enabled()})
+
+
 @app.get("/api/operations")
 @require_auth
 @require_role(*STAFF_ROLES)
@@ -4625,6 +4750,10 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
   table.data th, table.data td { padding: 4px 6px; }
 }
 @media (max-width: 760px) {
+  /* Wide tables scroll inside their card rather than pushing the page sideways */
+  .card, .subcard { overflow-x: auto; }
+  table.data { min-width: 520px; }
+  input, select, textarea { max-width: 100%; }
   .page { padding: 20px 16px 64px; }
   .topbar { padding: 12px 16px; }
   .order-row { grid-template-columns: 1fr auto !important; gap: 8px; }
@@ -5375,7 +5504,7 @@ STAFF_TEMPLATE = r'''<!doctype html>
       <button data-filter="to_check">Payments to check</button>
     </div>
     <div class="toolbar">
-      <input class="grow" id="search" type="search" placeholder="Search customer, organisation, order details or #id" />
+      <input class="grow" id="search" type="search" placeholder="Search customer, traveller, passport, flight, order details or #id" />
       <select id="service-filter"><option value="">All services</option></select>
       <select id="status-filter">
         <option value="">Any status</option>
@@ -5551,14 +5680,15 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
           <div class="stat"><div class="stat-label">Open orders</div><div class="stat-value">${t.open}</div>
             <div class="stat-note">${t.unassigned} unassigned</div></div>
           <div class="stat"><div class="stat-label">Due this week</div><div class="stat-value">${t.due_soon}</div>
-            <div class="stat-note">${t.overdue} past due</div></div>
+            <div class="stat-note">${t.overdue} past due · <a href="/today.html">day sheet</a></div></div>
           <div class="stat"><div class="stat-label">Delivered revenue</div><div class="stat-value">${formatMoney(t.revenue)}</div>
             <div class="stat-note">completed &amp; closed orders</div></div>
           <div class="stat"><div class="stat-label">Margin after vendors</div><div class="stat-value">${formatMoney(t.margin)}</div>
             <div class="stat-note">${formatMoney(t.vendor_cost)} vendor cost</div></div>
           <div class="stat"><div class="stat-label">Payments to check</div><div class="stat-value">${t.payments_to_check}</div>
             <div class="stat-note">${t.payments_to_check ? `<a href="/staff.html?awaiting_payment_check=1">declared, not yet matched</a>` : "nothing waiting"}</div></div>
-          <div class="stat"><div class="stat-label">Collected</div><div class="stat-value">${formatMoney(t.collected)}</div>
+          <div class="stat"><div class="stat-label">Collected</div>
+            <div class="stat-value"><a href="/api/payments.csv" style="color:inherit;" title="Export every payment as CSV">${formatMoney(t.collected)}</a></div>
             <div class="stat-note">${data.ledger && data.ledger.intact
               ? `ledger intact · ${data.ledger.checked} payment(s)`
               : `<span style="color:var(--danger)">ledger broken: ${(data.ledger && data.ledger.broken || []).join(", ")}</span>`}</div></div>
@@ -5622,6 +5752,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
         <button data-pane="roster" class="active">Roster</button>
         <button data-pane="rooming">Rooming &amp; vehicles</button>
         <button data-pane="movements">Arrivals &amp; departures</button>
+        <button data-pane="schedule">Schedule</button>
       </div>
 
       <div id="pane-roster">
@@ -5657,6 +5788,10 @@ ORDER_TEMPLATE = r'''<!doctype html>
 
       <div id="pane-movements" style="display:none;">
         <div id="movements-list"></div>
+      </div>
+
+      <div id="pane-schedule" style="display:none;">
+        <div id="schedule-list"></div>
       </div>
 
       <div class="actions" id="people-exports" style="display:none;">
@@ -5695,8 +5830,17 @@ ORDER_TEMPLATE = r'''<!doctype html>
           <div><label for="po-number">PO number</label><input id="po-number" type="text" /></div>
           <div><label for="due-at">Due date</label><input id="due-at" type="date" /></div>
         </div>
-        <div class="actions"><button class="small" id="save-assignment-btn">Save</button><span class="muted" id="margin-hint"></span></div>
+        <div class="actions"><button class="small" id="save-assignment-btn">Save</button>
+          <button class="small" id="vendor-request-btn">Booking request to vendor</button>
+          <span class="muted" id="margin-hint"></span></div>
         <div id="assignment-error" class="field-error" style="display:none"></div>
+        <div class="subcard" id="vendor-request-box" style="display:none;">
+          <h3 id="vendor-request-title">Booking request</h3>
+          <textarea id="vendor-request-text" rows="12" style="font-family:ui-monospace,Menlo,monospace;font-size:13px;"></textarea>
+          <div class="actions"><button class="small" id="copy-vendor-request">Copy</button>
+            <button class="small" id="close-vendor-request">Close</button>
+            <span class="muted" id="vendor-request-note"></span></div>
+        </div>
       </div>
 
       <div class="subcard">
@@ -6131,11 +6275,25 @@ ORDER_TEMPLATE = r'''<!doctype html>
       const relevant = people.items.length > 0 || people.rooming.length > 0;
       show("people-card", relevant);
       if (!relevant) return;
-      renderRoster(); renderRooming(); renderMovements();
+      renderRoster(); renderRooming(); renderMovements(); loadSchedule();
       show("people-exports", isStaff(currentUser));
       $("rooming-csv").href = `/api/orders/${orderId}/rooming.csv`;
       $("movements-csv").href = `/api/orders/${orderId}/movements.csv`;
       $("sheet-link").href = `/sheet.html?id=${orderId}`;
+    }
+
+    async function loadSchedule() {
+      const data = await api(`/api/orders/${orderId}/schedule`);
+      if (!data) return;
+      $("schedule-list").innerHTML = data.dates.length === 0
+        ? `<div class="muted">Nothing dated on this order yet.</div>`
+        : data.dates.map((day) => `
+            <h3 class="section-title">${formatDate(day.date)}</h3>
+            <table class="data"><tbody>${day.events.map((event) => `<tr>
+              <td class="nowrap muted">${esc(event.time || "—")}</td>
+              <td><strong>${esc(event.title)}</strong>
+                ${event.detail ? `<div class="muted">${esc(event.detail)}</div>` : ""}</td>
+            </tr>`).join("")}</tbody></table>`).join("");
     }
 
     function editPerson(id) { openPersonEditor(people.items.find((p) => p.id === id)); }
@@ -6190,7 +6348,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       btn.addEventListener("click", () => {
         document.querySelectorAll("#people-tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["roster", "rooming", "movements"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+          ["roster", "rooming", "movements", "schedule"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
       });
     });
 
@@ -6330,6 +6488,24 @@ ORDER_TEMPLATE = r'''<!doctype html>
         due_at: $("due-at").value }) });
       renderOrder(updated); await Promise.all([loadStaffList(), loadHistory()]);
     }));
+
+    $("vendor-request-btn").addEventListener("click", () => guard("assignment-error", async () => {
+      const result = await api(`/api/orders/${orderId}/vendor-request`, { method: "POST", body: JSON.stringify({}) });
+      $("vendor-request-title").textContent = `Booking request to ${result.vendor.name}`;
+      $("vendor-request-text").value = result.text;
+      $("vendor-request-note").textContent = result.queued
+        ? `Emailed to ${result.vendor.email}.`
+        : (result.email_configured ? "No email address on that vendor — copy it instead."
+                                   : "Email isn't configured, so copy this and send it yourself.");
+      show("vendor-request-box", true);
+      await loadHistory();
+    }));
+    $("copy-vendor-request").addEventListener("click", () => {
+      const box = $("vendor-request-text");
+      box.select();
+      navigator.clipboard.writeText(box.value).catch(() => document.execCommand("copy"));
+    });
+    $("close-vendor-request").addEventListener("click", () => show("vendor-request-box", false));
 
     $("update-status-btn").addEventListener("click", () => guard("status-error", async () => {
       const updated = await api(`/api/orders/${orderId}/status`, { method: "POST", body: JSON.stringify({
@@ -8217,12 +8393,57 @@ def run_selftest():
         check("and the block lifts", status == 200, status)
 
         # --- the audit trail ----------------------------------------------------------
-        status, data = call("GET", "/api/audit", staff_token)
+        status, data = call("GET", "/api/audit?entity=payment&limit=100", staff_token)
+        payment_actions = {row["action"] for row in data["items"]}
+        check("every payment decision is audited",
+              {"payment.verified", "payment.rejected"} <= payment_actions, sorted(payment_actions))
+        status, data = call("GET", "/api/audit?limit=100", staff_token)
         actions = {row["action"] for row in data["items"]}
-        check("payments, accounts and prices are all audited",
-              {"payment.verified", "payment.rejected", "account.created"} <= actions, sorted(actions))
+        check("so are accounts, prices and the lifecycle",
+              {"account.created", "catalogue.repriced", "order.quoted"} <= actions, sorted(actions))
         status, _ = call("GET", "/api/audit", customer_token)
         check("customers can't read the audit trail", status == 403, status)
+
+        # --- finding the person who just phoned ---------------------------------------
+        status, data = call("GET", "/api/orders?q=Whitfield", staff_token)
+        check("the queue finds an order by a traveller's name",
+              status == 200 and any(o["id"] == 8 for o in data["items"]), data.get("total"))
+        status, data = call("GET", "/api/orders?q=EK384", staff_token)
+        check("and by flight number", status == 200 and any(o["id"] == 8 for o in data["items"]), data.get("total"))
+        status, data = call("GET", "/api/orders?q=GB9081726", staff_token)
+        check("and by passport", status == 200 and any(o["id"] == 8 for o in data["items"]), data.get("total"))
+
+        response = client.get("/api/payments.csv", headers={"Authorization": f"Bearer {admin_token}"})
+        csv_text = response.get_data(as_text=True)
+        check("payments export for the bookkeeper",
+              response.status_code == 200 and csv_text.startswith("Paid at,Receipt,Order")
+              and "RCT-" in csv_text, csv_text[:80])
+        response = client.get("/api/payments.csv", headers={"Authorization": f"Bearer {customer_token}"})
+        check("customers can't export the ledger", response.status_code == 403, response.status_code)
+
+        # --- the customer's own itinerary, and the vendor's booking request ---------
+        status, schedule = call("GET", "/api/orders/8/schedule", biz_admin_token)
+        check("a customer can see their own itinerary",
+              status == 200 and len(schedule["dates"]) >= 2, len(schedule.get("dates", [])))
+        check("with the check-in on it",
+              any("Check in" in e["title"] for day in schedule["dates"] for e in day["events"]), schedule["dates"][:1])
+        status, _ = call("GET", "/api/orders/8/schedule", customer_token)
+        check("but not someone else's", status == 403, status)
+
+        status, data = call("POST", "/api/orders/8/vendor-request", staff_token, {})
+        check("an order without a vendor says so first", status == 400, data)
+        status, vendor_row = call("GET", "/api/vendors", staff_token)
+        hotel_vendor = [v for v in vendor_row if "Riverside" in v["name"]][0]
+        call("PATCH", "/api/orders/8", staff_token, {"vendor_id": hotel_vendor["id"]})
+        status, request_data = call("POST", "/api/orders/8/vendor-request", staff_token,
+                                    {"note": "Please hold two adjoining rooms if you can."})
+        check("the booking request goes out with the rooming list",
+              status == 200 and "Anucha Siriwan" in request_data["text"] and "Room 1" in request_data["text"],
+              request_data["text"][:200])
+        check("it carries our reference and the note",
+              "TCL-00008" in request_data["text"] and "adjoining" in request_data["text"], request_data["text"][-200:])
+        status, _ = call("POST", "/api/orders/8/vendor-request", customer_token, {})
+        check("customers can't send booking requests", status == 403, status)
 
         # --- the day sheet -----------------------------------------------------------
         status, ops = call("GET", "/api/operations?from=2026-10-01&days=7", staff_token)
