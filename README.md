@@ -14,7 +14,7 @@ and money follows either a pay-now or bill-monthly path.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (264 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (318 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -48,6 +48,37 @@ administrator can reach.
 
 An organisation starts on **prepaid** terms; an administrator switches it to
 monthly invoicing (and sets the payment terms) once it's approved.
+
+## Competitions
+
+Training camps are ordinary orders. A sanctioned competition is switched on
+separately and carries what a sanctioned event needs:
+
+- **The regulation is the source of truth.** Staff upload the rules document,
+  then set the event programme, the prices the regulation fixes, and the
+  accreditation categories. No team can be invited until all of that is on
+  file — the readiness list on the competition page says exactly what's
+  missing.
+- **The programme comes ready-made.** One click copies the standard World
+  Aquatics programme for any of the six disciplines — swimming, open water,
+  diving, artistic swimming, water polo and masters — including relays with
+  their swimmer counts and the current artistic events (solo/duet/team
+  technical, free and acrobatic). Age groups can be applied across it, and
+  entry fees set per discipline in bulk. Then edit it: age-group meets and
+  invitationals all differ.
+- **Each federation gets its own reference code.** Issuing it emails the team
+  a link that opens their own registration; the code works once.
+- **Teams register themselves.** Athletes and officials by accreditation
+  category (pasted in as a list, then filled out), accreditation photos and
+  passport copies, dates of birth, arrival and departure flights, entries —
+  an athlete can be in as many events as the programme allows, with seed
+  times normalised the way Lenex writes them. A live checklist shows both
+  sides what is still outstanding, and submitting hands it to the organisers,
+  who approve it or send it back with a reason.
+- **The team's booking and their entries are one engagement.** Redeeming the
+  code opens a booking order, so rooming, transport, invoicing and payment all
+  work exactly as they do for a camp — and entry fees land on that order when
+  the registration is submitted.
 
 ## What it does
 
@@ -153,6 +184,9 @@ frontend and test suite in one file, in that order. The sections are:
 | Exchange rates | fetching, caching, the daily updater, conversion |
 | Money you can check | receipts, the payment hash chain, the audit trail, login throttling |
 | People on an order | the roster, rooming and vehicle plans, flight movements |
+| Aquatic sport | the six disciplines, the standard programmes, accreditation categories and access zones |
+| Competitions | events, regulation, prices, invitation codes |
+| Delegations | a team's registration: people, entries, submission and review |
 | API routes | `/api/*` — auth, team, orders, order items, catalogue, messages, payments, vendors, invoices, notifications, stats |
 | Frontend | CSS, shared JS (including the shared line editor), and the ten pages, served as strings |
 | Self-test | `--selftest`, the end-to-end suite |
@@ -169,7 +203,10 @@ Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
 `/catalogue.html` (price list), `/team.html` (accounts), `/account.html`,
 `/verify.html` (public receipt check), `/sheet.html` (printable operations
-sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day sheet).
+sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day
+sheet), `/competitions.html` and `/competition.html` (competition setup),
+`/join.html` and `/team.html` (a federation's own registration),
+`/accounts.html` (user accounts).
 
 ### Currency and exchange rates
 
@@ -245,7 +282,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 264 checks: signup for both account types (and that signup
+database and runs 318 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

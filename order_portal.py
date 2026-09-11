@@ -193,8 +193,139 @@ CREATE TABLE IF NOT EXISTS orders (
     po_number          TEXT,
     due_at             TEXT,
     invoice_id         INTEGER REFERENCES invoices(id),
+    competition_id     INTEGER REFERENCES competitions(id),
+    delegation_id      INTEGER REFERENCES delegations(id),
     created_at         TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS competitions (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL,
+    short_name        TEXT,
+    sanctioning_body  TEXT,
+    organiser         TEXT,
+    venue             TEXT,
+    city              TEXT,
+    country           TEXT DEFAULT 'Thailand',
+    start_date        TEXT,
+    end_date          TEXT,
+    entry_opens       TEXT,
+    entry_deadline    TEXT,
+    course            TEXT DEFAULT 'LCM',
+    currency          TEXT NOT NULL DEFAULT 'USD',
+    status            TEXT NOT NULL DEFAULT 'draft'
+                      CHECK (status IN ('draft','open','entries_closed','running','complete','cancelled')),
+    contact_email     TEXT,
+    notes             TEXT,
+    created_by        INTEGER REFERENCES users(id),
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS competition_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT NOT NULL,
+    code           TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    gender         TEXT NOT NULL DEFAULT 'X' CHECK (gender IN ('M','F','X')),
+    distance       INTEGER,
+    stroke         TEXT,
+    relay_count    INTEGER NOT NULL DEFAULT 1,
+    course         TEXT,
+    age_group      TEXT,
+    round          TEXT,
+    session_date   TEXT,
+    session_no     INTEGER,
+    max_per_team   INTEGER,
+    entry_fee      REAL NOT NULL DEFAULT 0,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS competition_rates (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    code           TEXT NOT NULL,
+    category       TEXT NOT NULL DEFAULT 'other',
+    description    TEXT NOT NULL,
+    unit_price     REAL NOT NULL DEFAULT 0,
+    currency       TEXT NOT NULL DEFAULT 'USD',
+    pricing_unit   TEXT NOT NULL DEFAULT 'per_unit',
+    unit_capacity  INTEGER,
+    notes          TEXT,
+    mandatory      INTEGER NOT NULL DEFAULT 0,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS competition_designations (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    code           TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    colour         TEXT,
+    zones          TEXT NOT NULL DEFAULT '[]',
+    privileges     TEXT NOT NULL DEFAULT '[]',
+    max_per_team   INTEGER,
+    counts_as      TEXT NOT NULL DEFAULT 'official' CHECK (counts_as IN ('athlete','official','guest')),
+    sort_order     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS competition_invitations (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    code           TEXT NOT NULL UNIQUE,
+    team_name      TEXT NOT NULL,
+    country        TEXT,
+    noc_code       TEXT,
+    contact_name   TEXT,
+    contact_email  TEXT,
+    max_athletes   INTEGER,
+    max_officials  INTEGER,
+    notes          TEXT,
+    status         TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued','redeemed','revoked')),
+    issued_by      INTEGER REFERENCES users(id),
+    issued_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    redeemed_by    INTEGER REFERENCES users(id),
+    redeemed_at    TEXT,
+    delegation_id  INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS delegations (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id   INTEGER NOT NULL REFERENCES competitions(id),
+    invitation_id    INTEGER REFERENCES competition_invitations(id),
+    org_id           INTEGER REFERENCES organizations(id),
+    order_id         INTEGER REFERENCES orders(id),
+    name             TEXT NOT NULL,
+    country          TEXT,
+    noc_code         TEXT,
+    contact_user_id  INTEGER REFERENCES users(id),
+    head_of_delegation TEXT,
+    status           TEXT NOT NULL DEFAULT 'registering'
+                     CHECK (status IN ('registering','submitted','approved','changes_requested','withdrawn')),
+    submitted_at     TEXT,
+    approved_at      TEXT,
+    approved_by      INTEGER REFERENCES users(id),
+    review_note      TEXT,
+    notes            TEXT,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS athlete_entries (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    delegation_id        INTEGER NOT NULL REFERENCES delegations(id),
+    participant_id       INTEGER NOT NULL REFERENCES participants(id),
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    entry_time           TEXT,
+    entry_course         TEXT,
+    entry_note           TEXT,
+    status               TEXT NOT NULL DEFAULT 'entered'
+                         CHECK (status IN ('entered','accepted','withdrawn','rejected')),
+    created_at           TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (participant_id, competition_event_id)
 );
 
 CREATE TABLE IF NOT EXISTS catalogue_items (
@@ -221,6 +352,7 @@ CREATE TABLE IF NOT EXISTS order_items (
     pricing_unit       TEXT NOT NULL,
     unit_price         REAL NOT NULL,
     currency           TEXT NOT NULL DEFAULT 'USD',
+    competition_rate_id INTEGER REFERENCES competition_rates(id),
     quantities         TEXT NOT NULL DEFAULT '{}',
     details            TEXT NOT NULL DEFAULT '{}',
     line_total         REAL NOT NULL DEFAULT 0,
@@ -232,10 +364,18 @@ CREATE TABLE IF NOT EXISTS order_items (
 CREATE TABLE IF NOT EXISTS participants (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id          INTEGER NOT NULL REFERENCES orders(id),
+    delegation_id     INTEGER REFERENCES delegations(id),
+    designation_code  TEXT,
     full_name         TEXT NOT NULL,
     passport_no       TEXT,
     nationality       TEXT,
     date_of_birth     TEXT,
+    gender            TEXT,
+    world_aquatics_id TEXT,
+    federation_role   TEXT,
+    photo_attachment_id    INTEGER REFERENCES attachments(id),
+    passport_attachment_id INTEGER REFERENCES attachments(id),
+    accreditation_no  TEXT,
     phone             TEXT,
     email             TEXT,
     dietary           TEXT,
@@ -336,6 +476,7 @@ CREATE TABLE IF NOT EXISTS attachments (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     order_id      INTEGER REFERENCES orders(id),
     payment_id    INTEGER REFERENCES payments(id),
+    competition_id INTEGER REFERENCES competitions(id),
     kind          TEXT NOT NULL DEFAULT 'document',
     filename      TEXT NOT NULL,
     content_type  TEXT NOT NULL,
@@ -386,6 +527,12 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 # column additions and table rebuilds below — an index on a column an older
 # database hasn't gained yet would fail on startup.
 SCHEMA_INDEXES_SQL = """
+CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competition_id);
+CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
+CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code);
+CREATE INDEX IF NOT EXISTS idx_delegations_competition ON delegations(competition_id);
+CREATE INDEX IF NOT EXISTS idx_entries_delegation ON athlete_entries(delegation_id);
+CREATE INDEX IF NOT EXISTS idx_entries_event ON athlete_entries(competition_event_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -463,6 +610,24 @@ COLUMN_ADDITIONS = {
     "order_items": [
         ("vendor_id", "INTEGER REFERENCES vendors(id)"),
         ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
+        ("competition_rate_id", "INTEGER REFERENCES competition_rates(id)"),
+    ],
+    "orders": [
+        ("competition_id", "INTEGER REFERENCES competitions(id)"),
+        ("delegation_id", "INTEGER REFERENCES delegations(id)"),
+    ],
+    "attachments": [
+        ("competition_id", "INTEGER REFERENCES competitions(id)"),
+    ],
+    "participants": [
+        ("delegation_id", "INTEGER REFERENCES delegations(id)"),
+        ("designation_code", "TEXT"),
+        ("gender", "TEXT"),
+        ("photo_attachment_id", "INTEGER REFERENCES attachments(id)"),
+        ("passport_attachment_id", "INTEGER REFERENCES attachments(id)"),
+        ("world_aquatics_id", "TEXT"),
+        ("federation_role", "TEXT"),
+        ("accreditation_no", "TEXT"),
     ],
 }
 
@@ -790,6 +955,159 @@ def line_calculation(item):
     for dim in PRICING_UNITS[item["pricing_unit"]]["dimensions"]:
         parts.append(f"{item['quantities'][dim['key']]} {dim['label'].lower()}")
     return " x ".join(parts)
+
+
+# --------------------------------------------------------------------------
+# Aquatic sport — the competition side
+#
+# Six disciplines under World Aquatics rules, run here under Thailand Aquatics
+# Sports Association. The standard programme below is a starting point that
+# staff copy into a competition and then edit: age-group meets, invitationals
+# and championships all run different event lists.
+# --------------------------------------------------------------------------
+
+DISCIPLINES = {
+    "swimming": {"label": "Swimming", "courses": ["LCM", "SCM"], "timed": True,
+                 "scoring": "Hy-Tek Meet Manager / Lenex"},
+    "open_water": {"label": "Open water swimming", "courses": ["OPEN"], "timed": True,
+                   "scoring": "Hy-Tek Meet Manager / Lenex"},
+    "diving": {"label": "Diving", "courses": [], "timed": False, "scoring": "DiveRecorder"},
+    "artistic": {"label": "Artistic swimming", "courses": [], "timed": False, "scoring": "ISS"},
+    "water_polo": {"label": "Water polo", "courses": [], "timed": False, "scoring": "Manual"},
+    "masters": {"label": "Masters swimming", "courses": ["LCM", "SCM"], "timed": True,
+                "scoring": "Hy-Tek Meet Manager / Lenex"},
+}
+
+STROKES = {"FREE": "Freestyle", "BACK": "Backstroke", "BREAST": "Breaststroke", "FLY": "Butterfly",
+           "MEDLEY": "Individual medley", "IMRELAY": "Medley relay"}
+
+# Masters swim in five-year bands; relays are banded on the sum of the ages.
+MASTERS_AGE_GROUPS = ["25-29", "30-34", "35-39", "40-44", "45-49", "50-54", "55-59", "60-64",
+                      "65-69", "70-74", "75-79", "80-84", "85-89", "90-94", "95-99", "100+"]
+
+_SWIM_INDIVIDUAL = [
+    (50, "FREE"), (100, "FREE"), (200, "FREE"), (400, "FREE"), (800, "FREE"), (1500, "FREE"),
+    (50, "BACK"), (100, "BACK"), (200, "BACK"),
+    (50, "BREAST"), (100, "BREAST"), (200, "BREAST"),
+    (50, "FLY"), (100, "FLY"), (200, "FLY"),
+    (200, "MEDLEY"), (400, "MEDLEY"),
+]
+_SWIM_RELAYS = [
+    (4, 100, "FREE", ("M", "F", "X")),
+    (4, 200, "FREE", ("M", "F")),
+    (4, 100, "IMRELAY", ("M", "F", "X")),
+]
+
+GENDER_LABELS = {"M": "Men", "F": "Women", "X": "Mixed"}
+
+
+def _swimming_programme(discipline="swimming"):
+    events = []
+    for gender in ("M", "F"):
+        for distance, stroke in _SWIM_INDIVIDUAL:
+            events.append({
+                "discipline": discipline, "gender": gender, "distance": distance, "stroke": stroke,
+                "relay_count": 1,
+                "code": f"{'MA' if discipline == 'masters' else 'SW'}-{distance}{stroke[:2]}-{gender}",
+                "name": f"{GENDER_LABELS[gender]} {distance}m {STROKES[stroke]}",
+            })
+    for count, distance, stroke, genders in _SWIM_RELAYS:
+        for gender in genders:
+            events.append({
+                "discipline": discipline, "gender": gender, "distance": distance, "stroke": stroke,
+                "relay_count": count,
+                "code": f"{'MA' if discipline == 'masters' else 'SW'}-{count}X{distance}{stroke[:2]}-{gender}",
+                "name": f"{GENDER_LABELS[gender]} {count}x{distance}m "
+                        f"{'medley relay' if stroke == 'IMRELAY' else 'freestyle relay'}",
+            })
+    return events
+
+
+STANDARD_PROGRAMME = {
+    "swimming": _swimming_programme(),
+    "masters": _swimming_programme("masters"),
+    "open_water": [
+        {"discipline": "open_water", "gender": g, "distance": d, "stroke": "FREE", "relay_count": 1,
+         "code": f"OW-{d}-{g}", "name": f"{GENDER_LABELS[g]} {d / 1000:g}km"}
+        for g in ("M", "F") for d in (3000, 5000, 10000)
+    ] + [{"discipline": "open_water", "gender": "X", "distance": 1500, "stroke": "FREE", "relay_count": 4,
+          "code": "OW-4X1500-X", "name": "Mixed 4x1500m relay"}],
+    "diving": [
+        {"discipline": "diving", "gender": g, "code": f"DV-{code}-{g}", "name": f"{GENDER_LABELS[g]} {label}",
+         "relay_count": 1 if "synchro" not in label else 2}
+        for g in ("M", "F")
+        for code, label in (("1M", "1m springboard"), ("3M", "3m springboard"), ("10M", "10m platform"),
+                            ("3MS", "3m synchronised"), ("10MS", "10m synchronised"))
+    ] + [
+        {"discipline": "diving", "gender": "X", "code": "DV-3MS-X", "name": "Mixed 3m synchronised", "relay_count": 2},
+        {"discipline": "diving", "gender": "X", "code": "DV-10MS-X", "name": "Mixed 10m synchronised", "relay_count": 2},
+        {"discipline": "diving", "gender": "X", "code": "DV-TEAM-X", "name": "Mixed team event", "relay_count": 2},
+    ],
+    # The 2025 World Championships programme: eleven events.
+    "artistic": [
+        {"discipline": "artistic", "gender": "F", "code": "AS-SOLO-TEC-F", "name": "Women's solo technical", "relay_count": 1},
+        {"discipline": "artistic", "gender": "F", "code": "AS-SOLO-FREE-F", "name": "Women's solo free", "relay_count": 1},
+        {"discipline": "artistic", "gender": "M", "code": "AS-SOLO-TEC-M", "name": "Men's solo technical", "relay_count": 1},
+        {"discipline": "artistic", "gender": "M", "code": "AS-SOLO-FREE-M", "name": "Men's solo free", "relay_count": 1},
+        {"discipline": "artistic", "gender": "F", "code": "AS-DUET-TEC-F", "name": "Women's duet technical", "relay_count": 2},
+        {"discipline": "artistic", "gender": "F", "code": "AS-DUET-FREE-F", "name": "Women's duet free", "relay_count": 2},
+        {"discipline": "artistic", "gender": "X", "code": "AS-DUET-TEC-X", "name": "Mixed duet technical", "relay_count": 2},
+        {"discipline": "artistic", "gender": "X", "code": "AS-DUET-FREE-X", "name": "Mixed duet free", "relay_count": 2},
+        {"discipline": "artistic", "gender": "X", "code": "AS-TEAM-TEC-X", "name": "Team technical", "relay_count": 8},
+        {"discipline": "artistic", "gender": "X", "code": "AS-TEAM-FREE-X", "name": "Team free", "relay_count": 8},
+        {"discipline": "artistic", "gender": "X", "code": "AS-TEAM-ACRO-X", "name": "Team acrobatic", "relay_count": 8},
+    ],
+    "water_polo": [
+        {"discipline": "water_polo", "gender": "M", "code": "WP-TOURN-M", "name": "Men's tournament", "relay_count": 13},
+        {"discipline": "water_polo", "gender": "F", "code": "WP-TOURN-F", "name": "Women's tournament", "relay_count": 13},
+    ],
+}
+
+# Accreditation categories used across aquatics events, with the zones and
+# privileges each normally carries. Staff edit these per competition.
+ACCESS_ZONES = {
+    "FOP": "Field of play (pool deck)",
+    "WU": "Warm-up / training pool",
+    "CR": "Call room",
+    "AL": "Athlete lounge & changing",
+    "MED": "Medical & physiotherapy",
+    "DC": "Doping control",
+    "TEC": "Technical meeting room",
+    "MIX": "Mixed zone",
+    "MC": "Media centre",
+    "VIP": "VIP / hospitality",
+    "OFF": "Competition office",
+    "STA": "Stands / spectator",
+}
+
+PRIVILEGES = {
+    "meals": "Meals at the venue",
+    "transport": "Event transport",
+    "accommodation": "Official accommodation",
+    "training": "Training pool sessions",
+    "banquet": "Opening ceremony & banquet",
+    "parking": "Venue parking",
+}
+
+STANDARD_DESIGNATIONS = [
+    # code, name, colour, zones, privileges, counts_as
+    ("AT", "Athlete", "#2F5D50", ["FOP", "WU", "CR", "AL", "MED", "DC", "MIX", "STA"],
+     ["meals", "transport", "accommodation", "training"], "athlete"),
+    ("HOD", "Head of delegation", "#1D4E8F", ["FOP", "WU", "AL", "TEC", "MIX", "OFF", "VIP", "STA"],
+     ["meals", "transport", "accommodation", "banquet"], "official"),
+    ("CO", "Coach", "#5B3FA6", ["FOP", "WU", "CR", "AL", "TEC", "MIX", "STA"],
+     ["meals", "transport", "accommodation", "training"], "official"),
+    ("TM", "Team manager", "#92620F", ["FOP", "WU", "AL", "TEC", "OFF", "MIX", "STA"],
+     ["meals", "transport", "accommodation"], "official"),
+    ("MD", "Team medical", "#9B2C2C", ["FOP", "WU", "AL", "MED", "DC", "STA"],
+     ["meals", "transport", "accommodation"], "official"),
+    ("TO", "Technical official", "#216B45", ["FOP", "WU", "CR", "TEC", "OFF", "DC", "STA"],
+     ["meals", "transport", "accommodation"], "official"),
+    ("OC", "Organising committee", "#4B4B47", ["FOP", "WU", "CR", "AL", "TEC", "MIX", "MC", "OFF", "VIP", "STA"],
+     ["meals", "transport", "parking"], "official"),
+    ("ME", "Media", "#A0511C", ["MIX", "MC", "STA"], ["meals"], "guest"),
+    ("VIP", "Guest of honour", "#52605C", ["VIP", "STA"], ["meals", "banquet", "parking"], "guest"),
+]
 
 
 # --------------------------------------------------------------------------
@@ -3391,10 +3709,45 @@ def payment_to_json(conn, row, user):
     return data
 
 
-def attachment_to_json(row):
+FILE_TOKEN_TTL_SECONDS = int(os.environ.get("PORTAL_FILE_TOKEN_TTL") or 3600)
+
+
+def file_token(attachment_id, user_id, ttl=None):
+    """A short-lived, signed key for one file.
+
+    An <img> tag can't send an Authorization header, so photos, slips and
+    passports need something in the URL. This is scoped to one attachment and
+    one person, expires within the hour, and carries no account access.
+    """
+    expiry = int(time.time()) + int(ttl or FILE_TOKEN_TTL_SECONDS)
+    payload = f"{attachment_id}.{user_id}.{expiry}"
+    signature = hmac.new(JWT_SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()[:32]
+    return f"{user_id}.{expiry}.{signature}"
+
+
+def check_file_token(attachment_id, token):
+    """Return the user id the token was issued to, or None."""
+    try:
+        user_id, expiry, signature = str(token).split(".")
+        if int(expiry) < time.time():
+            return None
+        expected = hmac.new(JWT_SECRET_KEY.encode(), f"{attachment_id}.{user_id}.{expiry}".encode(),
+                            hashlib.sha256).hexdigest()[:32]
+        return int(user_id) if hmac.compare_digest(signature, expected) else None
+    except (ValueError, AttributeError):
+        return None
+
+
+def attachment_to_json(row, user_id=None):
+    if user_id is None and has_app_context():
+        actor = getattr(g, "current_user", None)
+        user_id = actor["sub"] if actor else None
+    url = f"/api/attachments/{row['id']}"
+    if user_id:
+        url += f"?t={file_token(row['id'], user_id)}"
     return {"id": row["id"], "filename": row["filename"], "content_type": row["content_type"],
             "byte_size": row["byte_size"], "sha256": row["sha256"], "kind": row["kind"],
-            "created_at": row["created_at"], "url": f"/api/attachments/{row['id']}"}
+            "created_at": row["created_at"], "url": url}
 
 
 def store_attachment(conn, file_storage, user_id, order_id=None, payment_id=None, kind="document"):
@@ -3608,14 +3961,39 @@ def verify_payment(payment_id):
 
 
 @app.get("/api/attachments/<int:attachment_id>")
-@require_auth
 def get_attachment(attachment_id):
+    """Signed in with a header, or holding a signed link for this one file."""
     conn = db()
+    header = request.headers.get("Authorization", "")
+    if header.startswith("Bearer "):
+        try:
+            payload = decode_token(header.removeprefix("Bearer ").strip())
+            payload["sub"] = int(payload.get("uid") or payload["sub"])
+            g.current_user = payload
+        except jwt.InvalidTokenError:
+            raise ApiError("Invalid token", 401)
+    else:
+        holder = check_file_token(attachment_id, request.args.get("t", ""))
+        if not holder:
+            raise ApiError("That link has expired — open the order again", 401)
+        user_row = conn.execute("SELECT id, name, role, org_id FROM users WHERE id = ? AND is_active = 1",
+                                (holder,)).fetchone()
+        if not user_row:
+            raise ApiError("That link is no longer valid", 401)
+        g.current_user = {"sub": user_row["id"], "name": user_row["name"], "role": user_row["role"],
+                          "org_id": user_row["org_id"]}
+
     row = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
     if not row:
         raise NotFound("File not found")
     if row["order_id"]:
         load_visible_order(conn, row["order_id"], g.current_user)
+    elif row["competition_id"]:
+        if not is_staff(g.current_user) and not conn.execute(
+                """SELECT 1 FROM delegations WHERE competition_id = ?
+                   AND (contact_user_id = ? OR (org_id IS NOT NULL AND org_id = ?))""",
+                (row["competition_id"], g.current_user["sub"], g.current_user.get("org_id") or -1)).fetchone():
+            raise Forbidden("That file isn't yours")
     elif not is_staff(g.current_user) and row["uploaded_by"] != g.current_user["sub"]:
         raise Forbidden("That file isn't yours")
     response = Response(bytes(row["content"]), mimetype=row["content_type"])
@@ -4310,6 +4688,1250 @@ def mark_notifications_read():
 
 
 # --------------------------------------------------------------------------
+# Competitions — the official-event side of the portal
+#
+# A training camp is just an order. A sanctioned competition is more: it has a
+# regulation document that fixes the rules and the prices, an event programme,
+# accreditation categories, and invited teams who each register their own
+# delegation against a reference code. All of that hangs off one competition
+# row, and orders raised under it point back at it.
+# --------------------------------------------------------------------------
+
+INVITATION_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no O/0/I/1 to misread over the phone
+
+
+def generate_invitation_code(conn, competition):
+    year = (competition["start_date"] or date.today().isoformat())[:4]
+    prefix = (competition["short_name"] or competition["name"] or "AQ")[:3].upper().replace(" ", "")
+    for _ in range(50):
+        body = "".join(secrets.choice(INVITATION_ALPHABET) for _ in range(8))
+        code = f"{prefix}{year[2:]}-{body[:4]}-{body[4:]}"
+        if not conn.execute("SELECT 1 FROM competition_invitations WHERE code = ?", (code,)).fetchone():
+            return code
+    raise ApiError("Couldn't generate a free code — try again")
+
+
+def competition_to_json(conn, row, detail=False):
+    data = dict(row)
+    counts = conn.execute(
+        """SELECT (SELECT COUNT(*) FROM competition_events WHERE competition_id = c.id) AS events,
+                  (SELECT COUNT(*) FROM competition_rates WHERE competition_id = c.id) AS rates,
+                  (SELECT COUNT(*) FROM competition_designations WHERE competition_id = c.id) AS designations,
+                  (SELECT COUNT(*) FROM competition_invitations WHERE competition_id = c.id) AS invitations,
+                  (SELECT COUNT(*) FROM delegations WHERE competition_id = c.id) AS delegations,
+                  (SELECT COUNT(*) FROM attachments WHERE competition_id = c.id AND kind = 'regulation') AS regulations
+           FROM competitions c WHERE c.id = ?""", (row["id"],)).fetchone()
+    data["counts"] = dict(counts)
+    data["disciplines"] = [r["discipline"] for r in conn.execute(
+        "SELECT DISTINCT discipline FROM competition_events WHERE competition_id = ? ORDER BY discipline",
+        (row["id"],))]
+    if detail:
+        data["regulations"] = [attachment_to_json(a) for a in conn.execute(
+            "SELECT * FROM attachments WHERE competition_id = ? AND kind = 'regulation' ORDER BY id DESC",
+            (row["id"],))]
+        data["readiness"] = competition_readiness(conn, row)
+    return data
+
+
+def competition_readiness(conn, row):
+    """What still has to be in place before teams can be invited.
+
+    The regulation is what fixes the rules and the prices, so nothing goes out
+    to a federation until it is on file.
+    """
+    counts = {name: conn.execute(
+        f"SELECT COUNT(*) AS n FROM {table} WHERE competition_id = ?", (row["id"],)).fetchone()["n"]
+        for name, table in (("events", "competition_events"), ("rates", "competition_rates"),
+                            ("designations", "competition_designations"))}
+    regulation = conn.execute(
+        "SELECT COUNT(*) AS n FROM attachments WHERE competition_id = ? AND kind = 'regulation'",
+        (row["id"],)).fetchone()["n"]
+    checks = [
+        {"key": "dates", "label": "Dates set", "ok": bool(row["start_date"] and row["end_date"])},
+        {"key": "regulation", "label": "Regulation uploaded", "ok": regulation > 0},
+        {"key": "programme", "label": "Event programme", "ok": counts["events"] > 0},
+        {"key": "rates", "label": "Prices from the regulation", "ok": counts["rates"] > 0},
+        {"key": "designations", "label": "Accreditation categories", "ok": counts["designations"] > 0},
+    ]
+    return {"checks": checks, "ready": all(c["ok"] for c in checks),
+            "missing": [c["label"] for c in checks if not c["ok"]]}
+
+
+def load_competition(conn, competition_id):
+    row = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
+    if not row:
+        raise NotFound("Competition not found")
+    return row
+
+
+def user_delegations(conn, user):
+    """Which delegations this account speaks for."""
+    if is_staff(user):
+        return None  # staff see everything
+    rows = conn.execute(
+        """SELECT d.* FROM delegations d
+           LEFT JOIN users u ON u.org_id = d.org_id
+           WHERE d.contact_user_id = ? OR (u.id = ? AND d.org_id IS NOT NULL)""",
+        (user["sub"], user["sub"])).fetchall()
+    return {r["id"]: r for r in rows}
+
+
+@app.get("/api/competitions")
+@require_auth
+def list_competitions():
+    conn = db()
+    user = g.current_user
+    clauses, params = [], []
+    status = request.args.get("status")
+    if status:
+        clauses.append("status = ?"); params.append(status)
+    if not is_staff(user):
+        mine = user_delegations(conn, user)
+        ids = list(mine) or [0]
+        clauses.append(f"""id IN (SELECT competition_id FROM delegations WHERE id IN ({','.join('?' * len(ids))}))""")
+        params.extend(ids)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT * FROM competitions {where} ORDER BY start_date DESC, id DESC", params).fetchall()
+    return jsonify({"items": [competition_to_json(conn, r) for r in rows],
+                    "disciplines": DISCIPLINES, "can_create": is_staff(user)})
+
+
+@app.post("/api/competitions")
+@require_auth
+@require_role(*STAFF_ROLES)
+def create_competition():
+    data = body()
+    conn = db()
+    name = clean_text(data.get("name"), "Competition name", required=True, max_length=160)
+    cur = conn.execute(
+        """INSERT INTO competitions (name, short_name, sanctioning_body, organiser, venue, city, country,
+                                     start_date, end_date, entry_opens, entry_deadline, course, currency,
+                                     contact_email, notes, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (name, clean_text(data.get("short_name"), max_length=40) or None,
+         clean_text(data.get("sanctioning_body"), max_length=120) or "World Aquatics",
+         clean_text(data.get("organiser"), max_length=160) or "Thailand Aquatics Sports Association",
+         clean_text(data.get("venue"), max_length=160) or None,
+         clean_text(data.get("city"), max_length=80) or None,
+         clean_text(data.get("country"), max_length=80) or "Thailand",
+         clean_text(data.get("start_date"), max_length=10) or None,
+         clean_text(data.get("end_date"), max_length=10) or None,
+         clean_text(data.get("entry_opens"), max_length=10) or None,
+         clean_text(data.get("entry_deadline"), max_length=10) or None,
+         clean_text(data.get("course"), max_length=8) or "LCM",
+         (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3],
+         clean_text(data.get("contact_email"), max_length=160) or None,
+         clean_text(data.get("notes"), max_length=2000) or None,
+         g.current_user["sub"]))
+    competition_id = cur.lastrowid
+    # Accreditation categories are the same across aquatics events; seed them
+    # so nobody starts from an empty page, and let staff edit after.
+    seed_designations(conn, competition_id)
+    audit(conn, "competition.created", "competition", competition_id, name)
+    conn.commit()
+    return jsonify(competition_to_json(conn, load_competition(conn, competition_id), detail=True)), 201
+
+
+def seed_designations(conn, competition_id):
+    for index, (code, label, colour, zones, privileges, counts_as) in enumerate(STANDARD_DESIGNATIONS):
+        conn.execute(
+            """INSERT INTO competition_designations (competition_id, code, name, colour, zones, privileges,
+                                                     counts_as, sort_order)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (competition_id, code, label, colour, json.dumps(zones), json.dumps(privileges), counts_as, index))
+
+
+@app.get("/api/competitions/<int:competition_id>")
+@require_auth
+def get_competition(competition_id):
+    conn = db()
+    row = load_competition(conn, competition_id)
+    if not is_staff(g.current_user):
+        mine = user_delegations(conn, g.current_user)
+        if not any(d["competition_id"] == competition_id for d in mine.values()):
+            raise Forbidden("You don't have a team registered for this competition")
+    return jsonify(competition_to_json(conn, row, detail=True))
+
+
+@app.patch("/api/competitions/<int:competition_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_competition(competition_id):
+    data = body()
+    conn = db()
+    row = load_competition(conn, competition_id)
+    fields = {}
+    for key, max_length in (("name", 160), ("short_name", 40), ("sanctioning_body", 120), ("organiser", 160),
+                            ("venue", 160), ("city", 80), ("country", 80), ("start_date", 10), ("end_date", 10),
+                            ("entry_opens", 10), ("entry_deadline", 10), ("course", 8), ("contact_email", 160),
+                            ("notes", 2000)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, required=(key == "name"), max_length=max_length) or None
+    if "status" in data:
+        if data["status"] not in ("draft", "open", "entries_closed", "running", "complete", "cancelled"):
+            raise ApiError("Unknown competition status")
+        if data["status"] == "open":
+            readiness = competition_readiness(conn, row)
+            if not readiness["ready"]:
+                raise ApiError("Before entries open, this still needs: " + ", ".join(readiness["missing"]))
+        fields["status"] = data["status"]
+    if "currency" in data:
+        fields["currency"] = (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3]
+    if fields:
+        assignments = ", ".join(f"{k} = ?" for k in fields)
+        conn.execute(f"UPDATE competitions SET {assignments}, updated_at = datetime('now') WHERE id = ?",
+                     list(fields.values()) + [competition_id])
+        audit(conn, "competition.updated", "competition", competition_id, ", ".join(fields))
+    conn.commit()
+    return jsonify(competition_to_json(conn, load_competition(conn, competition_id), detail=True))
+
+
+@app.post("/api/competitions/<int:competition_id>/regulation")
+@require_auth
+@require_role(*STAFF_ROLES)
+def upload_regulation(competition_id):
+    """The rules and regulations document. Everything else — the programme, the
+    prices, what each accreditation gets — should follow what's in here."""
+    conn = db()
+    load_competition(conn, competition_id)
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="regulation")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?", (competition_id, stored["id"]))
+    audit(conn, "competition.regulation", "competition", competition_id, stored["filename"])
+    conn.commit()
+    return jsonify(attachment_to_json(stored)), 201
+
+
+# ---- the event programme ----------------------------------------------------
+
+def competition_event_to_json(row, entry_count=0):
+    data = dict(row)
+    data["gender_label"] = GENDER_LABELS.get(row["gender"], row["gender"])
+    data["discipline_label"] = DISCIPLINES.get(row["discipline"], {}).get("label", row["discipline"])
+    data["entry_count"] = entry_count
+    data["is_relay"] = (row["relay_count"] or 1) > 1
+    return data
+
+
+@app.get("/api/competitions/<int:competition_id>/events")
+@require_auth
+def list_competition_events(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    discipline = request.args.get("discipline")
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if discipline:
+        clauses.append("discipline = ?"); params.append(discipline)
+    rows = conn.execute(
+        f"SELECT * FROM competition_events WHERE {' AND '.join(clauses)} ORDER BY sort_order, id", params).fetchall()
+    counts = {r["competition_event_id"]: r["n"] for r in conn.execute(
+        """SELECT competition_event_id, COUNT(*) AS n FROM athlete_entries
+           WHERE status != 'withdrawn' GROUP BY competition_event_id""")}
+    return jsonify({"items": [competition_event_to_json(r, counts.get(r["id"], 0)) for r in rows],
+                    "disciplines": DISCIPLINES, "strokes": STROKES,
+                    "masters_age_groups": MASTERS_AGE_GROUPS})
+
+
+@app.post("/api/competitions/<int:competition_id>/programme")
+@require_auth
+@require_role(*STAFF_ROLES)
+def apply_standard_programme(competition_id):
+    """Copy the standard World Aquatics programme for the chosen disciplines,
+    then edit it — age-group meets and invitationals differ."""
+    data = body()
+    conn = db()
+    row = load_competition(conn, competition_id)
+    disciplines = [d for d in (data.get("disciplines") or []) if d in STANDARD_PROGRAMME]
+    if not disciplines:
+        raise ApiError(f"Pick at least one discipline: {', '.join(STANDARD_PROGRAMME)}")
+    age_groups = [clean_text(a, max_length=20) for a in (data.get("age_groups") or [""])]
+    entry_fee = parse_money(data.get("entry_fee"), "entry_fee")
+    existing = {r["code"] for r in conn.execute(
+        "SELECT code FROM competition_events WHERE competition_id = ?", (competition_id,))}
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_events WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    added = 0
+    for discipline in disciplines:
+        for event in STANDARD_PROGRAMME[discipline]:
+            for age_group in age_groups:
+                code = f"{event['code']}{'-' + age_group.replace(' ', '') if age_group else ''}"
+                if code in existing:
+                    continue
+                order += 1
+                added += 1
+                conn.execute(
+                    """INSERT INTO competition_events (competition_id, discipline, code, name, gender, distance,
+                                                       stroke, relay_count, course, age_group, entry_fee, sort_order)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (competition_id, discipline, code,
+                     f"{event['name']}{' ' + age_group if age_group else ''}",
+                     event["gender"], event.get("distance"), event.get("stroke"),
+                     event.get("relay_count", 1),
+                     row["course"] if discipline in ("swimming", "masters") else
+                     ("OPEN" if discipline == "open_water" else None),
+                     age_group or None, entry_fee, order))
+    audit(conn, "competition.programme", "competition", competition_id,
+          f"{added} event(s) from {', '.join(disciplines)}")
+    conn.commit()
+    return jsonify({"added": added,
+                    "items": [competition_event_to_json(r) for r in conn.execute(
+                        "SELECT * FROM competition_events WHERE competition_id = ? ORDER BY sort_order",
+                        (competition_id,))]}), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/events/fees")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_entry_fees(competition_id):
+    """Entry fees usually come straight out of the regulation as one figure per
+    individual event and another per relay, so set them in one go."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    individual = parse_money(data.get("individual_fee"), "individual_fee")
+    relay = parse_money(data.get("relay_fee", data.get("individual_fee")), "relay_fee")
+    clauses, params = ["competition_id = ?"], [competition_id]
+    discipline = data.get("discipline")
+    if discipline:
+        if discipline not in DISCIPLINES:
+            raise ApiError("Unknown discipline")
+        clauses.append("discipline = ?"); params.append(discipline)
+    conn.execute(f"UPDATE competition_events SET entry_fee = ? WHERE {' AND '.join(clauses)} AND relay_count <= 1",
+                 [individual] + params)
+    conn.execute(f"UPDATE competition_events SET entry_fee = ? WHERE {' AND '.join(clauses)} AND relay_count > 1",
+                 [relay] + params)
+    changed = conn.execute(f"SELECT COUNT(*) AS n FROM competition_events WHERE {' AND '.join(clauses)}",
+                           params).fetchone()["n"]
+    audit(conn, "competition.fees", "competition", competition_id,
+          f"{individual} individual / {relay} relay on {changed} event(s)")
+    conn.commit()
+    return jsonify({"updated": changed, "individual_fee": individual, "relay_fee": relay})
+
+
+@app.post("/api/competitions/<int:competition_id>/events")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_competition_event(competition_id):
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    discipline = data.get("discipline")
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of: {', '.join(DISCIPLINES)}")
+    gender = (data.get("gender") or "X").upper()[:1]
+    if gender not in ("M", "F", "X"):
+        raise ApiError("Gender must be M, F or X")
+    code = clean_text(data.get("code"), "Event code", required=True, max_length=40).upper()
+    if conn.execute("SELECT 1 FROM competition_events WHERE competition_id = ? AND code = ?",
+                    (competition_id, code)).fetchone():
+        raise ApiError(f"{code} is already on this programme", 409)
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM competition_events WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    cur = conn.execute(
+        """INSERT INTO competition_events (competition_id, discipline, code, name, gender, distance, stroke,
+                                           relay_count, course, age_group, session_date, session_no,
+                                           max_per_team, entry_fee, sort_order)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, discipline, code,
+         clean_text(data.get("name"), "Event name", required=True, max_length=120), gender,
+         data.get("distance") or None, clean_text(data.get("stroke"), max_length=20) or None,
+         int(data.get("relay_count") or 1), clean_text(data.get("course"), max_length=8) or None,
+         clean_text(data.get("age_group"), max_length=20) or None,
+         clean_text(data.get("session_date"), max_length=10) or None,
+         data.get("session_no") or None, data.get("max_per_team") or None,
+         parse_money(data.get("entry_fee"), "entry_fee"), order))
+    conn.commit()
+    return jsonify(competition_event_to_json(conn.execute(
+        "SELECT * FROM competition_events WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
+
+
+@app.patch("/api/competition-events/<int:event_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_competition_event(event_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_events WHERE id = ?", (event_id,)).fetchone()
+    if not row:
+        raise NotFound("Event not found")
+    fields = {}
+    for key, max_length in (("name", 120), ("age_group", 20), ("session_date", 10), ("round", 20),
+                            ("course", 8), ("stroke", 20)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=max_length) or None
+    for key in ("session_no", "max_per_team", "distance", "relay_count"):
+        if key in data:
+            fields[key] = int(data[key]) if data[key] not in (None, "") else None
+    if "entry_fee" in data:
+        fields["entry_fee"] = parse_money(data.get("entry_fee"), "entry_fee")
+    if "is_active" in data:
+        fields["is_active"] = 1 if data["is_active"] else 0
+    if fields:
+        conn.execute(f"UPDATE competition_events SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     list(fields.values()) + [event_id])
+    conn.commit()
+    return jsonify(competition_event_to_json(conn.execute(
+        "SELECT * FROM competition_events WHERE id = ?", (event_id,)).fetchone()))
+
+
+@app.delete("/api/competition-events/<int:event_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_competition_event(event_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_events WHERE id = ?", (event_id,)).fetchone()
+    if not row:
+        raise NotFound("Event not found")
+    entries = conn.execute("SELECT COUNT(*) AS n FROM athlete_entries WHERE competition_event_id = ?",
+                           (event_id,)).fetchone()["n"]
+    if entries:
+        raise ApiError(f"{entries} athlete(s) are entered in that event — withdraw them first, "
+                       "or deactivate the event instead")
+    conn.execute("DELETE FROM competition_events WHERE id = ?", (event_id,))
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+# ---- prices that come from the regulation -----------------------------------
+
+@app.get("/api/competitions/<int:competition_id>/rates")
+@require_auth
+def list_competition_rates(competition_id):
+    conn = db()
+    row = load_competition(conn, competition_id)
+    rows = conn.execute(
+        "SELECT * FROM competition_rates WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition_id,)).fetchall()
+    fx = request_fx(conn)
+    return jsonify({"items": [dict(r) | {
+        "pricing_unit_label": pricing_unit_label(r["pricing_unit"]),
+        "category_label": CATALOGUE_CATEGORIES.get(r["category"], r["category"].title()),
+        "is_active": bool(r["is_active"]), "mandatory": bool(r["mandatory"]),
+        "approx_thb": approx_thb(r["unit_price"], r["currency"], fx)} for r in rows],
+        "currency": row["currency"], "categories": CATALOGUE_CATEGORIES,
+        "pricing_units": PRICING_UNITS, "fx": fx})
+
+
+@app.post("/api/competitions/<int:competition_id>/rates")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_competition_rate(competition_id):
+    """A price the regulation fixes for this competition — it doesn't touch the
+    standing price list."""
+    data = body()
+    conn = db()
+    row = load_competition(conn, competition_id)
+    code = clean_text(data.get("code"), "Code", required=True, max_length=40).upper()
+    if conn.execute("SELECT 1 FROM competition_rates WHERE competition_id = ? AND code = ?",
+                    (competition_id, code)).fetchone():
+        raise ApiError(f"{code} is already priced for this competition", 409)
+    pricing_unit = data.get("pricing_unit") or "per_unit"
+    if pricing_unit not in PRICING_UNITS:
+        raise ApiError(f"Pricing unit must be one of: {', '.join(PRICING_UNITS)}")
+    category = data.get("category") or "other"
+    if category not in CATALOGUE_CATEGORIES:
+        raise ApiError(f"Category must be one of: {', '.join(CATALOGUE_CATEGORIES)}")
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM competition_rates WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    cur = conn.execute(
+        """INSERT INTO competition_rates (competition_id, code, category, description, unit_price, currency,
+                                          pricing_unit, unit_capacity, notes, mandatory, sort_order)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, code, category,
+         clean_text(data.get("description"), "Description", required=True, max_length=300),
+         parse_money(data.get("unit_price"), "unit_price"),
+         (data.get("currency") or row["currency"]).upper()[:3], pricing_unit,
+         int(data["unit_capacity"]) if data.get("unit_capacity") else None,
+         clean_text(data.get("notes"), max_length=500) or None,
+         1 if data.get("mandatory") else 0, order))
+    audit(conn, "competition.rate", "competition", competition_id, f"{code} added")
+    conn.commit()
+    return jsonify(dict(conn.execute("SELECT * FROM competition_rates WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
+
+
+@app.patch("/api/competition-rates/<int:rate_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_competition_rate(rate_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_rates WHERE id = ?", (rate_id,)).fetchone()
+    if not row:
+        raise NotFound("Rate not found")
+    unit_price = parse_money(data.get("unit_price", row["unit_price"]), "unit_price")
+    conn.execute(
+        """UPDATE competition_rates SET description = ?, unit_price = ?, notes = ?, mandatory = ?,
+               unit_capacity = ?, is_active = ? WHERE id = ?""",
+        (clean_text(data.get("description", row["description"]), "Description", required=True, max_length=300),
+         unit_price, clean_text(data.get("notes", row["notes"]), max_length=500) or None,
+         1 if data.get("mandatory", row["mandatory"]) else 0,
+         int(data["unit_capacity"]) if data.get("unit_capacity") else row["unit_capacity"],
+         1 if data.get("is_active", row["is_active"]) else 0, rate_id))
+    if unit_price != row["unit_price"]:
+        audit(conn, "competition.reprice", "competition", row["competition_id"],
+              f"{row['code']}: {row['unit_price']} -> {unit_price}")
+    conn.commit()
+    return jsonify(dict(conn.execute("SELECT * FROM competition_rates WHERE id = ?", (rate_id,)).fetchone()))
+
+
+# ---- accreditation categories ------------------------------------------------
+
+def designation_to_json(row):
+    return dict(row) | {"zones": json.loads(row["zones"] or "[]"),
+                        "privileges": json.loads(row["privileges"] or "[]")}
+
+
+@app.get("/api/competitions/<int:competition_id>/designations")
+@require_auth
+def list_designations(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        "SELECT * FROM competition_designations WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition_id,)).fetchall()
+    return jsonify({"items": [designation_to_json(r) for r in rows],
+                    "zones": ACCESS_ZONES, "privileges": PRIVILEGES})
+
+
+@app.patch("/api/designations/<int:designation_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_designation(designation_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_designations WHERE id = ?", (designation_id,)).fetchone()
+    if not row:
+        raise NotFound("Designation not found")
+    zones = data.get("zones")
+    zones = [z for z in zones if z in ACCESS_ZONES] if zones is not None else json.loads(row["zones"] or "[]")
+    privileges = data.get("privileges")
+    privileges = [p for p in privileges if p in PRIVILEGES] if privileges is not None \
+        else json.loads(row["privileges"] or "[]")
+    conn.execute(
+        """UPDATE competition_designations SET name = ?, colour = ?, zones = ?, privileges = ?,
+               max_per_team = ? WHERE id = ?""",
+        (clean_text(data.get("name", row["name"]), "Name", required=True, max_length=80),
+         clean_text(data.get("colour", row["colour"]), max_length=20) or None,
+         json.dumps(zones), json.dumps(privileges),
+         int(data["max_per_team"]) if data.get("max_per_team") else None, designation_id))
+    conn.commit()
+    return jsonify(designation_to_json(conn.execute(
+        "SELECT * FROM competition_designations WHERE id = ?", (designation_id,)).fetchone()))
+
+
+@app.post("/api/competitions/<int:competition_id>/designations")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_designation(competition_id):
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    code = clean_text(data.get("code"), "Code", required=True, max_length=8).upper()
+    if conn.execute("SELECT 1 FROM competition_designations WHERE competition_id = ? AND code = ?",
+                    (competition_id, code)).fetchone():
+        raise ApiError(f"{code} already exists for this competition", 409)
+    counts_as = data.get("counts_as") or "official"
+    if counts_as not in ("athlete", "official", "guest"):
+        raise ApiError("counts_as must be athlete, official or guest")
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM competition_designations WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    cur = conn.execute(
+        """INSERT INTO competition_designations (competition_id, code, name, colour, zones, privileges,
+                                                 max_per_team, counts_as, sort_order)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
+        (competition_id, code, clean_text(data.get("name"), "Name", required=True, max_length=80),
+         clean_text(data.get("colour"), max_length=20) or "#52605C",
+         json.dumps([z for z in (data.get("zones") or []) if z in ACCESS_ZONES]),
+         json.dumps([p for p in (data.get("privileges") or []) if p in PRIVILEGES]),
+         int(data["max_per_team"]) if data.get("max_per_team") else None, counts_as, order))
+    conn.commit()
+    return jsonify(designation_to_json(conn.execute(
+        "SELECT * FROM competition_designations WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
+
+
+# ---- invitations --------------------------------------------------------------
+
+def invitation_to_json(row):
+    return dict(row)
+
+
+@app.get("/api/competitions/<int:competition_id>/invitations")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_invitations(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT i.*, d.status AS delegation_status, d.id AS delegation
+           FROM competition_invitations i LEFT JOIN delegations d ON d.invitation_id = i.id
+           WHERE i.competition_id = ? ORDER BY i.team_name""", (competition_id,)).fetchall()
+    return jsonify({"items": [invitation_to_json(r) for r in rows]})
+
+
+@app.post("/api/competitions/<int:competition_id>/invitations")
+@require_auth
+@require_role(*STAFF_ROLES)
+def create_invitation(competition_id):
+    """The reference code a federation uses to open their own registration.
+
+    Only issued once the competition is ready to be fulfilled — regulation on
+    file, programme set, prices set, accreditation categories set — because
+    that code is what a team plans their travel around.
+    """
+    data = body()
+    conn = db()
+    row = load_competition(conn, competition_id)
+    readiness = competition_readiness(conn, row)
+    if not readiness["ready"] and not data.get("force"):
+        raise ApiError("This competition isn't ready to invite teams yet — still missing: "
+                       + ", ".join(readiness["missing"]))
+    team_name = clean_text(data.get("team_name"), "Team or federation name", required=True, max_length=160)
+    code = generate_invitation_code(conn, row)
+    cur = conn.execute(
+        """INSERT INTO competition_invitations (competition_id, code, team_name, country, noc_code,
+                                                contact_name, contact_email, max_athletes, max_officials,
+                                                notes, issued_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, code, team_name,
+         clean_text(data.get("country"), max_length=80) or None,
+         clean_text(data.get("noc_code"), max_length=8).upper() or None,
+         clean_text(data.get("contact_name"), max_length=120) or None,
+         clean_text(data.get("contact_email"), max_length=160) or None,
+         int(data["max_athletes"]) if data.get("max_athletes") else None,
+         int(data["max_officials"]) if data.get("max_officials") else None,
+         clean_text(data.get("notes"), max_length=500) or None, g.current_user["sub"]))
+    invitation = conn.execute("SELECT * FROM competition_invitations WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+    if invitation["contact_email"]:
+        link = portal_link("/join.html?code=" + code)
+        queue_email(conn, invitation["contact_email"],
+                    f"{row['name']}: your registration code",
+                    f"{team_name} is invited to {row['name']}.\n\n"
+                    f"Registration code: {code}\n\n"
+                    f"Use it at {link} to open your team's registration: athletes and officials, "
+                    f"entries, rooming, accreditation photos and passports, and your invoice.\n\n"
+                    f"{'Entries close ' + row['entry_deadline'] + '.' if row['entry_deadline'] else ''}\n\n"
+                    f"— {COMPANY['name']}\n{COMPANY['email']} · {COMPANY['phone']}",
+                    to_name=invitation["contact_name"], kind="invitation")
+    audit(conn, "competition.invitation", "competition", competition_id, f"{team_name} ({code})")
+    conn.commit()
+    return jsonify(invitation_to_json(invitation)), 201
+
+
+@app.post("/api/invitations/<int:invitation_id>/revoke")
+@require_auth
+@require_role(*STAFF_ROLES)
+def revoke_invitation(invitation_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_invitations WHERE id = ?", (invitation_id,)).fetchone()
+    if not row:
+        raise NotFound("Invitation not found")
+    if row["status"] == "redeemed":
+        raise ApiError("That code has already been used to register a team — withdraw the delegation instead")
+    conn.execute("UPDATE competition_invitations SET status = 'revoked' WHERE id = ?", (invitation_id,))
+    audit(conn, "competition.invitation_revoked", "competition", row["competition_id"], row["code"])
+    conn.commit()
+    return jsonify({"ok": True})
+
+
+@app.get("/api/meta/aquatics")
+def aquatics_meta():
+    """The sport reference data the competition screens render from."""
+    return jsonify({"disciplines": DISCIPLINES, "strokes": STROKES, "genders": GENDER_LABELS,
+                    "zones": ACCESS_ZONES, "privileges": PRIVILEGES,
+                    "masters_age_groups": MASTERS_AGE_GROUPS,
+                    "standard_programme_counts": {k: len(v) for k, v in STANDARD_PROGRAMME.items()}})
+
+
+# --------------------------------------------------------------------------
+# Delegations — a team's own registration, opened with a reference code
+# --------------------------------------------------------------------------
+
+def load_delegation(conn, delegation_id):
+    row = conn.execute("SELECT * FROM delegations WHERE id = ?", (delegation_id,)).fetchone()
+    if not row:
+        raise NotFound("Delegation not found")
+    return row
+
+
+def can_manage_delegation(conn, user, delegation):
+    if is_staff(user):
+        return True
+    if delegation["contact_user_id"] == user["sub"]:
+        return True
+    if delegation["org_id"] and user.get("org_id") == delegation["org_id"] and user["role"] in BUSINESS_ROLES:
+        return True
+    return False
+
+
+def require_delegation_access(conn, user, delegation):
+    if not can_manage_delegation(conn, user, delegation):
+        raise Forbidden("That team's registration isn't yours")
+
+
+def signed_file_url(attachment_id, user_id=None):
+    if not attachment_id:
+        return None
+    if user_id is None and has_app_context():
+        actor = getattr(g, "current_user", None)
+        user_id = actor["sub"] if actor else None
+    return f"/api/attachments/{attachment_id}" + (f"?t={file_token(attachment_id, user_id)}" if user_id else "")
+
+
+def delegation_roster(conn, delegation_id):
+    rows = conn.execute(
+        """SELECT p.*, d.name AS designation_name, d.counts_as, d.colour,
+                  ph.id AS photo_id, pp.id AS passport_id
+           FROM participants p
+           LEFT JOIN delegations dg ON dg.id = p.delegation_id
+           LEFT JOIN competition_designations d
+                  ON d.competition_id = dg.competition_id AND d.code = p.designation_code
+           LEFT JOIN attachments ph ON ph.id = p.photo_attachment_id
+           LEFT JOIN attachments pp ON pp.id = p.passport_attachment_id
+           WHERE p.delegation_id = ? ORDER BY d.sort_order, p.full_name COLLATE NOCASE""",
+        (delegation_id,)).fetchall()
+    entries = {}
+    for row in conn.execute(
+            """SELECT e.*, ev.code, ev.name, ev.discipline, ev.gender, ev.age_group, ev.relay_count
+               FROM athlete_entries e JOIN competition_events ev ON ev.id = e.competition_event_id
+               WHERE e.delegation_id = ? ORDER BY ev.sort_order""", (delegation_id,)):
+        entries.setdefault(row["participant_id"], []).append({
+            "id": row["id"], "competition_event_id": row["competition_event_id"], "code": row["code"],
+            "name": row["name"], "discipline": row["discipline"], "entry_time": row["entry_time"],
+            "entry_course": row["entry_course"], "status": row["status"], "age_group": row["age_group"]})
+
+    people = []
+    for row in rows:
+        person = {key: row[key] for key, _label, _max in PARTICIPANT_FIELDS}
+        person.update({
+            "id": row["id"], "designation_code": row["designation_code"],
+            "designation_name": row["designation_name"], "counts_as": row["counts_as"] or "official",
+            "colour": row["colour"], "gender": row["gender"],
+            "world_aquatics_id": row["world_aquatics_id"], "federation_role": row["federation_role"],
+            "accreditation_no": row["accreditation_no"],
+            "photo_url": signed_file_url(row["photo_id"]),
+            "passport_url": signed_file_url(row["passport_id"]),
+            "entries": entries.get(row["id"], []),
+        })
+        people.append(person)
+    return people
+
+
+def delegation_checklist(conn, delegation, roster=None):
+    """What a team still has to do — the thing both sides ask about daily."""
+    roster = roster if roster is not None else delegation_roster(conn, delegation["id"])
+    athletes = [p for p in roster if p["counts_as"] == "athlete"]
+    invitation = conn.execute("SELECT * FROM competition_invitations WHERE id = ?",
+                              (delegation["invitation_id"],)).fetchone() if delegation["invitation_id"] else None
+    order = conn.execute("SELECT * FROM orders WHERE id = ?", (delegation["order_id"],)).fetchone() \
+        if delegation["order_id"] else None
+    paid = 0
+    if order:
+        payments = [dict(p) for p in conn.execute(
+            "SELECT amount, status FROM payments WHERE order_id = ?", (order["id"],))]
+        paid = round(sum(p["amount"] for p in payments if p["status"] == "succeeded"), 2)
+
+    missing_photos = [p["full_name"] for p in roster if not p["photo_url"]]
+    missing_passports = [p["full_name"] for p in roster if not p["passport_url"]]
+    missing_dob = [p["full_name"] for p in roster if not p["date_of_birth"]]
+    no_entries = [p["full_name"] for p in athletes if not p["entries"]]
+    no_travel = [p["full_name"] for p in roster if not p["arrival_at"] and not p["arrival_flight"]]
+
+    items = [
+        {"key": "team", "label": "Team members added", "done": bool(roster),
+         "detail": f"{len(roster)} people · {len(athletes)} athletes"},
+        {"key": "photos", "label": "Accreditation photos", "done": not missing_photos,
+         "detail": f"{len(missing_photos)} missing" if missing_photos else "all in"},
+        {"key": "passports", "label": "Passport copies", "done": not missing_passports,
+         "detail": f"{len(missing_passports)} missing" if missing_passports else "all in"},
+        {"key": "dob", "label": "Dates of birth", "done": not missing_dob,
+         "detail": f"{len(missing_dob)} missing" if missing_dob else "all in"},
+        {"key": "entries", "label": "Event entries", "done": bool(athletes) and not no_entries,
+         "detail": f"{len(no_entries)} athlete(s) with no events" if no_entries
+                   else f"{sum(len(p['entries']) for p in athletes)} entries"},
+        {"key": "travel", "label": "Arrival & departure", "done": not no_travel,
+         "detail": f"{len(no_travel)} without flights" if no_travel else "all in"},
+        {"key": "booking", "label": "Accommodation & services", "done": bool(order and order["total_amount"]),
+         "detail": fmt_money(order["total_amount"], order["currency"]) if order and order["total_amount"]
+                   else "nothing booked yet"},
+        {"key": "payment", "label": "Paid", "done": bool(order and order["total_amount"] and paid >= order["total_amount"]),
+         "detail": (fmt_money(paid, order["currency"]) + " received") if order else "—"},
+    ]
+    if invitation and invitation["max_athletes"]:
+        items.insert(1, {"key": "quota", "label": f"Athlete quota ({invitation['max_athletes']})",
+                         "done": len(athletes) <= invitation["max_athletes"],
+                         "detail": f"{len(athletes)} entered"})
+    return {"items": items, "complete": all(i["done"] for i in items),
+            "outstanding": [i["label"] for i in items if not i["done"]]}
+
+
+def delegation_to_json(conn, row, detail=False):
+    data = dict(row)
+    competition = conn.execute("SELECT * FROM competitions WHERE id = ?", (row["competition_id"],)).fetchone()
+    data["competition"] = {"id": competition["id"], "name": competition["name"],
+                           "status": competition["status"], "start_date": competition["start_date"],
+                           "end_date": competition["end_date"], "entry_deadline": competition["entry_deadline"],
+                           "currency": competition["currency"]} if competition else None
+    counts = conn.execute(
+        """SELECT COUNT(*) AS people,
+                  SUM(CASE WHEN p.designation_code IN
+                      (SELECT code FROM competition_designations
+                        WHERE competition_id = ? AND counts_as = 'athlete') THEN 1 ELSE 0 END) AS athletes
+           FROM participants p WHERE p.delegation_id = ?""", (row["competition_id"], row["id"])).fetchone()
+    data["people"] = counts["people"] or 0
+    data["athletes"] = counts["athletes"] or 0
+    data["entries"] = conn.execute(
+        "SELECT COUNT(*) AS n FROM athlete_entries WHERE delegation_id = ? AND status != 'withdrawn'",
+        (row["id"],)).fetchone()["n"]
+    if detail:
+        roster = delegation_roster(conn, row["id"])
+        data["roster"] = roster
+        data["checklist"] = delegation_checklist(conn, row, roster)
+        data["designations"] = [designation_to_json(d) for d in conn.execute(
+            "SELECT * FROM competition_designations WHERE competition_id = ? ORDER BY sort_order",
+            (row["competition_id"],))]
+        data["events"] = [competition_event_to_json(e) for e in conn.execute(
+            "SELECT * FROM competition_events WHERE competition_id = ? AND is_active = 1 ORDER BY sort_order",
+            (row["competition_id"],))]
+    return data
+
+
+@app.post("/api/invitations/redeem")
+@require_auth
+def redeem_invitation():
+    """A federation opening its registration with the code we sent them."""
+    data = body()
+    user = g.current_user
+    if is_staff(user):
+        raise ApiError("Codes are redeemed by the team, not by staff — register the team from the competition page")
+    code = clean_text(data.get("code"), "Registration code", required=True, max_length=40).upper()
+    conn = db()
+    invitation = conn.execute("SELECT * FROM competition_invitations WHERE code = ?", (code,)).fetchone()
+    if not invitation:
+        raise ApiError("That code isn't one of ours. Check it with the organisers.", 404)
+    if invitation["status"] == "revoked":
+        raise ApiError("That code has been withdrawn — contact the organisers")
+    if invitation["status"] == "redeemed":
+        existing = conn.execute("SELECT * FROM delegations WHERE invitation_id = ?", (invitation["id"],)).fetchone()
+        if existing and can_manage_delegation(conn, user, existing):
+            return jsonify(delegation_to_json(conn, existing, detail=True))
+        raise ApiError("That code has already been used to register a team")
+
+    competition = load_competition(conn, invitation["competition_id"])
+    if competition["status"] not in ("open", "draft"):
+        raise ApiError(f"Registration for {competition['name']} is {competition['status'].replace('_', ' ')}")
+
+    org_id = user.get("org_id")
+    # The team's booking lives on one order, so rooming, transport and their
+    # invoice all hang together with the entries.
+    order = conn.execute(
+        """INSERT INTO orders (customer_id, org_id, service_type, status, total_amount, currency,
+                               payment_status, competition_id)
+           VALUES (?, ?, 'package', 'requested', 0, ?, 'unpaid', ?)""",
+        (user["sub"], org_id, competition["currency"], competition["id"]))
+    order_id = order.lastrowid
+    conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)",
+                 (order_id, json.dumps({"group_name": invitation["team_name"], "reference": code})))
+    log_event(conn, order_id, "requested", user["sub"],
+              f"Team registration opened for {competition['name']}")
+
+    cur = conn.execute(
+        """INSERT INTO delegations (competition_id, invitation_id, org_id, order_id, name, country, noc_code,
+                                    contact_user_id)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (competition["id"], invitation["id"], org_id, order_id, invitation["team_name"],
+         invitation["country"], invitation["noc_code"], user["sub"]))
+    delegation_id = cur.lastrowid
+    conn.execute("UPDATE orders SET delegation_id = ? WHERE id = ?", (delegation_id, order_id))
+    conn.execute(
+        """UPDATE competition_invitations SET status = 'redeemed', redeemed_by = ?, redeemed_at = datetime('now'),
+               delegation_id = ? WHERE id = ?""", (user["sub"], delegation_id, invitation["id"]))
+    notify(conn, staff_user_ids(conn), "competition",
+           f"{invitation['team_name']} registered for {competition['name']}", order_id, exclude=user["sub"])
+    audit(conn, "delegation.registered", "delegation", delegation_id, f"{invitation['team_name']} via {code}")
+    conn.commit()
+    return jsonify(delegation_to_json(conn, load_delegation(conn, delegation_id), detail=True)), 201
+
+
+@app.get("/api/delegations")
+@require_auth
+def list_delegations():
+    conn = db()
+    user = g.current_user
+    clauses, params = [], []
+    competition_id = request.args.get("competition_id")
+    if competition_id and competition_id.isdigit():
+        clauses.append("d.competition_id = ?"); params.append(int(competition_id))
+    if not is_staff(user):
+        clauses.append("(d.contact_user_id = ? OR (d.org_id IS NOT NULL AND d.org_id = ?))")
+        params.extend([user["sub"], user.get("org_id") or -1])
+    status = request.args.get("status")
+    if status:
+        clauses.append("d.status = ?"); params.append(status)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = conn.execute(f"SELECT d.* FROM delegations d {where} ORDER BY d.name", params).fetchall()
+    return jsonify({"items": [delegation_to_json(conn, r) for r in rows]})
+
+
+@app.get("/api/delegations/<int:delegation_id>")
+@require_auth
+def get_delegation(delegation_id):
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    return jsonify(delegation_to_json(conn, row, detail=True))
+
+
+@app.patch("/api/delegations/<int:delegation_id>")
+@require_auth
+def update_delegation(delegation_id):
+    data = body()
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    fields = {}
+    for key, max_length in (("name", 160), ("country", 80), ("noc_code", 8),
+                            ("head_of_delegation", 120), ("notes", 2000)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=max_length) or None
+    if fields:
+        conn.execute(f"UPDATE delegations SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     list(fields.values()) + [delegation_id])
+    conn.commit()
+    return jsonify(delegation_to_json(conn, load_delegation(conn, delegation_id), detail=True))
+
+
+# ---- the team's people --------------------------------------------------------
+
+@app.post("/api/delegations/<int:delegation_id>/members")
+@require_auth
+def add_delegation_member(delegation_id):
+    """Add an athlete or official. Names can be pasted in bulk with a
+    designation, then filled out one by one."""
+    data = body()
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    if row["status"] == "approved" and not is_staff(g.current_user):
+        raise ApiError("This delegation is approved — ask us to make changes")
+
+    designation = clean_text(data.get("designation_code"), "Designation", required=True, max_length=8).upper()
+    spec = conn.execute("SELECT * FROM competition_designations WHERE competition_id = ? AND code = ?",
+                        (row["competition_id"], designation)).fetchone()
+    if not spec:
+        raise ApiError("That accreditation category isn't on this competition")
+    if spec["max_per_team"]:
+        current = conn.execute(
+            "SELECT COUNT(*) AS n FROM participants WHERE delegation_id = ? AND designation_code = ?",
+            (delegation_id, designation)).fetchone()["n"]
+        if current >= spec["max_per_team"]:
+            raise ApiError(f"{spec['name']} is limited to {spec['max_per_team']} per team")
+
+    names = data.get("names")
+    if isinstance(names, str):
+        names = re.split(r"[\n,;]+", names)
+    created = []
+    if names:
+        for name in names:
+            name = clean_text(name, max_length=120)
+            if not name:
+                continue
+            cur = conn.execute(
+                """INSERT INTO participants (order_id, delegation_id, designation_code, full_name)
+                   VALUES (?,?,?,?)""", (row["order_id"], delegation_id, designation, name))
+            created.append(cur.lastrowid)
+        if not created:
+            raise ApiError("No names in that list")
+    else:
+        values = clean_participant(data)
+        extra = {"gender": (data.get("gender") or "").upper()[:1] or None,
+                 "world_aquatics_id": clean_text(data.get("world_aquatics_id"), max_length=40) or None,
+                 "federation_role": clean_text(data.get("federation_role"), max_length=120) or None}
+        columns = ["order_id", "delegation_id", "designation_code"] + list(values) + list(extra)
+        marks = ", ".join(["?"] * len(columns))
+        cur = conn.execute(f"INSERT INTO participants ({', '.join(columns)}) VALUES ({marks})",
+                           [row["order_id"], delegation_id, designation] + list(values.values()) + list(extra.values()))
+        created.append(cur.lastrowid)
+    conn.commit()
+    return jsonify({"created": created, "roster": delegation_roster(conn, delegation_id)}), 201
+
+
+@app.patch("/api/delegations/<int:delegation_id>/members/<int:participant_id>")
+@require_auth
+def update_delegation_member(delegation_id, participant_id):
+    data = body()
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    person = conn.execute("SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+                          (participant_id, delegation_id)).fetchone()
+    if not person:
+        raise NotFound("That person isn't in this delegation")
+    values = clean_participant(data, person)
+    if "designation_code" in data:
+        designation = clean_text(data.get("designation_code"), max_length=8).upper()
+        if not conn.execute("SELECT 1 FROM competition_designations WHERE competition_id = ? AND code = ?",
+                            (row["competition_id"], designation)).fetchone():
+            raise ApiError("That accreditation category isn't on this competition")
+        values["designation_code"] = designation
+    for key, max_length in (("gender", 1), ("world_aquatics_id", 40), ("federation_role", 120)):
+        if key in data:
+            values[key] = (clean_text(data.get(key), max_length=max_length) or None)
+            if key == "gender" and values[key]:
+                values[key] = values[key].upper()[:1]
+    conn.execute(f"UPDATE participants SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
+                 list(values.values()) + [participant_id])
+    conn.commit()
+    return jsonify({"roster": delegation_roster(conn, delegation_id)})
+
+
+@app.post("/api/delegations/<int:delegation_id>/members/<int:participant_id>/<kind>")
+@require_auth
+def upload_member_document(delegation_id, participant_id, kind):
+    """Accreditation photo, or the passport copy the organisers need."""
+    if kind not in ("photo", "passport"):
+        raise NotFound("Upload a photo or a passport")
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    person = conn.execute("SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+                          (participant_id, delegation_id)).fetchone()
+    if not person:
+        raise NotFound("That person isn't in this delegation")
+    upload = request.files.get("file")
+    if kind == "photo" and upload and not (upload.mimetype or "").startswith("image/"):
+        raise ApiError("An accreditation photo has to be an image (JPG, PNG or WEBP)")
+    stored = store_attachment(conn, upload, g.current_user["sub"], order_id=row["order_id"],
+                              kind=f"participant_{kind}")
+    conn.execute(f"UPDATE participants SET {kind}_attachment_id = ? WHERE id = ?", (stored["id"], participant_id))
+    conn.commit()
+    return jsonify({"attachment": attachment_to_json(stored),
+                    "roster": delegation_roster(conn, delegation_id)}), 201
+
+
+# ---- entries ------------------------------------------------------------------
+
+SWIM_TIME_RE = re.compile(r"^(?:(\d{1,2}):)?(?:(\d{1,2}):)?(\d{1,2})(?:[.,](\d{1,2}))?$")
+
+
+def normalise_swim_time(value):
+    """Accept 1:52.45, 52.45, 00:01:52.45 — store Lenex style hh:mm:ss.ff."""
+    text = clean_text(value, max_length=20)
+    if not text:
+        return None
+    match = SWIM_TIME_RE.match(text.replace(" ", ""))
+    if not match:
+        raise ApiError(f"'{value}' isn't a time we understand — try 1:52.45 or 52.45")
+    first, second, third, hundredths = match.groups()
+    parts = [p for p in (first, second, third) if p is not None]
+    seconds = int(parts[-1])
+    minutes = int(parts[-2]) if len(parts) > 1 else 0
+    hours = int(parts[-3]) if len(parts) > 2 else 0
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{(hundredths or '0').ljust(2, '0')[:2]}"
+
+
+def swim_time_to_seconds(value):
+    if not value:
+        return None
+    try:
+        hours, minutes, rest = value.split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(rest)
+    except (ValueError, AttributeError):
+        return None
+
+
+@app.post("/api/delegations/<int:delegation_id>/entries")
+@require_auth
+def add_entry(delegation_id):
+    data = body()
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    competition = load_competition(conn, row["competition_id"])
+    if not is_staff(g.current_user):
+        if competition["status"] not in ("open", "draft"):
+            raise ApiError("Entries for this competition are closed")
+        if competition["entry_deadline"] and competition["entry_deadline"] < date.today().isoformat():
+            raise ApiError(f"Entries closed on {competition['entry_deadline']}")
+
+    person = conn.execute("SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+                          (data.get("participant_id"), delegation_id)).fetchone()
+    if not person:
+        raise ApiError("Pick someone on your team")
+    designation = conn.execute(
+        "SELECT * FROM competition_designations WHERE competition_id = ? AND code = ?",
+        (row["competition_id"], person["designation_code"])).fetchone()
+    if not designation or designation["counts_as"] != "athlete":
+        raise ApiError(f"{person['full_name']} is registered as {designation['name'] if designation else 'an official'}"
+                       " — only athletes can be entered in events")
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (data.get("competition_event_id"), row["competition_id"])).fetchone()
+    if not event:
+        raise ApiError("That event isn't on this competition's programme")
+    if not event["is_active"]:
+        raise ApiError("That event isn't open for entries")
+    if event["gender"] in ("M", "F") and person["gender"] and person["gender"] != event["gender"]:
+        raise ApiError(f"{event['name']} is a {GENDER_LABELS[event['gender']].lower()}'s event")
+    if event["max_per_team"]:
+        current = conn.execute(
+            """SELECT COUNT(*) AS n FROM athlete_entries WHERE delegation_id = ? AND competition_event_id = ?
+               AND status != 'withdrawn'""", (delegation_id, event["id"])).fetchone()["n"]
+        if current >= event["max_per_team"]:
+            raise ApiError(f"{event['name']} allows {event['max_per_team']} per team")
+
+    entry_time = normalise_swim_time(data.get("entry_time")) if data.get("entry_time") else None
+    course = (data.get("entry_course") or event["course"] or "").upper() or None
+    try:
+        cur = conn.execute(
+            """INSERT INTO athlete_entries (delegation_id, participant_id, competition_event_id, entry_time,
+                                            entry_course, entry_note)
+               VALUES (?,?,?,?,?,?)""",
+            (delegation_id, person["id"], event["id"], entry_time, course,
+             clean_text(data.get("entry_note"), max_length=200) or None))
+    except sqlite3.IntegrityError:
+        raise ApiError(f"{person['full_name']} is already entered in {event['name']}")
+    conn.commit()
+    return jsonify({"id": cur.lastrowid, "roster": delegation_roster(conn, delegation_id)}), 201
+
+
+@app.patch("/api/entries/<int:entry_id>")
+@require_auth
+def update_entry(entry_id):
+    data = body()
+    conn = db()
+    entry = conn.execute("SELECT * FROM athlete_entries WHERE id = ?", (entry_id,)).fetchone()
+    if not entry:
+        raise NotFound("Entry not found")
+    delegation = load_delegation(conn, entry["delegation_id"])
+    require_delegation_access(conn, g.current_user, delegation)
+    status = data.get("status", entry["status"])
+    if status not in ("entered", "accepted", "withdrawn", "rejected"):
+        raise ApiError("Unknown entry status")
+    if status in ("accepted", "rejected") and not is_staff(g.current_user):
+        raise Forbidden("Only the organisers accept or reject entries")
+    entry_time = normalise_swim_time(data["entry_time"]) if data.get("entry_time") else entry["entry_time"]
+    conn.execute(
+        "UPDATE athlete_entries SET entry_time = ?, entry_course = ?, entry_note = ?, status = ? WHERE id = ?",
+        (entry_time, (data.get("entry_course") or entry["entry_course"] or "").upper() or None,
+         clean_text(data.get("entry_note", entry["entry_note"]), max_length=200) or None, status, entry_id))
+    conn.commit()
+    return jsonify({"roster": delegation_roster(conn, entry["delegation_id"])})
+
+
+@app.delete("/api/entries/<int:entry_id>")
+@require_auth
+def delete_entry(entry_id):
+    conn = db()
+    entry = conn.execute("SELECT * FROM athlete_entries WHERE id = ?", (entry_id,)).fetchone()
+    if not entry:
+        raise NotFound("Entry not found")
+    delegation = load_delegation(conn, entry["delegation_id"])
+    require_delegation_access(conn, g.current_user, delegation)
+    conn.execute("DELETE FROM athlete_entries WHERE id = ?", (entry_id,))
+    conn.commit()
+    return jsonify({"ok": True, "roster": delegation_roster(conn, entry["delegation_id"])})
+
+
+# ---- submitting and reviewing --------------------------------------------------
+
+@app.post("/api/delegations/<int:delegation_id>/submit")
+@require_auth
+def submit_delegation(delegation_id):
+    """Hand the registration to the organisers. Entry fees are added to the
+    team's order at the moment it is submitted, priced from the programme."""
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    roster = delegation_roster(conn, delegation_id)
+    if not roster:
+        raise ApiError("Add your team before submitting")
+    checklist = delegation_checklist(conn, row, roster)
+    blocking = [item for item in checklist["items"]
+                if not item["done"] and item["key"] in ("team", "photos", "passports", "dob", "entries")]
+    if blocking and not body().get("force"):
+        raise ApiError("Still outstanding: " + ", ".join(i["label"] for i in blocking))
+
+    fees = conn.execute(
+        """SELECT COALESCE(SUM(ev.entry_fee), 0) AS total, COUNT(*) AS n
+           FROM athlete_entries e JOIN competition_events ev ON ev.id = e.competition_event_id
+           WHERE e.delegation_id = ? AND e.status != 'withdrawn'""", (delegation_id,)).fetchone()
+    if row["order_id"] and fees["total"]:
+        order = load_order(conn, row["order_id"])
+        conn.execute("DELETE FROM order_items WHERE order_id = ? AND code = 'ENTRY-FEES'", (order["id"],))
+        insert_line(conn, order["id"], {
+            "catalogue_item_id": None, "code": "ENTRY-FEES", "description": "Event entry fees",
+            "pricing_unit": "per_unit", "unit_price": round(fees["total"] / fees["n"], 2),
+            "currency": order["currency"], "quantities": {"quantity": fees["n"]},
+            "details": {"notes": f"{fees['n']} entries"}, "line_total": round(fees["total"], 2),
+            "vendor_id": None, "vendor_cost": 0})
+        refresh_order_from_items(conn, order["id"])
+
+    conn.execute("UPDATE delegations SET status = 'submitted', submitted_at = datetime('now') WHERE id = ?",
+                 (delegation_id,))
+    notify(conn, staff_user_ids(conn), "competition",
+           f"{row['name']} submitted their registration ({len(roster)} people)", row["order_id"],
+           exclude=g.current_user["sub"])
+    audit(conn, "delegation.submitted", "delegation", delegation_id, row["name"])
+    conn.commit()
+    return jsonify(delegation_to_json(conn, load_delegation(conn, delegation_id), detail=True))
+
+
+@app.post("/api/delegations/<int:delegation_id>/review")
+@require_auth
+@require_role(*STAFF_ROLES)
+def review_delegation(delegation_id):
+    data = body()
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    decision = data.get("decision")
+    if decision not in ("approve", "changes", "withdraw"):
+        raise ApiError("decision must be approve, changes or withdraw")
+    note = clean_text(data.get("note"), max_length=1000)
+    status = {"approve": "approved", "changes": "changes_requested", "withdraw": "withdrawn"}[decision]
+    conn.execute(
+        """UPDATE delegations SET status = ?, review_note = ?, approved_at = CASE WHEN ? = 'approved'
+               THEN datetime('now') ELSE approved_at END, approved_by = ? WHERE id = ?""",
+        (status, note or None, status, g.current_user["sub"], delegation_id))
+    audience = {row["contact_user_id"]}
+    message = {"approved": f"Your registration for {row['name']} is approved.",
+               "changes_requested": f"We need some changes to {row['name']}'s registration: {note}",
+               "withdrawn": f"{row['name']}'s registration has been withdrawn."}[status]
+    notify(conn, audience, "competition", message, row["order_id"], exclude=g.current_user["sub"])
+    audit(conn, f"delegation.{status}", "delegation", delegation_id, note)
+    conn.commit()
+    return jsonify(delegation_to_json(conn, load_delegation(conn, delegation_id), detail=True))
+
+
+@app.get("/api/competitions/<int:competition_id>/entries.csv")
+@require_auth
+@require_role(*STAFF_ROLES)
+def entries_csv(competition_id):
+    """Every entry in the meet, for the timing system or the programme."""
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT d.name AS team, d.noc_code, p.full_name, p.gender, p.date_of_birth, p.world_aquatics_id,
+                  ev.code, ev.name AS event_name, ev.discipline, e.entry_time, e.entry_course, e.status
+           FROM athlete_entries e
+           JOIN delegations d ON d.id = e.delegation_id
+           JOIN participants p ON p.id = e.participant_id
+           JOIN competition_events ev ON ev.id = e.competition_event_id
+           WHERE d.competition_id = ? ORDER BY ev.sort_order, e.entry_time IS NULL, e.entry_time""",
+        (competition_id,)).fetchall()
+    return csv_response([[r["team"], r["noc_code"] or "", r["full_name"], r["gender"] or "",
+                          r["date_of_birth"] or "", r["world_aquatics_id"] or "", r["code"], r["event_name"],
+                          r["discipline"], r["entry_time"] or "", r["entry_course"] or "", r["status"]]
+                         for r in rows],
+                        ["Team", "NOC", "Athlete", "Gender", "Date of birth", "World Aquatics ID", "Event code",
+                         "Event", "Discipline", "Entry time", "Course", "Status"],
+                        f"competition-{competition_id}-entries.csv")
+
+
+# --------------------------------------------------------------------------
 # Operations — what is actually happening today, across every order
 # --------------------------------------------------------------------------
 
@@ -4960,14 +6582,15 @@ async function guard(id, fn) {
 /* ---------- topbar + notifications ---------- */
 function navLinksFor(user) {
   if (isStaff(user)) {
-    const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/dashboard.html", "Dashboard"],
-                   ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"],
+    const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
+                   ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"], ["/vendors.html", "Vendors"],
                    ["/catalogue.html", "Price list"]];
-    if (user.role === "admin") links.push(["/team.html", "Accounts"]);
+    if (user.role === "admin") links.push(["/accounts.html", "Accounts"]);
     return links;
   }
-  const links = [["/orders.html", "My orders"], ["/catalogue.html", "Price list"]];
-  if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"], ["/team.html", "My team"]);
+  const links = [["/orders.html", "My orders"], ["/competitions.html", "Competitions"],
+                 ["/catalogue.html", "Price list"]];
+  if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"], ["/accounts.html", "My people"]);
   return links;
 }
 
@@ -7046,7 +8669,7 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
-TEAM_TEMPLATE = r'''<!doctype html>
+ACCOUNTS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Accounts — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
@@ -7167,7 +8790,7 @@ TEAM_TEMPLATE = r'''<!doctype html>
 
     (async () => {
       user = await requireAuth(); if (!user) return;
-      renderTopbar(user, "/team.html");
+      renderTopbar(user, "/accounts.html");
       try {
         await load();
       } catch (e) { window.location.href = isStaff(user) ? "/staff.html" : "/orders.html"; return; }
@@ -7489,6 +9112,891 @@ TODAY_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+COMPETITIONS_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Competitions — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><h1>Competitions</h1><button class="primary" id="add-btn" style="display:none">New competition</button></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="card" id="code-card" style="display:none;">
+      <h2>Have a registration code?</h2>
+      <p class="muted" style="margin-top:-6px;">The organisers send a code to your federation. It opens your
+        team's registration: athletes and officials, entries, rooming, accreditation and your invoice.</p>
+      <div class="grid-2">
+        <div><label for="code">Registration code</label>
+          <input id="code" type="text" placeholder="e.g. TAO27-H4KD-9PQR" /></div>
+        <div style="display:flex;align-items:flex-end;"><button class="primary" id="redeem-btn">Open our registration</button></div>
+      </div>
+      <div id="code-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="card" id="form-card" style="display:none;">
+      <h2>New competition</h2>
+      <div class="grid-3">
+        <div><label for="c-name">Name</label><input id="c-name" type="text" placeholder="Thailand Aquatics Open 2027" /></div>
+        <div><label for="c-short">Short name</label><input id="c-short" type="text" placeholder="TAO" /></div>
+        <div><label for="c-course">Course</label><select id="c-course">
+          <option value="LCM">Long course (50m)</option><option value="SCM">Short course (25m)</option></select></div>
+        <div><label for="c-venue">Venue</label><input id="c-venue" type="text" /></div>
+        <div><label for="c-city">City</label><input id="c-city" type="text" /></div>
+        <div><label for="c-currency">Currency</label><input id="c-currency" type="text" value="USD" maxlength="3" /></div>
+        <div><label for="c-start">Starts</label><input id="c-start" type="date" /></div>
+        <div><label for="c-end">Ends</label><input id="c-end" type="date" /></div>
+        <div><label for="c-deadline">Entries close</label><input id="c-deadline" type="date" /></div>
+        <div><label for="c-body">Sanctioning body</label><input id="c-body" type="text" value="World Aquatics" /></div>
+        <div><label for="c-organiser">Organiser</label><input id="c-organiser" type="text" value="Thailand Aquatics Sports Association" /></div>
+        <div><label for="c-contact">Contact email</label><input id="c-contact" type="email" /></div>
+      </div>
+      <div class="actions"><button class="primary small" id="save-btn">Create</button>
+        <button class="small" id="cancel-btn">Cancel</button></div>
+      <div id="form-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="card section-title"><div id="list">Loading&hellip;</div></div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let user = null, data = null;
+    const COMP_STATUS = { draft: "Draft", open: "Entries open", entries_closed: "Entries closed",
+                          running: "Running", complete: "Complete", cancelled: "Cancelled" };
+
+    function statusChip(status) {
+      const map = { draft: "--st-requested", open: "--st-confirmed", entries_closed: "--st-quoted",
+                    running: "--st-in_progress", complete: "--st-completed", cancelled: "--st-cancelled" };
+      const key = map[status] || "--st-requested";
+      return `<span class="badge" style="background:var(${key}-bg);color:var(${key}-ink)">${COMP_STATUS[status] || status}</span>`;
+    }
+
+    function render() {
+      $("list").innerHTML = data.items.length === 0
+        ? `<div class="empty-state">${isStaff(user) ? "No competitions yet. Create one, upload its regulation, then invite teams."
+            : "No competitions yet. If your federation has been invited, enter the code above."}</div>`
+        : `<table class="data"><thead><tr><th>Competition</th><th>When</th><th>Where</th>
+             <th class="num">Teams</th><th>Status</th></tr></thead><tbody>` +
+          data.items.map((comp) => `<tr>
+            <td><a href="${isStaff(user) ? `/competition.html?id=${comp.id}` : `/competitions.html`}"><strong>${esc(comp.name)}</strong></a>
+              <div class="muted">${esc(comp.organiser || "")}${comp.disciplines.length ? ` · ${comp.disciplines.map((d) => esc(fieldLabel(d))).join(", ")}` : ""}</div></td>
+            <td class="muted nowrap">${comp.start_date ? formatDate(comp.start_date) : "—"}
+              ${comp.end_date ? `<div>to ${formatDate(comp.end_date)}</div>` : ""}</td>
+            <td class="muted">${esc(comp.venue || "")}<div>${esc(comp.city || "")}</div></td>
+            <td class="num">${comp.counts.delegations}<div class="muted" style="font-size:12px;">${comp.counts.invitations} invited</div></td>
+            <td>${statusChip(comp.status)}</td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function load() {
+      data = await api("/api/competitions");
+      if (!data) return;
+      render();
+    }
+
+    $("redeem-btn").addEventListener("click", () => guard("code-error", async () => {
+      const code = $("code").value.trim();
+      if (!code) throw new Error("Enter the code your organiser sent you");
+      const delegation = await api("/api/invitations/redeem", { method: "POST", body: JSON.stringify({ code }) });
+      window.location.href = `/team.html?id=${delegation.id}`;
+    }));
+
+    $("add-btn").addEventListener("click", () => show("form-card", true));
+    $("cancel-btn").addEventListener("click", () => show("form-card", false));
+    $("save-btn").addEventListener("click", () => guard("form-error", async () => {
+      const comp = await api("/api/competitions", { method: "POST", body: JSON.stringify({
+        name: $("c-name").value, short_name: $("c-short").value, venue: $("c-venue").value,
+        city: $("c-city").value, course: $("c-course").value, currency: $("c-currency").value,
+        start_date: $("c-start").value, end_date: $("c-end").value, entry_deadline: $("c-deadline").value,
+        sanctioning_body: $("c-body").value, organiser: $("c-organiser").value,
+        contact_email: $("c-contact").value }) });
+      window.location.href = `/competition.html?id=${comp.id}`;
+    }));
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/competitions.html");
+      show("add-btn", isStaff(user));
+      if (isStaff(user)) $("add-btn").style.display = "inline-block";
+      show("code-card", !isStaff(user));
+      const code = new URLSearchParams(window.location.search).get("code");
+      if (code && !isStaff(user)) $("code").value = code;
+      await load();
+    })();
+  </script>
+</body></html>'''
+
+
+JOIN_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Team registration — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="login-shell">
+    <div class="card login-card" style="width:460px;">
+      <h1>Open your team's registration</h1>
+      <p class="muted" style="margin-top:-8px;" id="intro">Enter the code the organisers sent your federation.</p>
+      <div id="error" style="display:none" class="error-banner"></div>
+      <label for="code">Registration code</label>
+      <input id="code" type="text" placeholder="e.g. TAO27-H4KD-9PQR" />
+      <div class="actions"><button class="primary" id="go-btn">Continue</button></div>
+      <p class="hint" id="hint">You'll need an account to hold the registration. If you don't have one yet,
+        <a href="/login.html">create one first</a> — then come back to this page.</p>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const code = new URLSearchParams(window.location.search).get("code");
+
+    $("go-btn").addEventListener("click", () => guard("error", async () => {
+      const entered = $("code").value.trim();
+      if (!entered) throw new Error("Enter your registration code");
+      if (!getToken()) {
+        window.location.href = `/login.html?next=${encodeURIComponent("/join.html?code=" + entered)}`;
+        return;
+      }
+      const delegation = await api("/api/invitations/redeem", { method: "POST", body: JSON.stringify({ code: entered }) });
+      window.location.href = `/team.html?id=${delegation.id}`;
+    }));
+    $("code").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go-btn").click(); });
+
+    (async () => {
+      if (code) $("code").value = code;
+      if (!getToken()) return;
+      try {
+        const user = await api("/api/auth/me");
+        if (user) $("hint").innerHTML = `Signed in as ${esc(user.name)}. The registration will be held by
+          ${user.org ? esc(user.org.name) : "your account"}.`;
+      } catch (e) { /* not signed in yet, the button handles it */ }
+    })();
+  </script>
+</body></html>'''
+
+
+COMPETITION_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Competition — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <p><a href="/competitions.html">&larr; All competitions</a></p>
+    <div class="page-head"><div><h1 id="title">Loading&hellip;</h1><div class="muted" id="subtitle"></div></div>
+      <div id="status-box"></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="tabs" id="tabs">
+      <button data-pane="overview" class="active">Overview</button>
+      <button data-pane="programme">Programme</button>
+      <button data-pane="prices">Prices</button>
+      <button data-pane="accreditation">Accreditation</button>
+      <button data-pane="invitations">Invitations</button>
+      <button data-pane="teams">Teams</button>
+    </div>
+
+    <div id="pane-overview">
+      <div class="card"><h2>Ready to invite teams?</h2><div id="readiness"></div></div>
+      <div class="card section-title">
+        <div class="card-head"><h2>Rules &amp; regulations</h2><span class="muted">The document everything else follows</span></div>
+        <div id="regulations"></div>
+        <div class="actions">
+          <input type="file" id="reg-file" accept="application/pdf,image/jpeg,image/png,image/webp" />
+          <button class="small" id="upload-reg-btn">Upload regulation</button>
+        </div>
+        <div id="reg-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title"><h2>Details</h2><div id="details"></div>
+        <div class="actions">
+          <select id="status-select"></select>
+          <button class="small primary" id="set-status-btn">Update status</button>
+        </div>
+        <div id="status-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="pane-programme" style="display:none;">
+      <div class="card">
+        <h2>Build the programme</h2>
+        <p class="muted" style="margin-top:-6px;">Copy the standard World Aquatics programme for the disciplines
+          you're running, then edit it — age-group meets and invitationals differ.</p>
+        <div id="discipline-picks" class="grid-3"></div>
+        <div class="grid-3" style="margin-top:8px;">
+          <div><label for="age-groups">Age groups <span class="muted">(optional, comma separated)</span></label>
+            <input id="age-groups" type="text" placeholder="e.g. 13-14, 15-17, Open" /></div>
+          <div><label for="prog-fee">Entry fee per event</label><input id="prog-fee" type="number" step="0.01" /></div>
+          <div style="display:flex;align-items:flex-end;"><button class="small primary" id="apply-prog-btn">Add these events</button></div>
+        </div>
+        <div id="prog-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title">
+        <div class="card-head"><h2>Events</h2><span class="muted" id="event-count"></span></div>
+        <div class="toolbar">
+          <select id="discipline-filter"><option value="">All disciplines</option></select>
+          <input id="fee-individual" type="number" step="0.01" placeholder="Individual fee" style="width:140px;" />
+          <input id="fee-relay" type="number" step="0.01" placeholder="Relay fee" style="width:130px;" />
+          <button class="small" id="set-fees-btn">Apply fees</button>
+        </div>
+        <div id="events-list"></div>
+      </div>
+    </div>
+
+    <div id="pane-prices" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Prices for this competition</h2><span class="muted" id="price-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">Whatever the regulation fixes — accommodation, meals, transport,
+          entry fees. These apply to this competition only and don't touch the standing price list.</p>
+        <div class="grid-3">
+          <div><label for="r-code">Code</label><input id="r-code" type="text" placeholder="ACC-TWIN" /></div>
+          <div><label for="r-category">Category</label><select id="r-category"></select></div>
+          <div><label for="r-unit">Priced</label><select id="r-unit"></select></div>
+          <div><label for="r-price">Unit price</label><input id="r-price" type="number" step="0.01" /></div>
+          <div><label for="r-capacity">People per unit <span class="muted">(rooms)</span></label><input id="r-capacity" type="number" /></div>
+          <div><label class="inline" for="r-mandatory"><input type="checkbox" id="r-mandatory" /> Mandatory in the regulation</label></div>
+        </div>
+        <label for="r-description">Description</label><input id="r-description" type="text" />
+        <label for="r-notes">Note <span class="muted">(e.g. regulation article)</span></label><input id="r-notes" type="text" />
+        <div class="actions"><button class="small primary" id="add-rate-btn">Add price</button></div>
+        <div id="rate-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title"><div id="rates-list"></div></div>
+    </div>
+
+    <div id="pane-accreditation" style="display:none;">
+      <div class="card"><h2>Accreditation categories</h2>
+        <p class="muted" style="margin-top:-6px;">Each category decides which areas that person's card opens and
+          what it entitles them to. Cards are produced from these on the accreditation page.</p>
+        <div id="designations-list"></div>
+      </div>
+    </div>
+
+    <div id="pane-invitations" style="display:none;">
+      <div class="card"><h2>Invite a team</h2>
+        <p class="muted" style="margin-top:-6px;">Each federation gets its own code. It opens their registration:
+          people, entries, rooming, accreditation photos, passports and their invoice.</p>
+        <div class="grid-3">
+          <div><label for="i-team">Team or federation</label><input id="i-team" type="text" /></div>
+          <div><label for="i-country">Country</label><input id="i-country" type="text" /></div>
+          <div><label for="i-noc">NOC / federation code</label><input id="i-noc" type="text" maxlength="8" /></div>
+          <div><label for="i-contact">Contact name</label><input id="i-contact" type="text" /></div>
+          <div><label for="i-email">Contact email</label><input id="i-email" type="email" /></div>
+          <div><label for="i-athletes">Athlete quota</label><input id="i-athletes" type="number" /></div>
+        </div>
+        <div class="actions"><button class="small primary" id="invite-btn">Issue code</button></div>
+        <div id="invite-error" class="field-error" style="display:none"></div>
+        <div id="invite-ok" class="field-ok" style="display:none"></div>
+      </div>
+      <div class="card section-title"><div id="invitations-list"></div></div>
+    </div>
+
+    <div id="pane-teams" style="display:none;">
+      <div class="card"><div class="card-head"><h2>Registered teams</h2>
+        <a class="btn small" id="entries-csv" href="#">Entries (CSV)</a></div>
+        <div id="teams-list"></div></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const competitionId = new URLSearchParams(window.location.search).get("id");
+    let user = null, competition = null, meta = null, events = [], rates = null, designations = null;
+    const COMP_STATUS = { draft: "Draft", open: "Entries open", entries_closed: "Entries closed",
+                          running: "Running", complete: "Complete", cancelled: "Cancelled" };
+
+    /* ---------- overview ---------- */
+    function renderOverview() {
+      const r = competition.readiness;
+      $("readiness").innerHTML = `<table class="data"><tbody>` + r.checks.map((check) => `<tr>
+          <td style="width:32px;">${check.ok ? "&#10003;" : "&mdash;"}</td>
+          <td>${esc(check.label)}</td>
+          <td class="muted">${check.ok ? "done" : "still needed"}</td></tr>`).join("") + `</tbody></table>
+        <div style="margin-top:10px;">${r.ready
+          ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ready to invite teams</span>`
+          : `<span class="muted">Codes can be issued once the regulation is on file and the programme, prices and accreditation categories are set.</span>`}</div>`;
+
+      $("regulations").innerHTML = (competition.regulations || []).length === 0
+        ? `<div class="muted">No regulation uploaded yet. Teams can't be invited until it's here.</div>`
+        : `<table class="data"><tbody>` + competition.regulations.map((f) => `<tr>
+            <td><a href="${f.url}" target="_blank" rel="noopener">${esc(f.filename)}</a>
+              <div class="muted" style="font-size:12px;">sha256 ${esc(f.sha256.slice(0, 16))}…</div></td>
+            <td class="muted">${formatDate(f.created_at)}</td>
+            <td class="num muted">${formatBytes(f.byte_size)}</td></tr>`).join("") + `</tbody></table>`;
+
+      $("details").innerHTML = `<div class="grid-2">
+        <div><h3>When &amp; where</h3>
+          <div>${competition.start_date ? formatDate(competition.start_date) : "dates not set"}${competition.end_date ? ` – ${formatDate(competition.end_date)}` : ""}</div>
+          <div class="muted">${esc(competition.venue || "")}${competition.city ? `, ${esc(competition.city)}` : ""}</div>
+          <div class="muted">Course: ${esc(competition.course || "—")} · Currency: ${esc(competition.currency)}</div>
+          ${competition.entry_deadline ? `<div class="muted">Entries close ${formatDate(competition.entry_deadline)}</div>` : ""}</div>
+        <div><h3>Under</h3><div>${esc(competition.sanctioning_body || "")}</div>
+          <div class="muted">${esc(competition.organiser || "")}</div>
+          ${competition.contact_email ? `<div class="muted">${esc(competition.contact_email)}</div>` : ""}</div>
+      </div>`;
+      $("status-select").innerHTML = Object.entries(COMP_STATUS)
+        .map(([key, label]) => `<option value="${key}" ${competition.status === key ? "selected" : ""}>${label}</option>`).join("");
+      $("status-box").innerHTML = `<span class="badge" style="background:var(--st-confirmed-bg);color:var(--st-confirmed-ink)">${COMP_STATUS[competition.status]}</span>`;
+    }
+
+    /* ---------- programme ---------- */
+    function renderDisciplinePicks() {
+      $("discipline-picks").innerHTML = Object.entries(meta.disciplines).map(([key, spec]) => `
+        <label class="inline"><input type="checkbox" value="${key}" data-discipline />
+          ${esc(spec.label)} <span class="muted">(${meta.standard_programme_counts[key] || 0})</span></label>`).join("");
+    }
+
+    function renderEvents() {
+      const filter = $("discipline-filter").value;
+      const shown = events.filter((e) => !filter || e.discipline === filter);
+      $("event-count").textContent = `${events.length} event(s)`;
+      const groups = new Map();
+      shown.forEach((e) => { if (!groups.has(e.discipline_label)) groups.set(e.discipline_label, []); groups.get(e.discipline_label).push(e); });
+      $("events-list").innerHTML = shown.length === 0
+        ? `<div class="muted">No events yet.</div>`
+        : [...groups].map(([label, items]) => `<h3 class="section-title">${esc(label)}</h3>
+          <table class="data"><thead><tr><th>Code</th><th>Event</th><th>Age group</th><th class="num">Fee</th>
+            <th class="num">Entries</th><th></th></tr></thead><tbody>` +
+          items.map((e) => `<tr>
+            <td><strong>${esc(e.code)}</strong>${e.is_relay ? ` <span class="badge plain">relay ×${e.relay_count}</span>` : ""}</td>
+            <td>${esc(e.name)}${e.course ? `<div class="muted">${esc(e.course)}</div>` : ""}</td>
+            <td class="muted">${esc(e.age_group || "—")}</td>
+            <td class="num">${e.entry_fee ? formatMoney(e.entry_fee, competition.currency) : "—"}</td>
+            <td class="num">${e.entry_count}</td>
+            <td class="num"><button class="small danger" onclick="removeEvent(${e.id})">Remove</button></td>
+          </tr>`).join("") + `</tbody></table>`).join("");
+    }
+
+    async function loadEvents() {
+      const data = await api(`/api/competitions/${competitionId}/events`);
+      if (!data) return;
+      events = data.items;
+      const options = [...new Set(events.map((e) => e.discipline))];
+      $("discipline-filter").innerHTML = `<option value="">All disciplines</option>` +
+        options.map((d) => `<option value="${d}">${esc(meta.disciplines[d] ? meta.disciplines[d].label : d)}</option>`).join("");
+      renderEvents();
+    }
+
+    async function removeEvent(id) {
+      if (!window.confirm("Remove this event from the programme?")) return;
+      try { await api(`/api/competition-events/${id}`, { method: "DELETE" }); await loadEvents(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    /* ---------- prices ---------- */
+    async function loadRates() {
+      rates = await api(`/api/competitions/${competitionId}/rates`);
+      if (!rates) return;
+      $("price-note").textContent = `${rates.items.length} priced item(s) · ${competition.currency}`;
+      $("rates-list").innerHTML = rates.items.length === 0
+        ? `<div class="muted">Nothing priced yet. Add what the regulation charges for.</div>`
+        : `<table class="data"><thead><tr><th>Code</th><th>Description</th><th>Priced</th>
+             <th class="num">Unit price</th><th></th></tr></thead><tbody>` +
+          rates.items.map((r) => `<tr>
+            <td><strong>${esc(r.code)}</strong>${r.mandatory ? ` <span class="badge plain">mandatory</span>` : ""}
+              <div class="muted">${esc(r.category_label)}</div></td>
+            <td>${esc(r.description)}${r.notes ? `<div class="muted">${esc(r.notes)}</div>` : ""}</td>
+            <td class="muted">${esc(r.pricing_unit_label)}${r.unit_capacity ? ` · ${r.unit_capacity} per unit` : ""}</td>
+            <td class="num">${formatMoney(r.unit_price, r.currency)}
+              ${r.approx_thb ? `<div class="muted" style="font-size:12px;">≈ THB ${Math.round(r.approx_thb).toLocaleString()}</div>` : ""}</td>
+            <td class="num"><button class="small" onclick="toggleRate(${r.id}, ${r.is_active ? "false" : "true"})">${r.is_active ? "Withdraw" : "Restore"}</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+      if (!$("r-category").options.length) {
+        $("r-category").innerHTML = Object.entries(rates.categories).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+        $("r-unit").innerHTML = Object.entries(rates.pricing_units).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+      }
+    }
+
+    async function toggleRate(id, active) {
+      try { await api(`/api/competition-rates/${id}`, { method: "PATCH", body: JSON.stringify({ is_active: active }) }); await loadRates(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    /* ---------- accreditation ---------- */
+    async function loadDesignations() {
+      designations = await api(`/api/competitions/${competitionId}/designations`);
+      if (!designations) return;
+      $("designations-list").innerHTML = `<table class="data"><thead><tr><th>Category</th><th>Areas the card opens</th>
+          <th>Entitlements</th><th class="num">Max/team</th></tr></thead><tbody>` +
+        designations.items.map((d) => `<tr>
+          <td><span class="badge" style="background:${esc(d.colour || "#eee")};color:#fff;">${esc(d.code)}</span>
+            <div>${esc(d.name)}</div><div class="muted" style="font-size:12px;">counts as ${esc(d.counts_as)}</div></td>
+          <td>${Object.entries(designations.zones).map(([code, label]) => `
+            <label class="inline" style="margin:2px 8px 2px 0;font-size:12.5px;">
+              <input type="checkbox" ${d.zones.includes(code) ? "checked" : ""}
+                onchange="toggleZone(${d.id}, '${code}', this.checked)" /> ${esc(code)}</label>`).join("")}
+            <div class="muted" style="font-size:12px;">${d.zones.map((z) => esc(designations.zones[z] || z)).join(" · ")}</div></td>
+          <td>${Object.entries(designations.privileges).map(([code, label]) => `
+            <label class="inline" style="margin:2px 8px 2px 0;font-size:12.5px;">
+              <input type="checkbox" ${d.privileges.includes(code) ? "checked" : ""}
+                onchange="togglePrivilege(${d.id}, '${code}', this.checked)" /> ${esc(label)}</label>`).join("")}</td>
+          <td class="num"><input type="number" value="${d.max_per_team || ""}" style="width:70px;"
+            onchange="setMax(${d.id}, this.value)" /></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function patchDesignation(id, payload) {
+      try { await api(`/api/designations/${id}`, { method: "PATCH", body: JSON.stringify(payload) }); await loadDesignations(); }
+      catch (e) { showError("error", e.message); }
+    }
+    function toggleZone(id, code, on) {
+      const d = designations.items.find((x) => x.id === id);
+      const zones = on ? [...new Set([...d.zones, code])] : d.zones.filter((z) => z !== code);
+      patchDesignation(id, { zones });
+    }
+    function togglePrivilege(id, code, on) {
+      const d = designations.items.find((x) => x.id === id);
+      const privileges = on ? [...new Set([...d.privileges, code])] : d.privileges.filter((p) => p !== code);
+      patchDesignation(id, { privileges });
+    }
+    function setMax(id, value) { patchDesignation(id, { max_per_team: value ? Number(value) : null }); }
+
+    /* ---------- invitations & teams ---------- */
+    async function loadInvitations() {
+      const data = await api(`/api/competitions/${competitionId}/invitations`);
+      if (!data) return;
+      $("invitations-list").innerHTML = data.items.length === 0
+        ? `<div class="muted">No codes issued yet.</div>`
+        : `<table class="data"><thead><tr><th>Team</th><th>Code</th><th>Contact</th><th class="num">Quota</th>
+             <th>Status</th><th></th></tr></thead><tbody>` +
+          data.items.map((i) => `<tr>
+            <td><strong>${esc(i.team_name)}</strong><div class="muted">${esc(i.country || "")} ${esc(i.noc_code || "")}</div></td>
+            <td><code>${esc(i.code)}</code></td>
+            <td class="muted">${esc(i.contact_name || "")}${i.contact_email ? `<div>${esc(i.contact_email)}</div>` : ""}</td>
+            <td class="num muted">${i.max_athletes || "—"}</td>
+            <td>${i.status === "redeemed"
+              ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Registered</span>`
+              : (i.status === "revoked" ? `<span class="badge plain">Revoked</span>`
+                 : `<span class="badge" style="background:var(--st-quoted-bg);color:var(--st-quoted-ink)">Issued</span>`)}</td>
+            <td class="num">${i.status === "issued" ? `<button class="small danger" onclick="revokeInvite(${i.id})">Revoke</button>` : ""}</td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function revokeInvite(id) {
+      if (!window.confirm("Revoke this code? The team won't be able to register with it.")) return;
+      try { await api(`/api/invitations/${id}/revoke`, { method: "POST", body: JSON.stringify({}) }); await loadInvitations(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    async function loadTeams() {
+      const data = await api(`/api/delegations?competition_id=${competitionId}`);
+      if (!data) return;
+      $("teams-list").innerHTML = data.items.length === 0
+        ? `<div class="muted">No teams have registered yet.</div>`
+        : `<table class="data"><thead><tr><th>Team</th><th class="num">People</th><th class="num">Athletes</th>
+             <th class="num">Entries</th><th>Status</th><th></th></tr></thead><tbody>` +
+          data.items.map((d) => `<tr>
+            <td><a href="/team.html?id=${d.id}"><strong>${esc(d.name)}</strong></a>
+              <div class="muted">${esc(d.country || "")} ${esc(d.noc_code || "")}</div></td>
+            <td class="num">${d.people}</td><td class="num">${d.athletes}</td><td class="num">${d.entries}</td>
+            <td>${esc(fieldLabel(d.status))}</td>
+            <td class="num">${d.status === "submitted"
+              ? `<button class="small primary" onclick="reviewTeam(${d.id}, 'approve')">Approve</button>
+                 <button class="small" onclick="reviewTeam(${d.id}, 'changes')">Ask for changes</button>` : ""}</td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function reviewTeam(id, decision) {
+      const note = window.prompt(decision === "approve" ? "Any note for the team? (optional)"
+        : "What needs changing? The team will see this.", "");
+      if (note === null) return;
+      try { await api(`/api/delegations/${id}/review`, { method: "POST", body: JSON.stringify({ decision, note }) }); await loadTeams(); }
+      catch (e) { showError("error", e.message); }
+    }
+
+    /* ---------- wiring ---------- */
+    document.querySelectorAll("#tabs button").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        ["overview", "programme", "prices", "accreditation", "invitations", "teams"]
+          .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "prices" && !rates) await loadRates();
+        if (btn.dataset.pane === "accreditation" && !designations) await loadDesignations();
+        if (btn.dataset.pane === "invitations") await loadInvitations();
+        if (btn.dataset.pane === "teams") await loadTeams();
+      });
+    });
+
+    $("upload-reg-btn").addEventListener("click", () => guard("reg-error", async () => {
+      const file = $("reg-file").files[0];
+      if (!file) throw new Error("Choose the regulation document first");
+      await apiUpload(`/api/competitions/${competitionId}/regulation`, file);
+      $("reg-file").value = "";
+      await loadCompetition();
+    }));
+
+    $("set-status-btn").addEventListener("click", () => guard("status-error", async () => {
+      competition = await api(`/api/competitions/${competitionId}`, { method: "PATCH",
+        body: JSON.stringify({ status: $("status-select").value }) });
+      renderOverview();
+    }));
+
+    $("apply-prog-btn").addEventListener("click", () => guard("prog-error", async () => {
+      const disciplines = [...document.querySelectorAll("[data-discipline]:checked")].map((el) => el.value);
+      if (!disciplines.length) throw new Error("Tick at least one discipline");
+      const ageGroups = $("age-groups").value.split(",").map((x) => x.trim()).filter(Boolean);
+      await api(`/api/competitions/${competitionId}/programme`, { method: "POST", body: JSON.stringify({
+        disciplines, age_groups: ageGroups.length ? ageGroups : undefined,
+        entry_fee: Number($("prog-fee").value || 0) }) });
+      await Promise.all([loadEvents(), loadCompetition()]);
+    }));
+
+    $("set-fees-btn").addEventListener("click", () => guard("error", async () => {
+      await api(`/api/competitions/${competitionId}/events/fees`, { method: "POST", body: JSON.stringify({
+        individual_fee: Number($("fee-individual").value || 0),
+        relay_fee: Number($("fee-relay").value || $("fee-individual").value || 0),
+        discipline: $("discipline-filter").value || undefined }) });
+      await loadEvents();
+    }));
+
+    $("discipline-filter").addEventListener("change", renderEvents);
+
+    $("add-rate-btn").addEventListener("click", () => guard("rate-error", async () => {
+      await api(`/api/competitions/${competitionId}/rates`, { method: "POST", body: JSON.stringify({
+        code: $("r-code").value, category: $("r-category").value, pricing_unit: $("r-unit").value,
+        unit_price: Number($("r-price").value || 0), unit_capacity: $("r-capacity").value || null,
+        description: $("r-description").value, notes: $("r-notes").value,
+        mandatory: $("r-mandatory").checked }) });
+      ["r-code", "r-price", "r-capacity", "r-description", "r-notes"].forEach((id) => { $(id).value = ""; });
+      $("r-mandatory").checked = false;
+      await Promise.all([loadRates(), loadCompetition()]);
+    }));
+
+    $("invite-btn").addEventListener("click", () => guard("invite-error", async () => {
+      show("invite-ok", false);
+      const invitation = await api(`/api/competitions/${competitionId}/invitations`, { method: "POST",
+        body: JSON.stringify({ team_name: $("i-team").value, country: $("i-country").value,
+          noc_code: $("i-noc").value, contact_name: $("i-contact").value, contact_email: $("i-email").value,
+          max_athletes: $("i-athletes").value || null }) });
+      $("invite-ok").textContent = `${invitation.team_name}: code ${invitation.code}` +
+        (invitation.contact_email ? ` — emailed to ${invitation.contact_email}.` : " — pass it on to the team.");
+      show("invite-ok", true);
+      ["i-team", "i-country", "i-noc", "i-contact", "i-email", "i-athletes"].forEach((id) => { $(id).value = ""; });
+      await loadInvitations();
+    }));
+
+    async function loadCompetition() {
+      competition = await api(`/api/competitions/${competitionId}`);
+      if (!competition) return;
+      $("title").textContent = competition.name;
+      $("subtitle").textContent = [competition.venue, competition.city, competition.sanctioning_body]
+        .filter(Boolean).join(" · ");
+      $("entries-csv").href = `/api/competitions/${competitionId}/entries.csv`;
+      renderOverview();
+    }
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/competitions.html"; return; }
+      renderTopbar(user, "/competitions.html");
+      meta = await api("/api/meta/aquatics");
+      renderDisciplinePicks();
+      await loadCompetition();
+      await loadEvents();
+    })();
+  </script>
+</body></html>'''
+
+
+DELEGATION_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Team registration — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <p><a href="/competitions.html">&larr; Competitions</a></p>
+    <div class="page-head"><div><h1 id="title">Loading&hellip;</h1><div class="muted" id="subtitle"></div></div>
+      <div id="status-box"></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div id="review-note" class="info-banner" style="display:none"></div>
+
+    <div class="card"><div class="card-head"><h2>Where you're up to</h2>
+      <button class="primary small" id="submit-btn">Submit registration</button></div>
+      <div id="checklist"></div>
+      <div id="submit-error" class="field-error" style="display:none"></div>
+    </div>
+
+    <div class="tabs" id="tabs">
+      <button data-pane="people" class="active">Team</button>
+      <button data-pane="entries">Entries</button>
+      <button data-pane="travel">Travel</button>
+    </div>
+
+    <div id="pane-people">
+      <div class="card">
+        <div class="card-head"><h2>Athletes &amp; officials</h2><span class="muted" id="people-count"></span></div>
+        <div id="roster"></div>
+        <div class="subcard" id="add-box">
+          <h3>Add people</h3>
+          <div class="grid-3">
+            <div><label for="m-designation">Accreditation category</label><select id="m-designation"></select></div>
+            <div><label for="m-name">Full name</label><input id="m-name" type="text" placeholder="One person" /></div>
+            <div><label for="m-gender">Gender</label><select id="m-gender">
+              <option value="">—</option><option value="M">Male</option><option value="F">Female</option></select></div>
+          </div>
+          <label for="m-bulk">…or paste a list <span class="muted">(one name per line, all in the category above)</span></label>
+          <textarea id="m-bulk" placeholder="Tan Wei Ming&#10;Siti Rahman"></textarea>
+          <div class="actions"><button class="small primary" id="add-member-btn">Add</button></div>
+          <div id="member-error" class="field-error" style="display:none"></div>
+        </div>
+      </div>
+
+      <div class="card section-title" id="person-card" style="display:none;">
+        <div class="card-head"><h2 id="person-title">Person</h2><button class="small" id="close-person">Close</button></div>
+        <div id="person-fields"></div>
+        <div class="grid-3" style="margin-top:8px;">
+          <div><label for="p-designation">Category</label><select id="p-designation"></select></div>
+          <div><label for="p-gender">Gender</label><select id="p-gender">
+            <option value="">—</option><option value="M">Male</option><option value="F">Female</option></select></div>
+          <div><label for="p-wa">World Aquatics ID <span class="muted">(optional)</span></label><input id="p-wa" type="text" /></div>
+        </div>
+        <div class="grid-2" style="margin-top:8px;">
+          <div><label for="p-photo">Accreditation photo</label>
+            <input id="p-photo" type="file" accept="image/jpeg,image/png,image/webp" />
+            <div id="photo-preview" class="muted" style="margin-top:6px;"></div></div>
+          <div><label for="p-passport">Passport copy</label>
+            <input id="p-passport" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" />
+            <div id="passport-preview" class="muted" style="margin-top:6px;"></div></div>
+        </div>
+        <div class="actions"><button class="small primary" id="save-person-btn">Save</button></div>
+        <div id="person-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="pane-entries" style="display:none;">
+      <div class="card">
+        <h2>Enter athletes in events</h2>
+        <p class="muted" style="margin-top:-6px;" id="entry-deadline-note"></p>
+        <div class="grid-3">
+          <div><label for="e-athlete">Athlete</label><select id="e-athlete"></select></div>
+          <div><label for="e-event">Event</label><select id="e-event"></select></div>
+          <div><label for="e-time">Entry time <span class="muted">(optional)</span></label>
+            <input id="e-time" type="text" placeholder="1:52.45" /></div>
+        </div>
+        <div class="actions"><button class="small primary" id="add-entry-btn">Add entry</button></div>
+        <div id="entry-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title"><div class="card-head"><h2>Entries</h2><span class="muted" id="entry-count"></span></div>
+        <div id="entries-list"></div></div>
+    </div>
+
+    <div id="pane-travel" style="display:none;">
+      <div class="card"><div class="card-head"><h2>Arrivals &amp; departures</h2>
+        <span class="muted">Flights let us plan your airport transfers</span></div>
+        <div id="travel-list"></div></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const delegationId = new URLSearchParams(window.location.search).get("id");
+    let user = null, delegation = null, editingPerson = null;
+
+    function renderHeader() {
+      const comp = delegation.competition || {};
+      $("title").textContent = delegation.name;
+      $("subtitle").innerHTML = `${esc(comp.name || "")}${comp.start_date ? ` · ${formatDate(comp.start_date)}` : ""}
+        ${comp.entry_deadline ? ` · entries close ${formatDate(comp.entry_deadline)}` : ""}
+        ${delegation.order_id ? ` · <a href="/order.html?id=${delegation.order_id}">booking &amp; invoice</a>` : ""}`;
+      const colours = { registering: "--st-requested", submitted: "--st-quoted", approved: "--st-completed",
+                        changes_requested: "--st-on_hold", withdrawn: "--st-cancelled" };
+      const key = colours[delegation.status] || "--st-requested";
+      $("status-box").innerHTML = `<span class="badge" style="background:var(${key}-bg);color:var(${key}-ink)">${esc(fieldLabel(delegation.status))}</span>`;
+      if (delegation.review_note && delegation.status === "changes_requested") {
+        $("review-note").textContent = `The organisers asked for changes: ${delegation.review_note}`;
+        show("review-note", true);
+      } else { show("review-note", false); }
+      $("submit-btn").disabled = ["submitted", "approved"].includes(delegation.status);
+      $("submit-btn").textContent = delegation.status === "approved" ? "Approved"
+        : (delegation.status === "submitted" ? "Submitted — with the organisers" : "Submit registration");
+      $("entry-deadline-note").textContent = comp.entry_deadline
+        ? `Entries close ${formatDate(comp.entry_deadline)}. An athlete can be entered in as many events as the programme allows.`
+        : "An athlete can be entered in as many events as the programme allows.";
+    }
+
+    function renderChecklist() {
+      const list = delegation.checklist;
+      $("checklist").innerHTML = `<table class="data"><tbody>` + list.items.map((item) => `<tr>
+          <td style="width:32px;">${item.done ? "&#10003;" : "&mdash;"}</td>
+          <td>${esc(item.label)}</td>
+          <td class="muted">${esc(item.detail)}</td></tr>`).join("") + `</tbody></table>
+        <div style="margin-top:8px;">${list.complete
+          ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Everything's in</span>`
+          : `<span class="muted">Outstanding: ${list.outstanding.map(esc).join(", ")}</span>`}</div>`;
+    }
+
+    function renderRoster() {
+      const roster = delegation.roster;
+      $("people-count").textContent = `${roster.length} people · ${roster.filter((p) => p.counts_as === "athlete").length} athletes`;
+      $("roster").innerHTML = roster.length === 0
+        ? `<div class="muted">Nobody yet. Add your athletes and officials below.</div>`
+        : `<table class="data"><thead><tr><th>Photo</th><th>Name</th><th>Category</th><th>Passport</th>
+             <th>Entries</th><th></th></tr></thead><tbody>` +
+          roster.map((p) => `<tr>
+            <td>${p.photo_url ? `<img src="${p.photo_url}" alt="" style="width:40px;height:52px;object-fit:cover;border-radius:4px;" />`
+              : `<span class="badge plain">none</span>`}</td>
+            <td><strong>${esc(p.full_name)}</strong>
+              <div class="muted">${esc(p.nationality || "")}${p.date_of_birth ? ` · ${esc(p.date_of_birth)}` : ""}${p.gender ? ` · ${esc(p.gender)}` : ""}</div></td>
+            <td><span class="badge" style="background:${esc(p.colour || "#eee")};color:#fff;">${esc(p.designation_code || "?")}</span>
+              <div class="muted">${esc(p.designation_name || "")}</div></td>
+            <td>${p.passport_url ? `<a href="${p.passport_url}" target="_blank" rel="noopener">on file</a>` : `<span class="muted">missing</span>`}</td>
+            <td class="muted">${p.entries.length ? p.entries.map((e) => esc(e.code)).join(", ") : "—"}</td>
+            <td class="num nowrap"><button class="small" onclick="editPerson(${p.id})">Open</button>
+              <button class="small danger" onclick="removePerson(${p.id})">Remove</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    function renderEntries() {
+      const roster = delegation.roster;
+      const athletes = roster.filter((p) => p.counts_as === "athlete");
+      const all = [];
+      athletes.forEach((p) => p.entries.forEach((e) => all.push({ ...e, athlete: p.full_name, participant_id: p.id })));
+      $("entry-count").textContent = `${all.length} entr${all.length === 1 ? "y" : "ies"}`;
+      $("e-athlete").innerHTML = athletes.map((p) => `<option value="${p.id}">${esc(p.full_name)}</option>`).join("")
+        || `<option value="">Add an athlete first</option>`;
+      $("e-event").innerHTML = (delegation.events || []).map((e) =>
+        `<option value="${e.id}">${esc(e.code)} — ${esc(e.name)}${e.entry_fee ? ` (${formatMoney(e.entry_fee, delegation.competition.currency)})` : ""}</option>`).join("");
+      $("entries-list").innerHTML = all.length === 0
+        ? `<div class="muted">No entries yet.</div>`
+        : `<table class="data"><thead><tr><th>Athlete</th><th>Event</th><th>Entry time</th><th>Status</th><th></th></tr></thead><tbody>` +
+          all.map((e) => `<tr>
+            <td>${esc(e.athlete)}</td>
+            <td><strong>${esc(e.code)}</strong><div class="muted">${esc(e.name)}</div></td>
+            <td class="muted">${esc(e.entry_time || "—")}${e.entry_course ? ` ${esc(e.entry_course)}` : ""}</td>
+            <td>${esc(fieldLabel(e.status))}</td>
+            <td class="num"><button class="small danger" onclick="removeEntry(${e.id})">Remove</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    function renderTravel() {
+      const roster = delegation.roster;
+      $("travel-list").innerHTML = `<table class="data"><thead><tr><th>Name</th><th>Arrives</th><th>Departs</th><th></th></tr></thead><tbody>` +
+        roster.map((p) => `<tr>
+          <td>${esc(p.full_name)}</td>
+          <td class="muted">${p.arrival_flight ? `<strong>${esc(p.arrival_flight)}</strong> ` : ""}${esc(p.arrival_at || "—")}
+            ${p.arrival_airport ? `<div>${esc(p.arrival_airport)}</div>` : ""}</td>
+          <td class="muted">${p.departure_flight ? `<strong>${esc(p.departure_flight)}</strong> ` : ""}${esc(p.departure_at || "—")}</td>
+          <td class="num"><button class="small" onclick="editPerson(${p.id})">Edit</button></td>
+        </tr>`).join("") + `</tbody></table>`;
+    }
+
+    /* ---------- person editor ---------- */
+    const PERSON_FIELDS = [["full_name", "Full name"], ["passport_no", "Passport / ID"], ["nationality", "Nationality"],
+      ["date_of_birth", "Date of birth"], ["phone", "Phone"], ["email", "Email"], ["dietary", "Dietary needs"],
+      ["medical", "Medical notes"], ["emergency_contact", "Emergency contact"], ["federation_role", "Role in the federation"],
+      ["arrival_flight", "Arrival flight"], ["arrival_at", "Arrival (local time)"], ["arrival_airport", "Arrival airport"],
+      ["departure_flight", "Departure flight"], ["departure_at", "Departure (local time)"], ["departure_airport", "Departure airport"],
+      ["notes", "Notes"]];
+
+    function editPerson(id) {
+      const person = delegation.roster.find((p) => p.id === id);
+      if (!person) return;
+      editingPerson = person;
+      $("person-title").textContent = person.full_name;
+      $("person-fields").innerHTML = `<div class="grid-3">` + PERSON_FIELDS.map(([key, label]) => `
+        <div><label for="f-${key}">${esc(label)}</label>
+          <input id="f-${key}" data-person="${key}" type="${key === "date_of_birth" ? "date" : "text"}"
+                 value="${esc(person[key] || "")}" /></div>`).join("") + `</div>`;
+      $("p-designation").value = person.designation_code || "";
+      $("p-gender").value = person.gender || "";
+      $("p-wa").value = person.world_aquatics_id || "";
+      $("photo-preview").innerHTML = person.photo_url
+        ? `<img src="${person.photo_url}" alt="" style="width:60px;height:78px;object-fit:cover;border-radius:4px;" />`
+        : "No photo on file yet.";
+      $("passport-preview").innerHTML = person.passport_url
+        ? `<a href="${person.passport_url}" target="_blank" rel="noopener">Passport on file</a>` : "No passport copy yet.";
+      show("person-card", true);
+      hideError("person-error");
+      window.scrollTo({ top: $("person-card").offsetTop - 60, behavior: "smooth" });
+    }
+
+    async function removePerson(id) {
+      const person = delegation.roster.find((p) => p.id === id);
+      if (!window.confirm(`Remove ${person ? person.full_name : "this person"} from the team?`)) return;
+      await api(`/api/participants/${id}`, { method: "DELETE" });
+      await load();
+    }
+
+    async function removeEntry(id) {
+      await api(`/api/entries/${id}`, { method: "DELETE" });
+      await load();
+    }
+
+    /* ---------- wiring ---------- */
+    document.querySelectorAll("#tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        ["people", "entries", "travel"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+      });
+    });
+
+    $("close-person").addEventListener("click", () => show("person-card", false));
+
+    $("add-member-btn").addEventListener("click", () => guard("member-error", async () => {
+      const designation = $("m-designation").value;
+      const bulk = $("m-bulk").value.trim();
+      const payload = bulk ? { designation_code: designation, names: bulk }
+        : { designation_code: designation, full_name: $("m-name").value, gender: $("m-gender").value };
+      if (!bulk && !$("m-name").value.trim()) throw new Error("Type a name, or paste a list");
+      await api(`/api/delegations/${delegationId}/members`, { method: "POST", body: JSON.stringify(payload) });
+      $("m-name").value = ""; $("m-bulk").value = "";
+      await load();
+    }));
+
+    $("save-person-btn").addEventListener("click", () => guard("person-error", async () => {
+      const values = {};
+      $("person-fields").querySelectorAll("[data-person]").forEach((el) => { values[el.dataset.person] = el.value; });
+      values.designation_code = $("p-designation").value;
+      values.gender = $("p-gender").value;
+      values.world_aquatics_id = $("p-wa").value;
+      await api(`/api/delegations/${delegationId}/members/${editingPerson.id}`, { method: "PATCH",
+        body: JSON.stringify(values) });
+      const photo = $("p-photo").files[0], passport = $("p-passport").files[0];
+      if (photo) await apiUpload(`/api/delegations/${delegationId}/members/${editingPerson.id}/photo`, photo);
+      if (passport) await apiUpload(`/api/delegations/${delegationId}/members/${editingPerson.id}/passport`, passport);
+      $("p-photo").value = ""; $("p-passport").value = "";
+      show("person-card", false);
+      await load();
+    }));
+
+    $("add-entry-btn").addEventListener("click", () => guard("entry-error", async () => {
+      await api(`/api/delegations/${delegationId}/entries`, { method: "POST", body: JSON.stringify({
+        participant_id: Number($("e-athlete").value), competition_event_id: Number($("e-event").value),
+        entry_time: $("e-time").value }) });
+      $("e-time").value = "";
+      await load();
+    }));
+
+    $("submit-btn").addEventListener("click", () => guard("submit-error", async () => {
+      try {
+        delegation = await api(`/api/delegations/${delegationId}/submit`, { method: "POST", body: JSON.stringify({}) });
+      } catch (err) {
+        if (!window.confirm(`${err.message}\n\nSubmit anyway? The organisers will come back to you for the rest.`)) throw err;
+        delegation = await api(`/api/delegations/${delegationId}/submit`, { method: "POST",
+          body: JSON.stringify({ force: true }) });
+      }
+      renderAll();
+    }));
+
+    function renderAll() {
+      renderHeader(); renderChecklist(); renderRoster(); renderEntries(); renderTravel();
+      const options = (delegation.designations || []).map((d) =>
+        `<option value="${d.code}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
+      if (!$("m-designation").options.length) $("m-designation").innerHTML = options;
+      $("p-designation").innerHTML = options;
+      if (editingPerson) $("p-designation").value = editingPerson.designation_code || "";
+    }
+
+    async function load() {
+      delegation = await api(`/api/delegations/${delegationId}`);
+      if (!delegation) return;
+      renderAll();
+    }
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      renderTopbar(user, "/competitions.html");
+      try { await load(); }
+      catch (e) { showError("error", e.message); }
+    })();
+  </script>
+</body></html>'''
+
+
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -7639,11 +10147,15 @@ PAGES = {
     "/vendors.html": render_page(VENDORS_TEMPLATE),
     "/account.html": render_page(ACCOUNT_TEMPLATE),
     "/catalogue.html": render_page(CATALOGUE_TEMPLATE),
-    "/team.html": render_page(TEAM_TEMPLATE),
+    "/accounts.html": render_page(ACCOUNTS_TEMPLATE),
     "/verify.html": render_page(VERIFY_TEMPLATE),
     "/sheet.html": render_page(SHEET_TEMPLATE),
     "/document.html": render_page(DOCUMENT_TEMPLATE),
     "/today.html": render_page(TODAY_TEMPLATE),
+    "/competitions.html": render_page(COMPETITIONS_TEMPLATE),
+    "/join.html": render_page(JOIN_TEMPLATE),
+    "/competition.html": render_page(COMPETITION_TEMPLATE),
+    "/team.html": render_page(DELEGATION_TEMPLATE),
 }
 
 
@@ -7872,8 +10384,20 @@ def run_selftest():
         check("the owner can read their own slip back",
               response.status_code == 200 and response.headers.get("X-Content-Type-Options") == "nosniff",
               response.status_code)
-        response = client.get(evidence["url"], headers={"Authorization": f"Bearer {new_token}"})
+        response = client.get(evidence["url"].split("?")[0], headers={"Authorization": f"Bearer {new_token}"})
         check("but nobody else can", response.status_code == 403, response.status_code)
+
+        # an <img> or a new tab can't send a header, so the URL carries a signed key
+        check("file links are signed", "?t=" in evidence["url"], evidence["url"])
+        response = client.get(evidence["url"])
+        check("the signed link opens without a header", response.status_code == 200, response.status_code)
+        response = client.get(evidence["url"].split("?")[0])
+        check("and without it the file stays shut", response.status_code == 401, response.status_code)
+        response = client.get(evidence["url"].split("?")[0] + "?t=1.99999999999.deadbeef")
+        check("a forged key is refused", response.status_code == 401, response.status_code)
+        stale = evidence["url"].split("?")[0] + "?t=" + file_token(evidence["id"], 4, ttl=-10)
+        response = client.get(stale)
+        check("an expired key is refused", response.status_code == 401, response.status_code)
 
         status, data = call("POST", f"/api/payments/{declared_id}/verify", customer_token, {"confirm": True})
         check("customers can't verify their own payment", status == 403, status)
@@ -8703,6 +11227,188 @@ def run_selftest():
 
         status, company = call("GET", "/api/meta/company")
         check("documents have a letterhead to print", "TransCOM" in company["name"], company)
+
+        # --- competitions: the official-event side ----------------------------------
+        status, competition = call("POST", "/api/competitions", admin_token, {
+            "name": "Thailand Aquatics Open 2027", "short_name": "TAO", "venue": "Thammasat, Rangsit",
+            "city": "Pathum Thani", "start_date": "2027-03-10", "end_date": "2027-03-15",
+            "entry_deadline": "2027-02-10", "course": "LCM", "currency": "USD"})
+        check("staff can set up a competition", status == 201 and competition["status"] == "draft", competition)
+        check("accreditation categories come ready to edit",
+              competition["counts"]["designations"] == len(STANDARD_DESIGNATIONS), competition["counts"])
+        comp_id = competition["id"]
+        status, _ = call("POST", "/api/competitions", customer_token, {"name": "Fake meet"})
+        check("customers can't create competitions", status == 403, status)
+
+        status, data = call("POST", f"/api/competitions/{comp_id}/invitations", admin_token,
+                            {"team_name": "Too early FC"})
+        check("no team is invited before the competition is ready",
+              status == 400 and "Regulation uploaded" in data.get("error", ""), data)
+
+        status, programme = call("POST", f"/api/competitions/{comp_id}/programme", admin_token,
+                                 {"disciplines": ["swimming", "diving", "artistic"], "entry_fee": 30})
+        check("the standard programme copies in",
+              status == 201 and programme["added"] == len(STANDARD_PROGRAMME["swimming"])
+              + len(STANDARD_PROGRAMME["diving"]) + len(STANDARD_PROGRAMME["artistic"]), programme.get("added"))
+        status, events = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        codes = {e["code"]: e for e in events["items"]}
+        check("individual swimming events are there",
+              codes["SW-50FR-M"]["name"] == "Men 50m Freestyle" and codes["SW-1500FR-F"]["distance"] == 1500,
+              codes.get("SW-50FR-M"))
+        check("relays know how many swimmers they take",
+              codes["SW-4X100IM-X"]["relay_count"] == 4 and codes["SW-4X100IM-X"]["is_relay"], codes.get("SW-4X100IM-X"))
+        check("the artistic programme matches the current one",
+              codes["AS-TEAM-ACRO-X"]["name"] == "Team acrobatic" and codes["AS-SOLO-TEC-M"]["gender"] == "M",
+              codes.get("AS-TEAM-ACRO-X"))
+        check("diving synchro events carry two divers", codes["DV-3MS-X"]["relay_count"] == 2, codes.get("DV-3MS-X"))
+        check("entry fees came from the programme call", codes["SW-50FR-M"]["entry_fee"] == 30, codes["SW-50FR-M"])
+
+        status, fees = call("POST", f"/api/competitions/{comp_id}/events/fees", admin_token,
+                            {"individual_fee": 35, "relay_fee": 60, "discipline": "swimming"})
+        check("fees can be reset in bulk per discipline", status == 200 and fees["updated"] > 0, fees)
+
+        status, rate = call("POST", f"/api/competitions/{comp_id}/rates", admin_token, {
+            "code": "ACC-TWIN", "category": "accommodation", "description": "Twin room, full board (art. 12)",
+            "unit_price": 78, "pricing_unit": "per_room_night", "unit_capacity": 2, "mandatory": True})
+        check("the regulation's own prices are recorded", status == 201 and rate["unit_price"] == 78, rate)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/rates", admin_token, {
+            "code": "ACC-TWIN", "category": "accommodation", "description": "Duplicate", "unit_price": 1})
+        check("a code is only priced once per competition", status == 409, status)
+
+        regulation = io.BytesIO(b"%PDF-1.4 competition regulations")
+        response = client.post(f"/api/competitions/{comp_id}/regulation",
+                               data={"file": (regulation, "TAO-2027-regulations.pdf")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("the regulation goes on file", response.status_code == 201, response.get_json())
+        status, competition = call("GET", f"/api/competitions/{comp_id}", admin_token)
+        check("and that makes the competition ready to invite",
+              competition["readiness"]["ready"] and not competition["readiness"]["missing"],
+              competition["readiness"])
+
+        status, invitation = call("POST", f"/api/competitions/{comp_id}/invitations", admin_token, {
+            "team_name": "Singapore Aquatics", "country": "Singapore", "noc_code": "SGP",
+            "contact_email": "team@sgaquatics.example", "max_athletes": 24})
+        check("each team gets its own reference code",
+              status == 201 and invitation["code"].startswith("TAO27-") and invitation["status"] == "issued",
+              invitation)
+        invite_code = invitation["code"]
+        status, data = call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"status": "open"})
+        check("entries can then be opened", status == 200 and data["status"] == "open", data)
+
+        # --- a federation registering with the code ----------------------------------
+        status, data = call("POST", "/api/invitations/redeem", customer_token, {"code": "NOT-A-REAL-CODE"})
+        check("a made-up code gets nowhere", status == 404, status)
+        status, delegation = call("POST", "/api/invitations/redeem", biz_admin_token, {"code": invite_code})
+        check("the code opens the team's own registration",
+              status == 201 and delegation["name"] == "Singapore Aquatics" and delegation["order_id"],
+              {k: delegation.get(k) for k in ("name", "status", "order_id")})
+        delegation_id = delegation["id"]
+        check("and it comes with a booking to hang rooming and invoicing on",
+              delegation["order_id"] is not None, delegation.get("order_id"))
+        status, data = call("POST", "/api/invitations/redeem", customer_token, {"code": invite_code})
+        check("a code only works once", status == 400, data)
+        status, data = call("GET", f"/api/delegations/{delegation_id}", customer_token)
+        check("another customer can't see that team", status == 403, status)
+
+        status, added = call("POST", f"/api/delegations/{delegation_id}/members", biz_admin_token,
+                             {"designation_code": "AT", "names": "Tan Wei Ming\nSiti Rahman\nJonas Lee"})
+        check("a squad can be pasted in at once", status == 201 and len(added["roster"]) == 3, len(added["roster"]))
+        status, added = call("POST", f"/api/delegations/{delegation_id}/members", biz_admin_token,
+                             {"designation_code": "CO", "full_name": "Coach Lim", "federation_role": "Head coach"})
+        check("officials are added the same way, with their category",
+              status == 201 and len(added["roster"]) == 4, len(added["roster"]))
+        status, data = call("POST", f"/api/delegations/{delegation_id}/members", biz_admin_token,
+                            {"designation_code": "ZZ", "full_name": "Nobody"})
+        check("an unknown accreditation category is refused", status == 400, data)
+
+        swimmer = [p for p in added["roster"] if p["full_name"] == "Jonas Lee"][0]
+        coach = [p for p in added["roster"] if p["full_name"] == "Coach Lim"][0]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{swimmer['id']}", biz_admin_token,
+             {"gender": "M", "date_of_birth": "2004-05-02", "nationality": "Singapore"})
+
+        status, entry = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                             {"participant_id": swimmer["id"], "competition_event_id": codes["SW-50FR-M"]["id"],
+                              "entry_time": "23.41"})
+        check("an athlete can be entered with a seed time", status == 201, entry)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": codes["SW-100FR-M"]["id"],
+                             "entry_time": "1:52.4"})
+        check("and in as many events as they like", status == 201, data)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": codes["SW-50FR-M"]["id"]})
+        check("but not twice in the same one", status == 400, data)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": codes["SW-50FR-F"]["id"]})
+        check("nor in the wrong gender's event", status == 400 and "women" in data.get("error", "").lower(), data)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": coach["id"], "competition_event_id": codes["SW-50FR-M"]["id"]})
+        check("and a coach can't be entered at all", status == 400 and "athletes" in data.get("error", ""), data)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": codes["SW-200FR-M"]["id"],
+                             "entry_time": "not a time"})
+        check("a time we can't read is refused", status == 400, data)
+
+        status, team = call("GET", f"/api/delegations/{delegation_id}", biz_admin_token)
+        entered = [p for p in team["roster"] if p["id"] == swimmer["id"]][0]
+        check("entry times are normalised the way Lenex writes them",
+              {e["entry_time"] for e in entered["entries"]} == {"00:00:23.41", "00:01:52.40"},
+              [e["entry_time"] for e in entered["entries"]])
+        outstanding = {i["key"] for i in team["checklist"]["items"] if not i["done"]}
+        check("the checklist knows what's still missing", {"photos", "passports"} <= outstanding, outstanding)
+
+        photo = io.BytesIO(b"\x89PNG\r\n\x1a\nphoto")
+        response = client.post(f"/api/delegations/{delegation_id}/members/{swimmer['id']}/photo",
+                               data={"file": (photo, "jonas.png")},
+                               headers={"Authorization": f"Bearer {biz_admin_token}"},
+                               content_type="multipart/form-data")
+        check("accreditation photos upload", response.status_code == 201, response.get_json())
+        passport_pdf = io.BytesIO(b"%PDF-1.4 passport")
+        response = client.post(f"/api/delegations/{delegation_id}/members/{swimmer['id']}/passport",
+                               data={"file": (passport_pdf, "jonas-passport.pdf")},
+                               headers={"Authorization": f"Bearer {biz_admin_token}"},
+                               content_type="multipart/form-data")
+        check("so do passport copies", response.status_code == 201, response.status_code)
+        response = client.post(f"/api/delegations/{delegation_id}/members/{swimmer['id']}/photo",
+                               data={"file": (io.BytesIO(b"%PDF-1.4 not a photo"), "scan.pdf")},
+                               headers={"Authorization": f"Bearer {biz_admin_token}"},
+                               content_type="multipart/form-data")
+        check("a PDF isn't an accreditation photo", response.status_code == 400, response.status_code)
+
+        status, data = call("POST", f"/api/delegations/{delegation_id}/submit", biz_admin_token, {})
+        check("submitting says what's still outstanding", status == 400, data)
+        status, submitted = call("POST", f"/api/delegations/{delegation_id}/submit", biz_admin_token, {"force": True})
+        check("a team can submit anyway and be chased", status == 200 and submitted["status"] == "submitted",
+              submitted.get("status"))
+        status, order = call("GET", f"/api/orders/{delegation['order_id']}", staff_token)
+        entry_line = [i for i in order["items"] if i["code"] == "ENTRY-FEES"]
+        check("entry fees land on the team's order at submission",
+              entry_line and entry_line[0]["line_total"] == 2 * 35
+              and entry_line[0]["quantities"]["quantity"] == 2, entry_line)
+
+        status, data = call("POST", f"/api/delegations/{delegation_id}/review", biz_admin_token,
+                            {"decision": "approve"})
+        check("a team can't approve itself", status == 403, status)
+        status, reviewed = call("POST", f"/api/delegations/{delegation_id}/review", staff_token,
+                                {"decision": "changes", "note": "Two passports still missing"})
+        check("the organisers can send it back with a reason",
+              reviewed["status"] == "changes_requested" and "passports" in reviewed["review_note"], reviewed)
+        status, reviewed = call("POST", f"/api/delegations/{delegation_id}/review", staff_token,
+                                {"decision": "approve", "note": "Welcome"})
+        check("and approve it when it's right", reviewed["status"] == "approved", reviewed["status"])
+
+        response = client.get(f"/api/competitions/{comp_id}/entries.csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        entries_text = response.get_data(as_text=True)
+        check("entries export for the timing system",
+              response.status_code == 200 and "Jonas Lee" in entries_text and "SW-50FR-M" in entries_text,
+              entries_text[:80])
+
+        status, mine = call("GET", "/api/competitions", biz_admin_token)
+        check("a team sees the competition they're registered for",
+              any(c["id"] == comp_id for c in mine["items"]), mine.get("items"))
+        status, others = call("GET", "/api/competitions", customer_token)
+        check("and nobody else does", not any(c["id"] == comp_id for c in others["items"]), others.get("items"))
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
