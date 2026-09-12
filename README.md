@@ -318,6 +318,18 @@ books.
   transport runs with their route, sessions starting and ending, every
   arrival and departure with flight number and time — grouped by day and
   printable.
+- **Reports in CSV, Excel and PDF.** Four of them — athletes and officials
+  (with their entries on a second sheet), results and medal tally (with the
+  records), financial (invoiced against received, with every payment), and
+  accommodation with the rooming list. A federation pulls its own team and
+  nothing else; staff pull every team in one file, or narrow to one. Scope
+  follows the account rather than a parameter, so there is nothing to get
+  wrong.
+
+  Excel and PDF normally mean adding openpyxl and reportlab. Both are written
+  here from the standard library instead — `.xlsx` is a zip of XML, and a PDF
+  table in a built-in font needs no font embedding — because the dependency
+  list being Flask and PyJWT is why this drops onto a server and runs.
 - **Exports for the back office.** Rooming lists and movements per order,
   competition entries and results, and every payment with the rate it went
   through at and the receipt it was issued under, all as CSV.
@@ -446,7 +458,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 473 checks: signup for both account types (and that signup
+database and runs 488 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

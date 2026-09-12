@@ -1700,6 +1700,250 @@ def read_travel_document(filename, data):
 
 
 # --------------------------------------------------------------------------
+# Writing spreadsheets and PDFs without a library
+#
+# Reports are wanted as CSV, Excel and PDF. Excel and PDF normally mean adding
+# openpyxl and reportlab, and this application's whole dependency list is Flask
+# and PyJWT — which is why it drops onto a server and runs. Both formats are
+# writable from the standard library:
+#
+#   * .xlsx is a zip of XML parts. A sheet with a header row, text and numbers
+#     is a couple of small templates.
+#   * PDF is an indexed list of objects; a table in one of the fourteen fonts
+#     every reader has built in needs no font embedding.
+#
+# Neither writer is general — they do tables with a title, which is what a
+# report is.
+# --------------------------------------------------------------------------
+
+def _xml_escape(value):
+    return (str(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;"))
+
+
+def _column_name(index):
+    name = ""
+    while index >= 0:
+        name = chr(ord("A") + index % 26) + name
+        index = index // 26 - 1
+    return name
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def xlsx_bytes(sheets):
+    """Build a workbook. `sheets` is [(name, headers, rows), ...].
+
+    Numbers are written as numbers so they sum in Excel; everything else goes
+    in as an inline string, which avoids a shared-string table entirely.
+    """
+    def sheet_xml(headers, rows):
+        lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+                 "<sheetData>"]
+        for row_index, row in enumerate([headers] + list(rows), start=1):
+            cells = []
+            for col_index, value in enumerate(row):
+                ref = f"{_column_name(col_index)}{row_index}"
+                if value is None or value == "":
+                    continue
+                if _is_number(value):
+                    cells.append(f'<c r="{ref}"><v>{value}</v></c>')
+                else:
+                    style = ' s="1"' if row_index == 1 else ""
+                    cells.append(f'<c r="{ref}" t="inlineStr"{style}>'
+                                 f"<is><t>{_xml_escape(value)}</t></is></c>")
+            lines.append(f'<row r="{row_index}">{"".join(cells)}</row>')
+        lines += ["</sheetData>", "</worksheet>"]
+        return "".join(lines)
+
+    safe = []
+    for index, (name, headers, rows) in enumerate(sheets, start=1):
+        clean = re.sub(r"[\\/*?:\[\]]", " ", str(name))[:31] or f"Sheet{index}"
+        safe.append((clean, headers, rows))
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as book:
+        book.writestr("[Content_Types].xml",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                      '<Default Extension="xml" ContentType="application/xml"/>'
+                      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+                      + "".join(
+                          f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+                          f'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                          for i in range(1, len(safe) + 1))
+                      + "</Types>")
+        book.writestr("_rels/.rels",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                      '<Relationship Id="rId1" Target="xl/workbook.xml" '
+                      'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>'
+                      "</Relationships>")
+        book.writestr("xl/workbook.xml",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                      'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                      + "".join(f'<sheet name="{_xml_escape(name)}" sheetId="{i}" r:id="rId{i}"/>'
+                                for i, (name, _h, _r) in enumerate(safe, start=1))
+                      + "</sheets></workbook>")
+        book.writestr("xl/_rels/workbook.xml.rels",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                      + "".join(
+                          f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml" '
+                          f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/>'
+                          for i in range(1, len(safe) + 1))
+                      + f'<Relationship Id="rId{len(safe) + 1}" Target="styles.xml" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"/>'
+                      + "</Relationships>")
+        # One style: bold, for the header row.
+        book.writestr("xl/styles.xml",
+                      '<?xml version="1.0" encoding="UTF-8"?>'
+                      '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                      '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+                      '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+                      '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+                      '<borders count="1"><border/></borders>'
+                      '<cellStyleXfs count="1"><xf/></cellStyleXfs>'
+                      '<cellXfs count="2"><xf xfId="0"/><xf xfId="0" fontId="1" applyFont="1"/></cellXfs>'
+                      "</styleSheet>")
+        for index, (_name, headers, rows) in enumerate(safe, start=1):
+            book.writestr(f"xl/worksheets/sheet{index}.xml", sheet_xml(headers, rows))
+    return buffer.getvalue()
+
+
+# Widths of Helvetica at size 1, for the characters a report actually contains.
+# Enough to lay a table out without embedding metrics for the whole font.
+_HELV_WIDTH = 0.55
+
+
+def _pdf_escape(text):
+    return (str(text).replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)"))
+
+
+def _pdf_text(value):
+    """Latin-1 is what the built-in fonts encode; anything else is transliterated."""
+    text = unicodedata.normalize("NFKD", str(value))
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def pdf_table_bytes(title, subtitle, headers, rows, landscape=True, footer=None):
+    """A paginated table. Not a layout engine — a report."""
+    width, height = (842, 595) if landscape else (595, 842)
+    margin, line_height = 36, 14
+    usable = width - 2 * margin
+    columns = len(headers)
+    weights = []
+    for index in range(columns):
+        longest = max([len(_pdf_text(headers[index]))]
+                      + [len(_pdf_text(row[index] if index < len(row) else "")) for row in rows] or [1])
+        weights.append(max(6, min(longest, 42)))
+    total = sum(weights) or 1
+    widths = [usable * w / total for w in weights]
+
+    def fit(text, allowed):
+        text = _pdf_text(text)
+        limit = max(1, int(allowed / (9 * _HELV_WIDTH)))
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+    pages, stream, y = [], [], 0
+
+    def start_page():
+        nonlocal stream, y
+        stream = []
+        y = height - margin
+        stream.append(f"BT /F2 14 Tf {margin} {y} Td ({_pdf_escape(_pdf_text(title))}) Tj ET")
+        y -= 18
+        if subtitle:
+            stream.append(f"BT /F1 9 Tf {margin} {y} Td ({_pdf_escape(_pdf_text(subtitle))}) Tj ET")
+            y -= 16
+        header_row()
+
+    def header_row():
+        nonlocal y
+        x = margin
+        for index, head in enumerate(headers):
+            stream.append(f"BT /F2 9 Tf {x} {y} Td ({_pdf_escape(fit(head, widths[index]))}) Tj ET")
+            x += widths[index]
+        y -= 4
+        stream.append(f"{margin} {y} m {width - margin} {y} l S")
+        y -= line_height
+
+    start_page()
+    for row in rows:
+        if y < margin + line_height * 2:
+            pages.append(stream)
+            start_page()
+        x = margin
+        for index in range(columns):
+            value = row[index] if index < len(row) else ""
+            value = "" if value is None else value
+            stream.append(f"BT /F1 9 Tf {x} {y} Td ({_pdf_escape(fit(value, widths[index]))}) Tj ET")
+            x += widths[index]
+        y -= line_height
+    if footer:
+        y = margin - 12
+        stream.append(f"BT /F1 8 Tf {margin} {max(y, 12)} Td ({_pdf_escape(_pdf_text(footer))}) Tj ET")
+    pages.append(stream)
+
+    objects, page_ids = [], []
+    font_regular, font_bold = 3, 4
+    for index, page_stream in enumerate(pages):
+        content = "\n".join(page_stream).encode("latin-1", "replace")
+        content_id = 5 + index * 2
+        page_id = content_id + 1
+        page_ids.append(page_id)
+        objects.append((content_id, b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content)))
+        objects.append((page_id, (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] "
+            f"/Resources << /Font << /F1 {font_regular} 0 R /F2 {font_bold} 0 R >> >> "
+            f"/Contents {content_id} 0 R >>").encode("latin-1")))
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("latin-1")),
+        (font_regular, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        (font_bold, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"),
+    ] + objects
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for number, payload in sorted(objects):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode("latin-1") + payload + b"\nendobj\n"
+    xref_at = len(out)
+    highest = max(offsets) + 1
+    out += f"xref\n0 {highest}\n".encode("latin-1")
+    out += b"0000000000 65535 f \n"
+    for number in range(1, highest):
+        out += f"{offsets.get(number, 0):010d} 00000 n \n".encode("latin-1")
+    out += (f"trailer\n<< /Size {highest} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").encode("latin-1")
+    return bytes(out)
+
+
+def report_response(fmt, filename, title, subtitle, headers, rows, sheets=None, footer=None):
+    """One table, in whichever of the three formats was asked for."""
+    fmt = (fmt or "csv").lower()
+    if fmt == "csv":
+        return csv_response(rows, headers, f"{filename}.csv")
+    if fmt in ("xlsx", "excel"):
+        payload = xlsx_bytes(sheets or [(title[:31], headers, rows)])
+        return Response(payload,
+                        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'})
+    if fmt == "pdf":
+        payload = pdf_table_bytes(title, subtitle, headers, rows, footer=footer)
+        return Response(payload, mimetype="application/pdf",
+                        headers={"Content-Disposition": f'attachment; filename="{filename}.pdf"'})
+    raise ApiError("Format must be csv, xlsx or pdf")
+
+
+# --------------------------------------------------------------------------
 # Exchange rates
 #
 # Work is priced in USD but customers here transfer THB, so every THB figure
@@ -9595,6 +9839,229 @@ def results_meta():
 
 
 # --------------------------------------------------------------------------
+# Reports
+#
+# Four things get asked for over and over: who is coming, what happened,
+# who owes what, and who sleeps where. Each is available as CSV, Excel or PDF.
+#
+# Scope follows the account, not a parameter: a federation gets its own team
+# and nothing else, staff get every team in one file. Results are the exception
+# — a scoreboard is for everyone once it is published.
+# --------------------------------------------------------------------------
+
+REPORT_KINDS = {
+    "athletes": {"label": "Athletes & officials", "scope": "own",
+                 "about": "Everyone on the team, with the identity details the championships need."},
+    "results": {"label": "Results & medal tally", "scope": "all",
+                "about": "Every result, with the medal tally and any records broken."},
+    "financial": {"label": "Financial", "scope": "own",
+                  "about": "What was invoiced, what has been received, and what is outstanding."},
+    "accommodation": {"label": "Accommodation & rooming", "scope": "own",
+                      "about": "Rooms booked and who is in each of them."},
+}
+REPORT_FORMATS = ["csv", "xlsx", "pdf"]
+
+
+def report_scope(conn, competition_id, user, requested_delegation=None):
+    """Which teams this account may pull, and which it asked for.
+
+    Returns (delegation_ids or None for everything, label). Staff may narrow to
+    one team; a team is narrowed to itself whatever it asks for.
+    """
+    if is_staff(user):
+        if requested_delegation:
+            row = conn.execute("SELECT * FROM delegations WHERE id = ? AND competition_id = ?",
+                               (requested_delegation, competition_id)).fetchone()
+            if not row:
+                raise NotFound("That team isn't in this competition")
+            return [row["id"]], row["name"]
+        return None, "All teams"
+    mine = user_delegations(conn, user) or {}
+    ids = [d["id"] for d in mine.values() if d["competition_id"] == competition_id]
+    if not ids:
+        raise Forbidden("You don't have a team registered for this competition")
+    names = [d["name"] for d in mine.values() if d["competition_id"] == competition_id]
+    return ids, names[0] if len(names) == 1 else "Your teams"
+
+
+def _team_clause(delegation_ids, column="d.id"):
+    if delegation_ids is None:
+        return "", []
+    marks = ",".join("?" * len(delegation_ids))
+    return f" AND {column} IN ({marks})", list(delegation_ids)
+
+
+@app.get("/api/meta/reports")
+@require_auth
+def list_report_kinds():
+    return jsonify({
+        "items": [{"kind": k, **v} for k, v in REPORT_KINDS.items()],
+        "formats": REPORT_FORMATS,
+        "scope": "all" if is_staff(g.current_user) else "own",
+    })
+
+
+@app.get("/api/competitions/<int:competition_id>/reports/<kind>")
+@require_auth
+def competition_report(competition_id, kind):
+    if kind not in REPORT_KINDS:
+        raise NotFound(f"Report must be one of {', '.join(REPORT_KINDS)}")
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    fmt = (request.args.get("format") or "csv").lower()
+    if fmt not in REPORT_FORMATS:
+        raise ApiError(f"Format must be one of {', '.join(REPORT_FORMATS)}")
+    wanted = int(request.args["delegation_id"]) if request.args.get("delegation_id") else None
+
+    if kind == "results":
+        require_results_access(conn, competition, g.current_user)
+        scope_label = "All teams"
+        ids = None
+    else:
+        ids, scope_label = report_scope(conn, competition_id, g.current_user, wanted)
+
+    stamp = utc_now().strftime("%Y-%m-%d %H:%M UTC")
+    subtitle = f"{competition['name']} · {scope_label} · generated {stamp}"
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{competition['short_name'] or competition['name']}-{kind}".lower()).strip("-")
+
+    builder = {"athletes": _athlete_report, "results": _results_report,
+               "financial": _financial_report, "accommodation": _accommodation_report}[kind]
+    title, headers, rows, sheets = builder(conn, competition, ids)
+    return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
+                           footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
+
+
+def _athlete_report(conn, competition, delegation_ids):
+    clause, params = _team_clause(delegation_ids)
+    rows = conn.execute(
+        f"""SELECT d.name AS team, d.noc_code, p.*, g.code AS designation
+            FROM participants p JOIN delegations d ON d.id = p.delegation_id
+            LEFT JOIN competition_designations g
+              ON g.competition_id = d.competition_id AND g.code = p.designation_code
+            WHERE d.competition_id = ?{clause}
+            ORDER BY d.name, p.designation_code, p.full_name""",
+        [competition["id"], *params]).fetchall()
+    headers = ["Team", "NOC", "Category", "Full name", "First / given name", "Last / family name",
+               "Gender", "Date of birth", "Nationality", "Passport / ID", "Issued by", "Expiry",
+               "World Aquatics ID", "Arrival", "Departure", "Photo", "Passport copy"]
+    table = [[r["team"], r["noc_code"] or "", r["designation_code"] or "", r["full_name"],
+              r["given_name"] or "", r["family_name"] or "", r["gender"] or "", r["date_of_birth"] or "",
+              r["nationality"] or "", r["passport_no"] or "", r["passport_country"] or "",
+              r["passport_expiry"] or "", r["world_aquatics_id"] or "",
+              " ".join(x for x in (r["arrival_flight"], r["arrival_at"]) if x),
+              " ".join(x for x in (r["departure_flight"], r["departure_at"]) if x),
+              "yes" if r["photo_attachment_id"] else "no",
+              "yes" if r["passport_attachment_id"] else "no"] for r in rows]
+    entries = conn.execute(
+        f"""SELECT d.name AS team, p.full_name, e.code, e.name AS event, a.entry_time, a.status
+            FROM athlete_entries a JOIN delegations d ON d.id = a.delegation_id
+            JOIN participants p ON p.id = a.participant_id
+            JOIN competition_events e ON e.id = a.competition_event_id
+            WHERE d.competition_id = ?{clause} ORDER BY d.name, p.full_name, e.sort_order""",
+        [competition["id"], *params]).fetchall()
+    sheets = [("Athletes & officials", headers, table),
+              ("Entries", ["Team", "Athlete", "Event code", "Event", "Entry time", "Status"],
+               [[e["team"], e["full_name"], e["code"], e["event"], e["entry_time"] or "", e["status"]]
+                for e in entries])]
+    return "Athletes & officials", headers, table, sheets
+
+
+def _results_report(conn, competition, _delegation_ids):
+    rows = conn.execute(
+        """SELECT r.*, e.sort_order FROM competition_results r
+           LEFT JOIN competition_events e ON e.id = r.competition_event_id
+           WHERE r.competition_id = ?
+           ORDER BY IFNULL(e.sort_order, 9999), r.event_name, r.round, r.place IS NULL, r.place""",
+        (competition["id"],)).fetchall()
+    headers = ["Event", "Round", "Place", "Athlete", "Team", "Country", "Mark", "Status", "Medal", "Records"]
+    table = [[r["event_name"] or "", RESULT_ROUNDS.get(r["round"], r["round"] or ""), r["place"] or "",
+              r["athlete_name"] or "", r["team_name"] or "", r["country"] or "",
+              r["result_time"] or (f"{r['score']:.2f}" if r["score"] is not None else ""),
+              RESULT_STATUS_LABELS.get(r["status"], r["status"]),
+              MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or ""] for r in rows]
+
+    tally = {}
+    for row in rows:
+        if not row["medal"]:
+            continue
+        team = row["team_name"] or row["country"] or "Unattached"
+        entry = tally.setdefault(team, {"gold": 0, "silver": 0, "bronze": 0})
+        entry[row["medal"]] += 1
+    ordered = sorted(tally.items(), key=lambda kv: (-kv[1]["gold"], -kv[1]["silver"], -kv[1]["bronze"], kv[0]))
+    medal_rows = [[index, team, counts["gold"], counts["silver"], counts["bronze"],
+                   counts["gold"] + counts["silver"] + counts["bronze"]]
+                  for index, (team, counts) in enumerate(ordered, start=1)]
+    records = [[r["event_name"] or "", r["athlete_name"] or r["team_name"] or "", r["result_time"] or "",
+                r["record_flag"] or ""] for r in rows if r["record_flag"]]
+    sheets = [("Medal tally", ["#", "Team", "Gold", "Silver", "Bronze", "Total"], medal_rows),
+              ("Results", headers, table),
+              ("Records", ["Event", "Who", "Mark", "Records"], records)]
+    return "Results & medal tally", headers, table, sheets
+
+
+def _financial_report(conn, competition, delegation_ids):
+    clause, params = _team_clause(delegation_ids)
+    rows = conn.execute(
+        f"""SELECT d.id, d.name AS team, d.noc_code, o.id AS order_id, o.total_amount, o.currency,
+                   o.payment_status, i.reference, i.status AS invoice_status, i.due_date,
+                   (SELECT IFNULL(SUM(p.amount), 0) FROM payments p
+                     WHERE p.order_id = o.id AND p.status = 'succeeded') AS received
+            FROM delegations d LEFT JOIN orders o ON o.id = d.order_id
+            LEFT JOIN invoices i ON i.id = o.invoice_id
+            WHERE d.competition_id = ?{clause} ORDER BY d.name""",
+        [competition["id"], *params]).fetchall()
+    headers = ["Team", "NOC", "Invoice", "Invoice status", "Due", "Currency", "Invoiced", "Received",
+               "Outstanding", "Payment status"]
+    table = []
+    for r in rows:
+        invoiced = r["total_amount"] or 0
+        received = r["received"] or 0
+        table.append([r["team"], r["noc_code"] or "", r["reference"] or "", r["invoice_status"] or "not issued",
+                      r["due_date"] or "", r["currency"] or competition["currency"],
+                      round(invoiced, 2), round(received, 2), round(invoiced - received, 2),
+                      r["payment_status"] or ""])
+    payments = conn.execute(
+        f"""SELECT d.name AS team, p.receipt_no, p.paid_at, p.method, p.amount, p.currency, p.status,
+                   p.reference
+            FROM payments p JOIN orders o ON o.id = p.order_id
+            JOIN delegations d ON d.id = o.delegation_id
+            WHERE d.competition_id = ?{clause} ORDER BY d.name, p.id""",
+        [competition["id"], *params]).fetchall()
+    sheets = [("Summary", headers, table),
+              ("Payments", ["Team", "Receipt", "Date", "Method", "Amount", "Currency", "Status", "Reference"],
+               [[p["team"], p["receipt_no"] or "", p["paid_at"] or "", p["method"], round(p["amount"], 2),
+                 p["currency"], p["status"], p["reference"] or ""] for p in payments])]
+    return "Financial", headers, table, sheets
+
+
+def _accommodation_report(conn, competition, delegation_ids):
+    clause, params = _team_clause(delegation_ids)
+    teams = conn.execute(
+        f"SELECT * FROM delegations d WHERE d.competition_id = ?{clause} ORDER BY d.name",
+        [competition["id"], *params]).fetchall()
+    headers = ["Team", "Service", "Room", "Occupant", "Category", "Nationality", "Passport / ID", "Dietary"]
+    table, booking_rows = [], []
+    for team in teams:
+        if not team["order_id"]:
+            continue
+        for line in rooming_plan(conn, team["order_id"]):
+            booking_rows.append([team["name"], line["code"] or "", line["description"],
+                                 len(line["units"]), line["capacity"] or "",
+                                 line.get("check_in") or "", line.get("check_out") or ""])
+            for unit in line["units"]:
+                if not unit["people"]:
+                    table.append([team["name"], line["description"], unit["label"], "(unassigned)", "", "", "", ""])
+                for person in unit["people"]:
+                    table.append([team["name"], line["description"], unit["label"], person["full_name"],
+                                  person.get("designation_code") or "", person.get("nationality") or "",
+                                  person.get("passport_no") or "", person.get("dietary") or ""])
+    sheets = [("Rooming list", headers, table),
+              ("Rooms booked", ["Team", "Code", "Service", "Rooms", "Beds per room", "Check in", "Check out"],
+               booking_rows)]
+    return "Accommodation & rooming", headers, table, sheets
+
+
+# --------------------------------------------------------------------------
 # Operations — what is actually happening today, across every order
 # --------------------------------------------------------------------------
 
@@ -10217,10 +10684,16 @@ async function downloadFile(path, filename) {
     throw new Error(message);
   }
   const blob = await res.blob();
+  // Prefer the name the server gave it — a report knows what it is called
+  // better than the URL does.
+  let served = null;
+  const disposition = res.headers.get("Content-Disposition") || "";
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  if (match) served = match[1];
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = filename || path.split("/").pop().split("?")[0];
+  link.download = filename || served || path.split("/").pop().split("?")[0];
   document.body.appendChild(link);
   link.click();
   link.remove();
@@ -13137,6 +13610,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
+      <button data-pane="reports">Reports</button>
     </div>
 
     <div id="pane-overview">
@@ -13321,6 +13795,19 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title"><div id="invitations-list"></div></div>
     </div>
 
+    <div id="pane-reports" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Reports</h2><span class="muted">Every team, in one file</span></div>
+        <p class="muted" style="margin-top:-6px;">Teams can pull the same reports for themselves, limited to
+          their own people and their own money.</p>
+        <div class="toolbar">
+          <select id="report-team"><option value="">All teams</option></select>
+        </div>
+        <div id="report-list"></div>
+        <div id="report-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
     <div id="pane-teams" style="display:none;">
       <div class="card"><div class="card-head"><h2>Registered teams</h2>
         <a class="btn small" id="entries-csv" href="#">Entries (CSV)</a></div>
@@ -13367,6 +13854,29 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("status-select").innerHTML = Object.entries(COMP_STATUS)
         .map(([key, label]) => `<option value="${key}" ${competition.status === key ? "selected" : ""}>${label}</option>`).join("");
       $("status-box").innerHTML = `<span class="badge" style="background:var(--st-confirmed-bg);color:var(--st-confirmed-ink)">${COMP_STATUS[competition.status]}</span>`;
+    }
+
+    /* ---------- reports ---------- */
+    async function loadReports() {
+      const meta = await api("/api/meta/reports");
+      if (!meta) return;
+      const teams = await api(`/api/delegations?competition_id=${competitionId}`);
+      $("report-team").innerHTML = `<option value="">All teams</option>` +
+        (teams ? teams.items.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("") : "");
+      $("report-list").innerHTML = `<table class="data"><thead><tr><th>Report</th><th>What's in it</th>
+          <th>Download</th></tr></thead><tbody>` +
+        meta.items.map((r) => `<tr>
+          <td><strong>${esc(r.label)}</strong></td>
+          <td class="muted">${esc(r.about)}</td>
+          <td class="nowrap">${meta.formats.map((f) =>
+            `<button class="small" data-report="${esc(r.kind)}" data-format="${esc(f)}">${f.toUpperCase()}</button>`
+          ).join(" ")}</td></tr>`).join("") + `</tbody></table>`;
+      document.querySelectorAll("[data-report]").forEach((btn) => btn.addEventListener("click", () => {
+        const team = $("report-team").value;
+        const query = `format=${btn.dataset.format}` + (team ? `&delegation_id=${team}` : "");
+        downloadFile(`/api/competitions/${competitionId}/reports/${btn.dataset.report}?${query}`)
+          .catch((e) => showError("report-error", e.message));
+      }));
     }
 
     /* ---------- deadlines ---------- */
@@ -13800,8 +14310,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams"]
+        ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "reports") await loadReports();
         if (btn.dataset.pane === "schedule") await loadPhases();
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
@@ -13971,6 +14482,12 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       <div id="submit-error" class="field-error" style="display:none"></div>
     </div>
 
+    <div class="card section-title" id="team-reports-card">
+      <div class="card-head"><h2>Reports</h2><span class="muted">Your team's own data</span></div>
+      <div id="team-report-list"></div>
+      <div id="team-report-error" class="field-error" style="display:none"></div>
+    </div>
+
     <div class="card section-title" id="phases-card" style="display:none;">
       <div class="card-head"><h2>What's due when</h2><span class="muted" id="team-phase-note"></span></div>
       <div id="team-phases"></div>
@@ -14100,6 +14617,24 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
           <td class="muted">${(d.zone_list || []).map((z) => esc(z.label)).join(", ")}</td>
           <td class="muted">${(d.privilege_list || []).map((x) => esc(x.label)).join(", ") || "—"}</td>
         </tr>`).join("") + `</tbody></table></details>`;
+    }
+
+    async function loadTeamReports() {
+      const comp = delegation.competition || {};
+      const meta = await api("/api/meta/reports");
+      if (!meta) return;
+      $("team-report-list").innerHTML = `<table class="data"><thead><tr><th>Report</th><th>What's in it</th>
+          <th>Download</th></tr></thead><tbody>` +
+        meta.items.map((r) => `<tr>
+          <td><strong>${esc(r.label)}</strong></td>
+          <td class="muted">${esc(r.about)}</td>
+          <td class="nowrap">${meta.formats.map((f) =>
+            `<button class="small" data-team-report="${esc(r.kind)}" data-format="${esc(f)}">${f.toUpperCase()}</button>`
+          ).join(" ")}</td></tr>`).join("") + `</tbody></table>`;
+      document.querySelectorAll("[data-team-report]").forEach((btn) => btn.addEventListener("click", () => {
+        downloadFile(`/api/competitions/${comp.id}/reports/${btn.dataset.teamReport}?format=${btn.dataset.format}`)
+          .catch((e) => showError("team-report-error", e.message));
+      }));
     }
 
     async function loadPhases() {
@@ -14467,7 +15002,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
-      loadTeamResults(); loadPhases();
+      loadTeamResults(); loadPhases(); loadTeamReports();
       if (!window.__draftsWatched) {
         window.__draftsWatched = true;
         const memberFields = ["m-designation", "m-name", "m-gender", "m-bulk"];
@@ -17363,6 +17898,67 @@ def run_selftest():
         check("the frontend can read the rounds and record types",
               any(r["code"] == "FIN" for r in meta_results["rounds"])
               and any(r["code"] == "WR" for r in meta_results["record_types"]), meta_results.keys())
+
+        # --- reports, in three formats, scoped by who is asking ---------------------------
+        status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
+        check("four reports are offered",
+              status == 200 and {k["kind"] for k in kinds["items"]}
+              == {"athletes", "results", "financial", "accommodation"}
+              and kinds["scope"] == "own", kinds)
+        status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
+        check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)
+
+        for fmt, signature, kind in (("csv", b"Team,NOC", "athletes"),
+                                     ("xlsx", b"PK", "athletes"),
+                                     ("pdf", b"%PDF", "athletes")):
+            response = client.get(f"/api/competitions/{comp_id}/reports/{kind}?format={fmt}",
+                                  headers={"Authorization": f"Bearer {staff_token}"})
+            check(f"the athlete report comes out as {fmt}",
+                  response.status_code == 200 and response.data.startswith(signature)
+                  and len(response.data) > 200, (response.status_code, response.data[:16]))
+        response = client.get(f"/api/competitions/{comp_id}/reports/athletes?format=xlsx",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        book = zipfile.ZipFile(io.BytesIO(response.data))
+        check("and the workbook is a real one, with a sheet per view",
+              book.testzip() is None and "xl/worksheets/sheet2.xml" in book.namelist()
+              and b"Jonas Lee" in book.read("xl/worksheets/sheet1.xml"), book.namelist())
+        response = client.get(f"/api/competitions/{comp_id}/reports/results?format=pdf",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        check("the PDF is well formed end to end",
+              response.data.startswith(b"%PDF-1.4") and response.data.rstrip().endswith(b"%%EOF")
+              and b"/Type /Catalog" in response.data, response.data[:20])
+
+        response = client.get(f"/api/competitions/{comp_id}/reports/athletes?format=csv",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        team_csv = response.get_data(as_text=True)
+        check("a federation's own report has its own people in it",
+              "Jonas Lee" in team_csv and "Singapore Aquatics" in team_csv, team_csv[:120])
+        check("and nobody else's", "Capped Federation" not in team_csv, team_csv[:200])
+        response = client.get(f"/api/competitions/{comp_id}/reports/athletes?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        all_csv = response.get_data(as_text=True)
+        check("while staff get every team in one file",
+              "Singapore Aquatics" in all_csv and "Capped Federation" in all_csv, all_csv[:80])
+        response = client.get(
+            f"/api/competitions/{comp_id}/reports/athletes?format=csv&delegation_id={delegation_id}",
+            headers={"Authorization": f"Bearer {staff_token}"})
+        check("and can still narrow to one",
+              "Capped Federation" not in response.get_data(as_text=True), True)
+        response = client.get(f"/api/competitions/{comp_id}/reports/financial?format=csv",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        finance_csv = response.get_data(as_text=True)
+        check("the financial report shows invoiced against received",
+              "Outstanding" in finance_csv and "Singapore Aquatics" in finance_csv
+              and "Capped Federation" not in finance_csv, finance_csv[:140])
+        response = client.get(f"/api/competitions/{comp_id}/reports/accommodation?format=csv",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("and the rooming report lists rooms and who is in them",
+              response.status_code == 200 and "Room" in response.get_data(as_text=True),
+              response.get_data(as_text=True)[:100])
+        status, _ = call("GET", f"/api/competitions/{comp_id}/reports/financial?format=csv", customer_token)
+        check("somebody with no team here gets nothing", status == 403, status)
+        status, data = call("GET", f"/api/competitions/{comp_id}/reports/athletes?format=docx", staff_token)
+        check("an unknown format is refused", status == 400, data)
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
