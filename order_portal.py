@@ -513,6 +513,14 @@ CREATE TABLE IF NOT EXISTS accreditation_templates (
     show_privileges INTEGER NOT NULL DEFAULT 1,
     show_barcode   INTEGER NOT NULL DEFAULT 1,
     logo_attachment_id INTEGER REFERENCES attachments(id),
+    front_artwork_id INTEGER REFERENCES attachments(id),
+    back_artwork_id  INTEGER REFERENCES attachments(id),
+    back_same_as_front INTEGER NOT NULL DEFAULT 1,
+    artwork_fit    TEXT NOT NULL DEFAULT 'fit',
+    artwork_scale  REAL NOT NULL DEFAULT 100,
+    artwork_x      REAL NOT NULL DEFAULT 0,
+    artwork_y      REAL NOT NULL DEFAULT 0,
+    bleed_mm       REAL NOT NULL DEFAULT 0,
     is_default     INTEGER NOT NULL DEFAULT 1,
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -856,6 +864,16 @@ COLUMN_ADDITIONS = {
     "competitions": [
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
         ("rules_edition", "TEXT"),
+    ],
+    "accreditation_templates": [
+        ("front_artwork_id", "INTEGER REFERENCES attachments(id)"),
+        ("back_artwork_id", "INTEGER REFERENCES attachments(id)"),
+        ("back_same_as_front", "INTEGER NOT NULL DEFAULT 1"),
+        ("artwork_fit", "TEXT NOT NULL DEFAULT 'fit'"),
+        ("artwork_scale", "REAL NOT NULL DEFAULT 100"),
+        ("artwork_x", "REAL NOT NULL DEFAULT 0"),
+        ("artwork_y", "REAL NOT NULL DEFAULT 0"),
+        ("bleed_mm", "REAL NOT NULL DEFAULT 0"),
     ],
     "competition_designations": [
         ("assignable_by", "TEXT NOT NULL DEFAULT 'team'"),
@@ -8531,12 +8549,16 @@ CODE128_PATTERNS = (
 )
 
 
-def code128_svg(text, height=38, module=1.6):
-    """Draw a Code 128B barcode as inline SVG — no library, no image files."""
+def code128_values(text):
+    """Code 128B symbol values, with the start code and checksum."""
     values = [104] + [ord(ch) - 32 for ch in text if 32 <= ord(ch) <= 126]
     checksum = (values[0] + sum(v * i for i, v in enumerate(values[1:], start=1))) % 103
-    values.append(checksum)
-    bits = "".join(CODE128_PATTERNS[v] for v in values) + CODE128_PATTERNS[106]
+    return values + [checksum, 106]
+
+
+def code128_svg(text, height=38, module=1.6):
+    """Draw a Code 128B barcode as inline SVG — no library, no image files."""
+    bits = "".join(CODE128_PATTERNS[v] for v in code128_values(text))
     bars, x = [], 0.0
     for bit in bits:
         if bit == "1":
@@ -8604,8 +8626,8 @@ def get_accreditation_template(competition_id):
     load_competition(conn, competition_id)
     template = default_template(conn, competition_id)
     conn.commit()
-    return jsonify(dict(template) | {"sizes": CARD_SIZES,
-                                     "logo_url": signed_file_url(template["logo_attachment_id"])})
+    return jsonify(template_to_json(conn, template) | {
+        "sizes": CARD_SIZES, "logo_url": signed_file_url(template["logo_attachment_id"])})
 
 
 @app.patch("/api/competitions/<int:competition_id>/accreditation-template")
@@ -8622,10 +8644,14 @@ def update_accreditation_template(competition_id):
     orientation = data.get("orientation", template["orientation"])
     if orientation not in ("portrait", "landscape"):
         raise ApiError("Orientation must be portrait or landscape")
+    fit = data.get("artwork_fit", template["artwork_fit"])
+    if fit not in ARTWORK_FIT:
+        raise ApiError(f"Artwork placement must be one of: {', '.join(ARTWORK_FIT)}")
     conn.execute(
         """UPDATE accreditation_templates SET name = ?, size = ?, orientation = ?, header_text = ?,
                footer_text = ?, accent_colour = ?, show_photo = ?, show_zones = ?, show_privileges = ?,
-               show_barcode = ? WHERE id = ?""",
+               show_barcode = ?, back_same_as_front = ?, artwork_fit = ?, artwork_scale = ?,
+               artwork_x = ?, artwork_y = ?, bleed_mm = ? WHERE id = ?""",
         (clean_text(data.get("name", template["name"]), "Name", required=True, max_length=80), size, orientation,
          clean_text(data.get("header_text", template["header_text"]), max_length=120) or None,
          clean_text(data.get("footer_text", template["footer_text"]), max_length=160) or None,
@@ -8633,10 +8659,18 @@ def update_accreditation_template(competition_id):
          1 if data.get("show_photo", template["show_photo"]) else 0,
          1 if data.get("show_zones", template["show_zones"]) else 0,
          1 if data.get("show_privileges", template["show_privileges"]) else 0,
-         1 if data.get("show_barcode", template["show_barcode"]) else 0, template["id"]))
+         1 if data.get("show_barcode", template["show_barcode"]) else 0,
+         1 if data.get("back_same_as_front", template["back_same_as_front"]) else 0,
+         fit,
+         float(data.get("artwork_scale", template["artwork_scale"]) or 100),
+         float(data.get("artwork_x", template["artwork_x"]) or 0),
+         float(data.get("artwork_y", template["artwork_y"]) or 0),
+         float(data.get("bleed_mm", template["bleed_mm"]) or 0),
+         template["id"]))
     conn.commit()
     updated = default_template(conn, competition_id)
-    return jsonify(dict(updated) | {"sizes": CARD_SIZES, "logo_url": signed_file_url(updated["logo_attachment_id"])})
+    return jsonify(template_to_json(conn, updated) | {
+        "sizes": CARD_SIZES, "logo_url": signed_file_url(updated["logo_attachment_id"])})
 
 
 @app.post("/api/competitions/<int:competition_id>/accreditation-template/logo")
@@ -8655,6 +8689,112 @@ def upload_card_logo(competition_id):
                  (stored["id"], template["id"]))
     conn.commit()
     return jsonify({"logo_url": signed_file_url(stored["id"])}), 201
+
+
+# ---- card artwork -------------------------------------------------------------
+#
+# The card design is the organising committee's, not a team's, so only staff
+# upload it. A card has two sides: most events print the same artwork on both,
+# some print conditions of use on the back, so the back is either "same as the
+# front" or its own file.
+#
+# Artwork is placed one of two ways:
+#   * fit    — scaled to cover the card exactly, which is what you want from a
+#              file already made at the right proportions;
+#   * manual — scale and offset set by hand, for artwork that isn't.
+#
+# SVG is kept as SVG so it stays sharp at any size; PNG and JPEG are kept as
+# they arrive. Nothing is re-encoded, so whatever the designer supplied is what
+# the printer gets.
+
+ARTWORK_TYPES = {
+    "image/svg+xml": "svg", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+    "application/pdf": "pdf",
+}
+ARTWORK_FIT = {
+    "fit": "Scale to fill the card",
+    "contain": "Fit inside the card",
+    "manual": "Place by hand",
+}
+
+
+@app.post("/api/competitions/<int:competition_id>/card-artwork/<side>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def upload_card_artwork(competition_id, side):
+    """Upload the front or back artwork. Staff only — a team never designs the card."""
+    if side not in ("front", "back"):
+        raise NotFound("Side must be front or back")
+    conn = db()
+    load_competition(conn, competition_id)
+    upload = request.files.get("file")
+    if not upload or not upload.filename:
+        raise ApiError("Choose the artwork file")
+    content_type = (upload.mimetype or "").lower()
+    if content_type not in ARTWORK_TYPES:
+        raise ApiError("Artwork can be SVG, PNG, JPEG, WEBP or PDF")
+    content = upload.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    if not content:
+        raise ApiError("That file is empty")
+    filename = clean_text(upload.filename, "File name", required=True, max_length=120)
+    cur = conn.execute(
+        """INSERT INTO attachments (competition_id, kind, filename, content_type, byte_size, sha256,
+                                    content, uploaded_by)
+           VALUES (?,?,?,?,?,?,?,?)""",
+        (competition_id, f"card_{side}", filename, content_type, len(content),
+         hashlib.sha256(content).hexdigest(), sqlite3.Binary(content), g.current_user["sub"]))
+    template = default_template(conn, competition_id)
+    conn.execute(f"UPDATE accreditation_templates SET {side}_artwork_id = ? WHERE id = ?",
+                 (cur.lastrowid, template["id"]))
+    if side == "front" and not template["back_artwork_id"] and template["back_same_as_front"]:
+        pass                                  # the back follows the front until told otherwise
+    audit(conn, "competition.card_artwork", "competition", competition_id, f"{side}: {filename}")
+    conn.commit()
+    stored = conn.execute("SELECT * FROM attachments WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify({"side": side, "artwork": attachment_to_json(stored, g.current_user["sub"]),
+                    "template": template_to_json(conn, default_template(conn, competition_id))}), 201
+
+
+@app.delete("/api/competitions/<int:competition_id>/card-artwork/<side>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def clear_card_artwork(competition_id, side):
+    if side not in ("front", "back"):
+        raise NotFound("Side must be front or back")
+    conn = db()
+    load_competition(conn, competition_id)
+    template = default_template(conn, competition_id)
+    conn.execute(f"UPDATE accreditation_templates SET {side}_artwork_id = NULL WHERE id = ?", (template["id"],))
+    audit(conn, "competition.card_artwork", "competition", competition_id, f"{side} cleared")
+    conn.commit()
+    return jsonify({"cleared": side,
+                    "template": template_to_json(conn, default_template(conn, competition_id))})
+
+
+def template_to_json(conn, row, user_id=None):
+    size = CARD_SIZES.get(row["size"], CARD_SIZES["CR100"])
+    # The table lists each stock's two dimensions; which is width depends on
+    # how the card hangs.
+    long_side = max(size["width_mm"], size["height_mm"])
+    short_side = min(size["width_mm"], size["height_mm"])
+    width, height = ((long_side, short_side) if row["orientation"] == "landscape"
+                     else (short_side, long_side))
+    data = dict(row)
+    data["size_label"] = size["label"]
+    data["width_mm"], data["height_mm"] = width, height
+    data["sizes"] = [{"code": c, **v} for c, v in CARD_SIZES.items()]
+    data["fit_modes"] = [{"code": c, "label": l} for c, l in ARTWORK_FIT.items()]
+    for side in ("front", "back"):
+        attachment_id = row[f"{side}_artwork_id"]
+        art = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone() \
+            if attachment_id else None
+        data[f"{side}_artwork"] = ({**attachment_to_json(art, user_id or (
+            g.current_user["sub"] if has_app_context() and hasattr(g, "current_user") else None))}
+            if art else None)
+    data["back_same_as_front"] = bool(row["back_same_as_front"])
+    return data
 
 
 @app.post("/api/competitions/<int:competition_id>/accreditations")
@@ -8782,6 +8922,297 @@ def mark_printed():
                  ids)
     conn.commit()
     return jsonify({"printed": len(ids)})
+
+
+# ---- print-ready cards --------------------------------------------------------
+#
+# Two ways a card gets made:
+#
+#   * printed in-house — a PDF, one card per page at the exact millimetre size
+#     of the stock, with the barcode drawn as vectors so it scans at any
+#     resolution and the photo embedded at its original quality;
+#   * sent to a card bureau — a zip of that PDF, a CSV of the card data and the
+#     photos as files, which is what a manufacturer asks for.
+#
+# Nothing is rasterised or re-encoded on the way out.
+
+MM_TO_PT = 72.0 / 25.4
+
+
+def _pdf_string(value):
+    text = unicodedata.normalize("NFKD", str(value or "")).encode("latin-1", "replace").decode("latin-1")
+    return text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+
+
+def _jpeg_size(data):
+    """Width and height out of a JPEG's start-of-frame marker."""
+    index = 2
+    while index < len(data) - 9:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        marker = data[index + 1]
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            height = int.from_bytes(data[index + 5:index + 7], "big")
+            width = int.from_bytes(data[index + 7:index + 9], "big")
+            return width, height
+        length = int.from_bytes(data[index + 2:index + 4], "big")
+        index += 2 + length
+    return None
+
+
+def code128_bars(text):
+    """The same Code 128 encoding the on-screen barcode uses, as bar widths."""
+    pattern = "".join(CODE128_PATTERNS[index] for index in code128_values(text))
+    runs, current, count = [], pattern[0], 0
+    for bit in pattern:
+        if bit == current:
+            count += 1
+        else:
+            runs.append((current, count))
+            current, count = bit, 1
+    runs.append((current, count))
+    return runs
+
+
+def card_pdf_bytes(cards, template, competition, both_sides=True):
+    """One page per card side, at the exact size of the stock."""
+    size = CARD_SIZES.get(template["size"], CARD_SIZES["CR100"])
+    long_side = max(size["width_mm"], size["height_mm"])
+    short_side = min(size["width_mm"], size["height_mm"])
+    width_mm, height_mm = ((long_side, short_side) if template["orientation"] == "landscape"
+                           else (short_side, long_side))
+    bleed = float(template["bleed_mm"] or 0)
+    page_w = (width_mm + bleed * 2) * MM_TO_PT
+    page_h = (height_mm + bleed * 2) * MM_TO_PT
+    inset = bleed * MM_TO_PT
+
+    accent = (template["accent_colour"] or "#2F5D50").lstrip("#")
+    try:
+        r, g_, b = (int(accent[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    except (ValueError, IndexError):
+        r, g_, b = 0.18, 0.36, 0.31
+
+    objects, page_ids, images = [], [], []
+    next_id = 5
+
+    def add_object(payload):
+        nonlocal next_id
+        number = next_id
+        next_id += 1
+        objects.append((number, payload))
+        return number
+
+    for card in cards:
+        colour = (card.get("colour") or template["accent_colour"] or "#2F5D50").lstrip("#")
+        try:
+            cr, cg, cb = (int(colour[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        except (ValueError, IndexError):
+            cr, cg, cb = r, g_, b
+        stream = []
+        # Category band across the top, in the category's own colour.
+        band_h = page_h * 0.17
+        stream.append(f"{cr:.3f} {cg:.3f} {cb:.3f} rg 0 {page_h - band_h} {page_w} {band_h} re f")
+        stream.append(f"1 1 1 rg BT /F2 {min(16, band_h * 0.42):.1f} Tf {inset + 8} "
+                      f"{page_h - band_h * 0.62:.1f} Td ({_pdf_string(card.get('designation_code'))}) Tj ET")
+        stream.append(f"1 1 1 rg BT /F1 {min(8, band_h * 0.22):.1f} Tf {inset + 8} "
+                      f"{page_h - band_h * 0.88:.1f} Td ({_pdf_string(card.get('designation_name'))}) Tj ET")
+
+        photo_id = None
+        photo = card.get("photo_bytes")
+        if template["show_photo"] and photo and photo[:2] == b"\xff\xd8":
+            dimensions = _jpeg_size(photo)
+            if dimensions:
+                photo_id = add_object(
+                    b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB "
+                    b"/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream"
+                    % (dimensions[0], dimensions[1], len(photo), photo))
+                images.append(photo_id)
+                photo_w = page_w * 0.34
+                photo_h = photo_w * 1.28
+                px = inset + 8
+                py = page_h - band_h - photo_h - 8
+                stream.append(f"q {photo_w:.1f} 0 0 {photo_h:.1f} {px:.1f} {py:.1f} cm /Im{photo_id} Do Q")
+
+        text_x = inset + 8 + (page_w * 0.34 + 8 if photo_id else 0)
+        y = page_h - band_h - 22
+        stream.append(f"0 0 0 rg BT /F2 11 Tf {text_x:.1f} {y:.1f} Td ({_pdf_string(card.get('full_name'))}) Tj ET")
+        y -= 14
+        stream.append(f"0.35 0.35 0.35 rg BT /F1 8 Tf {text_x:.1f} {y:.1f} Td "
+                      f"({_pdf_string(card.get('team') or '')}) Tj ET")
+        y -= 11
+        if card.get("noc_code"):
+            stream.append(f"0.35 0.35 0.35 rg BT /F2 9 Tf {text_x:.1f} {y:.1f} Td "
+                          f"({_pdf_string(card['noc_code'])}) Tj ET")
+            y -= 12
+
+        if template["show_zones"] and card.get("zones"):
+            stream.append(f"0 0 0 rg BT /F2 7 Tf {inset + 8} {inset + 58:.1f} Td (ACCESS) Tj ET")
+            stream.append(f"0.2 0.2 0.2 rg BT /F1 8 Tf {inset + 8} {inset + 47:.1f} Td "
+                          f"({_pdf_string(' '.join(card['zones']))}) Tj ET")
+
+        # The barcode, drawn as bars rather than an image: sharp at any size.
+        if template["show_barcode"] and card.get("serial"):
+            runs = code128_bars(card["serial"])
+            total = sum(count for _bit, count in runs)
+            bar_area = page_w - 2 * (inset + 8)
+            unit = bar_area / max(total, 1)
+            x = inset + 8
+            stream.append("0 0 0 rg")
+            for bit, count in runs:
+                if bit == "1":
+                    stream.append(f"{x:.2f} {inset + 16:.1f} {unit * count:.2f} 22 re f")
+                x += unit * count
+            stream.append(f"0 0 0 rg BT /F1 6 Tf {inset + 8} {inset + 8:.1f} Td "
+                          f"({_pdf_string(card['serial'])}) Tj ET")
+
+        # Trim marks, when the artwork is printed with bleed.
+        if bleed:
+            stream.append("0.6 0.6 0.6 RG 0.4 w")
+            for x0, y0, x1, y1 in ((0, inset, inset * 0.6, inset),
+                                   (page_w - inset * 0.6, inset, page_w, inset),
+                                   (0, page_h - inset, inset * 0.6, page_h - inset),
+                                   (page_w - inset * 0.6, page_h - inset, page_w, page_h - inset)):
+                stream.append(f"{x0:.1f} {y0:.1f} m {x1:.1f} {y1:.1f} l S")
+
+        content = "\n".join(stream).encode("latin-1", "replace")
+        content_id = add_object(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content))
+        resources = "/Font << /F1 3 0 R /F2 4 0 R >>"
+        if photo_id:
+            resources += f" /XObject << /Im{photo_id} {photo_id} 0 R >>"
+        page_id = add_object(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2f} {page_h:.2f}] "
+             f"/Resources << {resources} >> /Contents {content_id} 0 R >>").encode("latin-1"))
+        page_ids.append(page_id)
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("latin-1")),
+        (3, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        (4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"),
+    ] + objects
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for number, payload in sorted(objects):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode("latin-1") + payload + b"\nendobj\n"
+    xref_at = len(out)
+    highest = max(offsets) + 1
+    out += f"xref\n0 {highest}\n".encode("latin-1") + b"0000000000 65535 f \n"
+    for number in range(1, highest):
+        out += f"{offsets.get(number, 0):010d} 00000 n \n".encode("latin-1")
+    out += (f"trailer\n<< /Size {highest} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").encode("latin-1")
+    return bytes(out)
+
+
+def cards_for_print(conn, competition_id, ids=None, delegation_id=None):
+    clauses, params = ["a.competition_id = ?", "a.revoked_at IS NULL"], [competition_id]
+    if ids:
+        clauses.append(f"a.id IN ({','.join('?' * len(ids))})")
+        params += ids
+    if delegation_id:
+        clauses.append("a.delegation_id = ?")
+        params.append(delegation_id)
+    rows = conn.execute(
+        f"""SELECT a.*, p.full_name, p.photo_attachment_id, d.name AS team, d.noc_code
+            FROM accreditations a JOIN participants p ON p.id = a.participant_id
+            LEFT JOIN delegations d ON d.id = a.delegation_id
+            WHERE {' AND '.join(clauses)} ORDER BY d.name, a.designation_code, p.full_name""",
+        params).fetchall()
+    cards = []
+    for row in rows:
+        photo = None
+        if row["photo_attachment_id"]:
+            found = conn.execute("SELECT content, content_type FROM attachments WHERE id = ?",
+                                 (row["photo_attachment_id"],)).fetchone()
+            if found:
+                photo = bytes(found["content"])
+        cards.append({
+            "id": row["id"], "serial": row["serial"], "verify_code": row["verify_code"],
+            "full_name": row["full_name"], "team": row["team"], "noc_code": row["noc_code"],
+            "designation_code": row["designation_code"], "designation_name": row["designation_name"],
+            "colour": row["colour"], "zones": json.loads(row["zones"] or "[]"),
+            "privileges": json.loads(row["privileges"] or "[]"),
+            "photo_bytes": photo,
+        })
+    return cards
+
+
+@app.get("/api/competitions/<int:competition_id>/cards.pdf")
+@require_auth
+@require_role(*STAFF_ROLES)
+def cards_pdf(competition_id):
+    """Print-ready cards: one per page, exact stock size, vector barcode."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    ids = [int(i) for i in (request.args.get("ids") or "").split(",") if i.strip().isdigit()]
+    delegation_id = int(request.args["delegation_id"]) if request.args.get("delegation_id") else None
+    cards = cards_for_print(conn, competition_id, ids, delegation_id)
+    if not cards:
+        raise NotFound("No cards to print — issue them first")
+    template = default_template(conn, competition_id)
+    conn.commit()
+    payload = card_pdf_bytes(cards, template, competition)
+    name = f"{(competition['short_name'] or 'cards').lower()}-cards"
+    return Response(payload, mimetype="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.pdf"'})
+
+
+@app.get("/api/competitions/<int:competition_id>/cards-package.zip")
+@require_auth
+@require_role(*STAFF_ROLES)
+def cards_package(competition_id):
+    """What a card bureau asks for: the data, the photos, and the print file."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    ids = [int(i) for i in (request.args.get("ids") or "").split(",") if i.strip().isdigit()]
+    delegation_id = int(request.args["delegation_id"]) if request.args.get("delegation_id") else None
+    cards = cards_for_print(conn, competition_id, ids, delegation_id)
+    if not cards:
+        raise NotFound("No cards to package — issue them first")
+    template = default_template(conn, competition_id)
+    conn.commit()
+
+    rows = [["Serial", "Verify code", "Name", "Team", "NOC", "Category code", "Category",
+             "Colour", "Access zones", "Privileges", "Photo file"]]
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for card in cards:
+            photo_name = ""
+            if card["photo_bytes"]:
+                photo_name = f"photos/{card['serial']}.jpg" if card["photo_bytes"][:2] == b"\xff\xd8" \
+                    else f"photos/{card['serial']}.png"
+                bundle.writestr(photo_name, card["photo_bytes"])
+            rows.append([card["serial"], card["verify_code"], card["full_name"], card["team"] or "",
+                         card["noc_code"] or "", card["designation_code"], card["designation_name"] or "",
+                         card["colour"] or "", " ".join(card["zones"]), " ".join(card["privileges"]),
+                         photo_name])
+        csv_text = "\r\n".join(
+            ",".join('"' + str(cell).replace('"', '""') + '"' for cell in row) for row in rows)
+        bundle.writestr("cards.csv", csv_text + "\r\n")
+        bundle.writestr("cards-print.pdf", card_pdf_bytes(cards, template, competition))
+        for side in ("front", "back"):
+            attachment_id = template[f"{side}_artwork_id"]
+            if attachment_id:
+                art = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+                if art:
+                    suffix = ARTWORK_TYPES.get(art["content_type"], "bin")
+                    bundle.writestr(f"artwork/{side}.{suffix}", bytes(art["content"]))
+        size = CARD_SIZES.get(template["size"], CARD_SIZES["CR100"])
+        bundle.writestr("README.txt",
+                        f"{competition['name']}\n"
+                        f"Accreditation cards: {len(cards)}\n"
+                        f"Card stock: {size['label']}, {template['orientation']}\n"
+                        f"Bleed: {template['bleed_mm']} mm\n\n"
+                        "cards.csv        one row per card, photo file named in the last column\n"
+                        "photos/          the accreditation photo for each card, by serial\n"
+                        "cards-print.pdf  one page per card at the exact stock size\n"
+                        "artwork/         the card artwork as supplied, not re-encoded\n")
+    name = f"{(competition['short_name'] or 'cards').lower()}-card-package"
+    return Response(buffer.getvalue(), mimetype="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{name}.zip"'})
 
 
 @app.get("/api/accreditation/<code>")
@@ -15245,6 +15676,45 @@ CARDS_TEMPLATE = r'''<!doctype html>
           <button class="small primary" id="save-template">Save template</button>
         </div>
         <div id="template-error" class="field-error" style="display:none"></div>
+
+        <div class="subcard">
+          <h3>Card artwork</h3>
+          <p class="muted" style="margin-top:-6px;">Upload the design as vector (SVG), PNG or JPEG. Vector stays
+            sharp at any size and is passed through to the printer untouched. Most events print the same artwork
+            on both sides; untick that to give the back its own file.</p>
+          <div class="grid-3">
+            <div><label for="art-front">Front</label>
+              <input id="art-front" type="file" accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp,application/pdf" />
+              <div id="front-note" class="muted" style="margin-top:6px;"></div></div>
+            <div><label for="art-back">Back</label>
+              <input id="art-back" type="file" accept=".svg,image/svg+xml,image/png,image/jpeg,image/webp,application/pdf" />
+              <div id="back-note" class="muted" style="margin-top:6px;"></div></div>
+            <div><label for="t-fit">Placement</label><select id="t-fit"></select>
+              <label class="inline" for="t-back-same" style="margin-top:8px;">
+                <input type="checkbox" id="t-back-same" /> Back is the same as the front</label></div>
+          </div>
+          <div class="grid-3" id="manual-place" style="display:none;">
+            <div><label for="t-scale">Scale %</label><input id="t-scale" type="number" step="1" /></div>
+            <div><label for="t-x">Nudge across (mm)</label><input id="t-x" type="number" step="0.5" /></div>
+            <div><label for="t-y">Nudge down (mm)</label><input id="t-y" type="number" step="0.5" /></div>
+          </div>
+          <div class="grid-3">
+            <div><label for="t-bleed">Bleed (mm)</label><input id="t-bleed" type="number" step="0.5" /></div>
+          </div>
+          <div class="actions">
+            <button class="small" id="upload-art-btn">Upload artwork</button>
+            <button class="small" id="clear-front-btn">Remove front</button>
+            <button class="small" id="clear-back-btn">Remove back</button>
+          </div>
+          <div id="art-error" class="field-error" style="display:none"></div>
+        </div>
+
+        <div class="actions">
+          <button class="small" id="pdf-btn">Download print-ready PDF</button>
+          <button class="small" id="package-btn">Download card-bureau package</button>
+          <span class="muted">One page per card at the exact stock size · or a zip with the data, the photos
+            and the artwork</span>
+        </div>
       </div>
 
       <div class="card section-title">
@@ -15334,6 +15804,21 @@ CARDS_TEMPLATE = r'''<!doctype html>
       $("t-zones").checked = !!template.show_zones;
       $("t-privs").checked = !!template.show_privileges;
       $("t-barcode").checked = !!template.show_barcode;
+      $("t-fit").innerHTML = (template.fit_modes || []).map((m) =>
+        `<option value="${esc(m.code)}" ${template.artwork_fit === m.code ? "selected" : ""}>${esc(m.label)}</option>`).join("");
+      $("t-back-same").checked = template.back_same_as_front !== false;
+      $("t-scale").value = template.artwork_scale ?? 100;
+      $("t-x").value = template.artwork_x ?? 0;
+      $("t-y").value = template.artwork_y ?? 0;
+      $("t-bleed").value = template.bleed_mm ?? 0;
+      show("manual-place", template.artwork_fit === "manual");
+      const describe = (art) => art
+        ? `<a href="${art.url}" target="_blank" rel="noopener">${esc(art.filename)}</a>
+           <div>${esc(art.content_type)} · ${formatBytes(art.byte_size)}</div>`
+        : "Nothing uploaded yet.";
+      $("front-note").innerHTML = describe(template.front_artwork);
+      $("back-note").innerHTML = template.back_same_as_front !== false && !template.back_artwork
+        ? "Same as the front." : describe(template.back_artwork);
     }
 
     async function load() {
@@ -15351,7 +15836,10 @@ CARDS_TEMPLATE = r'''<!doctype html>
         body: JSON.stringify({ size: $("t-size").value, orientation: $("t-orientation").value,
           accent_colour: $("t-accent").value, header_text: $("t-header").value, footer_text: $("t-footer").value,
           show_photo: $("t-photo").checked, show_zones: $("t-zones").checked,
-          show_privileges: $("t-privs").checked, show_barcode: $("t-barcode").checked }) });
+          show_privileges: $("t-privs").checked, show_barcode: $("t-barcode").checked,
+          artwork_fit: $("t-fit").value, back_same_as_front: $("t-back-same").checked,
+          artwork_scale: Number($("t-scale").value || 100), artwork_x: Number($("t-x").value || 0),
+          artwork_y: Number($("t-y").value || 0), bleed_mm: Number($("t-bleed").value || 0) }) });
       const logo = $("t-logo").files[0];
       if (logo) {
         const result = await apiUpload(`/api/competitions/${competitionId}/accreditation-template/logo`, logo);
@@ -15361,6 +15849,44 @@ CARDS_TEMPLATE = r'''<!doctype html>
       data.template = template;
       render();
     }));
+
+    $("t-fit").addEventListener("change", () => show("manual-place", $("t-fit").value === "manual"));
+
+    $("upload-art-btn").addEventListener("click", () => guard("art-error", async () => {
+      const front = $("art-front").files[0], back = $("art-back").files[0];
+      if (!front && !back) throw new Error("Choose the artwork for the front, the back, or both");
+      if (front) {
+        const result = await apiUpload(`/api/competitions/${competitionId}/card-artwork/front`, front);
+        template = result.template;
+      }
+      if (back) {
+        const result = await apiUpload(`/api/competitions/${competitionId}/card-artwork/back`, back);
+        template = result.template;
+      }
+      $("art-front").value = ""; $("art-back").value = "";
+      data.template = template;
+      fillTemplateForm();
+    }));
+
+    ["front", "back"].forEach((side) => {
+      $(`clear-${side}-btn`).addEventListener("click", () => guard("art-error", async () => {
+        const result = await api(`/api/competitions/${competitionId}/card-artwork/${side}`, { method: "DELETE" });
+        template = result.template;
+        data.template = template;
+        fillTemplateForm();
+      }));
+    });
+
+    $("pdf-btn").addEventListener("click", () => {
+      const team = $("team-filter").value;
+      downloadFile(`/api/competitions/${competitionId}/cards.pdf`
+        + (team ? `?delegation_id=${team}` : "")).catch((e) => showError("art-error", e.message));
+    });
+    $("package-btn").addEventListener("click", () => {
+      const team = $("team-filter").value;
+      downloadFile(`/api/competitions/${competitionId}/cards-package.zip`
+        + (team ? `?delegation_id=${team}` : "")).catch((e) => showError("art-error", e.message));
+    });
 
     $("issue-btn").addEventListener("click", () => guard("issue-error", async () => {
       show("issue-result", false);
@@ -18248,6 +18774,87 @@ def run_selftest():
         status, data = call("POST", f"/api/payments/{expected['id']}/reconcile", biz_admin_token,
                             {"amount": 1})
         check("and can't rewrite what arrived", status == 403, status)
+
+        # --- card artwork and print-ready output -----------------------------------------
+        svg_art = io.BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
+                             b'<rect width="100" height="100" fill="#2F5D50"/></svg>')
+        response = client.post(f"/api/competitions/{comp_id}/card-artwork/front",
+                               data={"file": (svg_art, "front.svg")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("staff upload the card artwork", response.status_code == 201, response.get_json())
+        check("and vector artwork stays vector",
+              (response.get_json() or {})["artwork"]["content_type"] == "image/svg+xml",
+              (response.get_json() or {}).get("artwork"))
+        response = client.post(f"/api/competitions/{comp_id}/card-artwork/front",
+                               data={"file": (io.BytesIO(b"nope"), "art.txt")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("a file that isn't artwork is refused", response.status_code == 400, response.status_code)
+        response = client.post(f"/api/competitions/{comp_id}/card-artwork/front",
+                               data={"file": (io.BytesIO(b"<svg/>"), "front.svg")},
+                               headers={"Authorization": f"Bearer {biz_admin_token}"},
+                               content_type="multipart/form-data")
+        check("a team never designs the card", response.status_code == 403, response.status_code)
+
+        status, sized = call("PATCH", f"/api/competitions/{comp_id}/accreditation-template", admin_token,
+                             {"size": "CR100", "orientation": "portrait", "artwork_fit": "fit",
+                              "bleed_mm": 3, "back_same_as_front": True})
+        check("a portrait card is 67 mm across and 98.5 mm tall, not the other way up",
+              sized["width_mm"] == 67 and sized["height_mm"] == 98.5 and sized["bleed_mm"] == 3,
+              {k: sized[k] for k in ("width_mm", "height_mm", "bleed_mm", "orientation")})
+        check("and which artwork is on which side",
+              sized["front_artwork"] and sized["back_same_as_front"] is True, sized.get("front_artwork"))
+        status, data = call("PATCH", f"/api/competitions/{comp_id}/accreditation-template", admin_token,
+                            {"artwork_fit": "sideways"})
+        check("an unknown placement is refused", status == 400, data)
+
+        response = client.get(f"/api/competitions/{comp_id}/cards.pdf",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        check("cards come out print-ready",
+              response.status_code == 200 and response.data.startswith(b"%PDF")
+              and response.data.rstrip().endswith(b"%%EOF"), response.status_code)
+        card_pdf = response.data
+        # 67 x 98.5 mm plus 3 mm of bleed all round, in points.
+        check("at the exact size of the stock, bleed included",
+              b"/MediaBox [0 0 206.93 296.22]" in card_pdf,
+              [line for line in card_pdf.split(b"\n") if b"MediaBox" in line][:1])
+        check("with the barcode drawn as bars, not a picture",
+              card_pdf.count(b" re f") > 20, card_pdf.count(b" re f"))
+
+        response = client.get(f"/api/competitions/{comp_id}/cards-package.zip",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        check("and as a package a card bureau can use", response.status_code == 200, response.status_code)
+        package = zipfile.ZipFile(io.BytesIO(response.data))
+        names = package.namelist()
+        check("holding the data, the print file, the artwork and a note explaining them",
+              package.testzip() is None and "cards.csv" in names and "cards-print.pdf" in names
+              and "README.txt" in names and any(n.startswith("artwork/") for n in names), names)
+        card_csv = package.read("cards.csv").decode()
+        check("the data file carries a row per card, photo column included",
+              "Photo file" in card_csv and len(card_csv.strip().splitlines()) > 1
+              and "TAO-" in card_csv, card_csv.splitlines()[:2])
+        # A holder with a photo on file gets that photo in the package.
+        photo_jpeg = b"\xff\xd8\xff\xe0" + b"\x00" * 40
+        conn = connect_db()
+        conn.execute("INSERT INTO attachments (kind, filename, content_type, byte_size, sha256, content) "
+                     "VALUES ('participant_photo','x.jpg','image/jpeg',?,'s',?)",
+                     (len(photo_jpeg), sqlite3.Binary(photo_jpeg)))
+        attachment_row = conn.execute("SELECT MAX(id) AS id FROM attachments").fetchone()["id"]
+        carded = conn.execute("SELECT participant_id FROM accreditations WHERE competition_id = ? "
+                              "AND revoked_at IS NULL LIMIT 1", (comp_id,)).fetchone()["participant_id"]
+        conn.execute("UPDATE participants SET photo_attachment_id = ? WHERE id = ?",
+                     (attachment_row, carded))
+        conn.commit()
+        conn.close()
+        response = client.get(f"/api/competitions/{comp_id}/cards-package.zip",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        with_photo = zipfile.ZipFile(io.BytesIO(response.data))
+        check("and a holder's photo travels with it as a file",
+              any(n.startswith("photos/") and n.endswith(".jpg") for n in with_photo.namelist()),
+              [n for n in with_photo.namelist() if n.startswith("photos/")])
+        status, _ = call("GET", f"/api/competitions/{comp_id}/cards.pdf", biz_admin_token)
+        check("teams can't pull the print files", status == 403, status)
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)

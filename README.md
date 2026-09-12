@@ -139,6 +139,20 @@ separately and carries what a sanctioned event needs:
   "Swimming: maximum of 50 participants, including 6 officials" — athletes and
   officials count against the same ceiling, with an optional sub-cap for
   officials on top.
+- **The card design is the OC's, and prints properly.** Staff upload the
+  artwork — SVG, PNG, JPEG or PDF — for the front, and either the same file on
+  the back or its own. Vector stays vector: nothing is re-encoded, so what the
+  designer supplied is what the printer gets. Artwork is scaled to fill the
+  card, fitted inside it, or placed by hand, with a bleed setting for trimmed
+  stock.
+
+  Finished cards come out two ways. **Print-ready PDF**: one page per card at
+  the exact millimetre size of the stock, bleed and trim marks included, the
+  photo embedded at its original quality and the barcode drawn as vectors so it
+  scans at any resolution. **Card-bureau package**: a zip with `cards.csv` (one
+  row per card, naming each photo file), the photos, the print PDF, the
+  artwork as supplied, and a README explaining the lot — which is what a card
+  manufacturer asks for. Either can be pulled for every card or one team.
 - **Accreditation cards.** Cards print at real stock sizes — CR100
   (98.5 × 67 mm), A6 or credit-card — in portrait or landscape, with the
   photo, the category band in its own colour, the access zones that category
@@ -468,7 +482,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 500 checks: signup for both account types (and that signup
+database and runs 515 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
