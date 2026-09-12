@@ -300,6 +300,13 @@ books.
   nosniff so nothing uploaded can execute.
 - **Messages per order,** with staff-only internal notes, replacing the
   email thread that usually lives outside the system.
+- **Half-filled forms survive a closed laptop.** A team manager entering twenty
+  athletes should not lose the lot to a shut lid. Long forms save what has been
+  typed as it is typed, and offer it back on return — "you have an unfinished
+  entry from 20 minutes ago: pick it up, or start fresh". A draft belongs to one
+  person and nobody else can read it, submitting the form clears it because the
+  real row now exists, and anything nobody came back to is swept away after 12
+  hours (`PORTAL_DRAFT_TTL_HOURS`).
 - **Notifications in the portal and by email.** The bell is always there;
   when SMTP is configured, quotes, status changes, payments, invoices and
   messages also go out by email. Messages are queued to an outbox and sent by
@@ -439,7 +446,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 464 checks: signup for both account types (and that signup
+database and runs 473 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

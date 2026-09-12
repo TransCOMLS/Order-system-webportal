@@ -304,6 +304,17 @@ CREATE TABLE IF NOT EXISTS competition_disciplines (
     UNIQUE (competition_id, discipline)
 );
 
+CREATE TABLE IF NOT EXISTS form_drafts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL REFERENCES users(id),
+    draft_key  TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    label      TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_id, draft_key)
+);
+
 CREATE TABLE IF NOT EXISTS competition_phases (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -739,6 +750,7 @@ CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competit
 CREATE INDEX IF NOT EXISTS idx_age_groups_competition ON competition_age_groups(competition_id);
 CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(competition_id);
 CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competition_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_user ON form_drafts(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_reopenings_delegation ON phase_reopenings(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code);
@@ -3904,6 +3916,104 @@ def movements_csv(order_id):
 # --------------------------------------------------------------------------
 # Service catalogue — the published price list
 # --------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------
+# Drafts
+#
+# Long forms get interrupted. A team manager filling in twenty athletes loses
+# the lot to a closed laptop, and does it again from the top. So a partly filled
+# form is saved as it is typed, under a key the page chooses, and offered back
+# when they return.
+#
+# A draft is scratch space, not a record:
+#   * it belongs to one person and nobody else can read it;
+#   * submitting the form clears it, because the real row now exists;
+#   * it is swept away after DRAFT_TTL_HOURS (12 by default), so an abandoned
+#     half-filled form doesn't sit around indefinitely.
+# --------------------------------------------------------------------------
+
+DRAFT_TTL_HOURS = int(os.environ.get("PORTAL_DRAFT_TTL_HOURS", "12"))
+MAX_DRAFT_BYTES = 64 * 1024
+
+
+def sweep_drafts(conn):
+    """Drop anything nobody came back to."""
+    cutoff = (utc_now() - timedelta(hours=DRAFT_TTL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+    return conn.execute("DELETE FROM form_drafts WHERE updated_at < ?", (cutoff,)).rowcount
+
+
+def draft_to_json(row):
+    try:
+        content = json.loads(row["content"])
+    except ValueError:
+        content = {}
+    return {"key": row["draft_key"], "content": content, "label": row["label"],
+            "updated_at": row["updated_at"], "expires_in_hours": DRAFT_TTL_HOURS}
+
+
+@app.put("/api/drafts/<path:draft_key>")
+@require_auth
+def save_draft(draft_key):
+    """Keep whatever is in the form right now. Overwrites the last save."""
+    key = clean_text(draft_key, "Draft key", required=True, max_length=120)
+    data = body()
+    content = data.get("content")
+    if content is None:
+        raise ApiError("Nothing to save")
+    encoded = json.dumps(content)
+    if len(encoded) > MAX_DRAFT_BYTES:
+        raise ApiError("That's too much to keep as a draft — submit it instead")
+    conn = db()
+    sweep_drafts(conn)
+    label = clean_text(data.get("label"), max_length=120) or None
+    existing = conn.execute("SELECT id FROM form_drafts WHERE user_id = ? AND draft_key = ?",
+                            (g.current_user["sub"], key)).fetchone()
+    if existing:
+        conn.execute("UPDATE form_drafts SET content = ?, label = ?, updated_at = datetime('now') WHERE id = ?",
+                     (encoded, label, existing["id"]))
+    else:
+        conn.execute(
+            "INSERT INTO form_drafts (user_id, draft_key, content, label) VALUES (?,?,?,?)",
+            (g.current_user["sub"], key, encoded, label))
+    conn.commit()
+    return jsonify({"saved": True, "key": key, "expires_in_hours": DRAFT_TTL_HOURS})
+
+
+@app.get("/api/drafts/<path:draft_key>")
+@require_auth
+def get_draft(draft_key):
+    conn = db()
+    sweep_drafts(conn)
+    conn.commit()
+    row = conn.execute("SELECT * FROM form_drafts WHERE user_id = ? AND draft_key = ?",
+                       (g.current_user["sub"], clean_text(draft_key, max_length=120))).fetchone()
+    if not row:
+        return jsonify({"found": False})
+    return jsonify({"found": True, **draft_to_json(row)})
+
+
+@app.delete("/api/drafts/<path:draft_key>")
+@require_auth
+def discard_draft(draft_key):
+    """Called when the form is submitted, or when they say to throw it away."""
+    conn = db()
+    removed = conn.execute("DELETE FROM form_drafts WHERE user_id = ? AND draft_key = ?",
+                           (g.current_user["sub"], clean_text(draft_key, max_length=120))).rowcount
+    conn.commit()
+    return jsonify({"deleted": bool(removed)})
+
+
+@app.get("/api/drafts")
+@require_auth
+def list_drafts():
+    """Everything this person has left half-finished."""
+    conn = db()
+    sweep_drafts(conn)
+    conn.commit()
+    rows = conn.execute("SELECT * FROM form_drafts WHERE user_id = ? ORDER BY updated_at DESC",
+                        (g.current_user["sub"],)).fetchall()
+    return jsonify({"items": [draft_to_json(r) for r in rows], "ttl_hours": DRAFT_TTL_HOURS})
+
 
 # --------------------------------------------------------------------------
 # What the customer came for
@@ -10124,6 +10234,70 @@ function downloadOnClick(id, path, filename) {
   el.onclick = (event) => { event.preventDefault(); downloadFile(path, filename).catch((e) => alert(e.message)); };
 }
 
+/* ---------- drafts ----------
+   Long forms get interrupted. Autosave keeps whatever is typed under a key the
+   page picks, offers it back on return, and clears it the moment the form is
+   actually submitted. The server throws away anything nobody came back to. */
+const Draft = {
+  timers: {},
+
+  // Save at most every second or so, and only after something actually changed.
+  watch(key, fields, label) {
+    const save = () => {
+      const content = {};
+      fields.forEach((id) => {
+        const el = $(id);
+        if (!el) return;
+        content[id] = el.type === "checkbox" ? el.checked : el.value;
+      });
+      if (!Object.values(content).some((v) => v !== "" && v !== false && v !== null)) {
+        return this.discard(key);            // an empty form is not a draft
+      }
+      clearTimeout(this.timers[key]);
+      this.timers[key] = setTimeout(() => {
+        api(`/api/drafts/${encodeURIComponent(key)}`, { method: "PUT",
+          body: JSON.stringify({ content, label }) }).catch(() => { /* never block typing */ });
+      }, 900);
+    };
+    fields.forEach((id) => {
+      const el = $(id);
+      if (el) { el.addEventListener("input", save); el.addEventListener("change", save); }
+    });
+  },
+
+  async restore(key, fields, onRestored) {
+    let draft;
+    try { draft = await api(`/api/drafts/${encodeURIComponent(key)}`); } catch (e) { return; }
+    if (!draft || !draft.found) return;
+    const banner = document.createElement("div");
+    banner.className = "info-banner";
+    banner.innerHTML = `You have an unfinished entry from ${timeAgo(draft.updated_at)}.
+      <button class="link" data-restore>Pick it up</button> ·
+      <button class="link" data-drop>Start fresh</button>`;
+    const anchor = $(fields[0]);
+    const host = anchor ? anchor.closest(".card, .subcard") : document.body;
+    host.insertBefore(banner, host.firstChild);
+    banner.querySelector("[data-restore]").addEventListener("click", () => {
+      Object.entries(draft.content).forEach(([id, value]) => {
+        const el = $(id);
+        if (!el) return;
+        if (el.type === "checkbox") el.checked = !!value; else el.value = value;
+      });
+      banner.remove();
+      if (onRestored) onRestored();
+    });
+    banner.querySelector("[data-drop]").addEventListener("click", async () => {
+      await this.discard(key);
+      banner.remove();
+    });
+  },
+
+  async discard(key) {
+    clearTimeout(this.timers[key]);
+    try { await api(`/api/drafts/${encodeURIComponent(key)}`, { method: "DELETE" }); } catch (e) { /* gone */ }
+  },
+};
+
 function formatBytes(size) {
   if (!size) return "";
   if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
@@ -14141,6 +14315,10 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       $("passport-preview").innerHTML = person.passport_url
         ? `<a href="${person.passport_url}" target="_blank" rel="noopener">Passport on file</a>` : "No passport copy yet.";
       show("person-card", true);
+      const personKey = `delegation-${delegationId}-person-${person.id}`;
+      const personFields = PERSON_FIELDS.map(([key]) => `f-${key}`).concat(["p-gender", "p-wa"]);
+      Draft.watch(personKey, personFields, person.full_name);
+      Draft.restore(personKey, personFields);
       hideError("person-error");
       window.scrollTo({ top: $("person-card").offsetTop - 60, behavior: "smooth" });
     }
@@ -14185,6 +14363,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       if (!bulk && !$("m-name").value.trim()) throw new Error("Type a name, or paste a list");
       await api(`/api/delegations/${delegationId}/members`, { method: "POST", body: JSON.stringify(payload) });
       $("m-name").value = ""; $("m-bulk").value = "";
+      await Draft.discard(`delegation-${delegationId}-members`);
       await load();
     }));
 
@@ -14262,6 +14441,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         showSuggestion(read);
         return;
       }
+      await Draft.discard(`delegation-${delegationId}-person-${editingPerson.id}`);
       show("person-card", false);
       await load();
     }));
@@ -14288,6 +14468,12 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
       loadTeamResults(); loadPhases();
+      if (!window.__draftsWatched) {
+        window.__draftsWatched = true;
+        const memberFields = ["m-designation", "m-name", "m-gender", "m-bulk"];
+        Draft.watch(`delegation-${delegationId}-members`, memberFields, "People being added");
+        Draft.restore(`delegation-${delegationId}-members`, memberFields);
+      }
       // Offer a team only the categories it may assign; the organising
       // committee's own staff, technical officials and guests aren't theirs.
       const ours = (delegation.designations || []).filter((d) => d.assignable_by !== "oc");
@@ -16607,6 +16793,43 @@ def run_selftest():
               [e["entry_time"] for e in entered["entries"]])
         outstanding = {i["key"] for i in team["checklist"]["items"] if not i["done"]}
         check("the checklist knows what's still missing", {"photos", "passports"} <= outstanding, outstanding)
+
+        # --- drafts that survive a closed laptop -----------------------------------------
+        status, saved_draft = call("PUT", "/api/drafts/delegation-1-members", biz_admin_token,
+                                   {"content": {"m-name": "Half Typed", "m-designation": "AT"},
+                                    "label": "People being added"})
+        check("a half-filled form is kept as it is typed", status == 200 and saved_draft["saved"], saved_draft)
+        status, back = call("GET", "/api/drafts/delegation-1-members", biz_admin_token)
+        check("and comes back when they return",
+              back["found"] and back["content"]["m-name"] == "Half Typed", back)
+        status, mine_only = call("GET", "/api/drafts/delegation-1-members", customer_token)
+        check("nobody else can read it", mine_only["found"] is False, mine_only)
+        status, listed_drafts = call("GET", "/api/drafts", biz_admin_token)
+        check("a person can see everything they left unfinished",
+              any(d["key"] == "delegation-1-members" for d in listed_drafts["items"]), listed_drafts)
+        status, _ = call("PUT", "/api/drafts/delegation-1-members", biz_admin_token,
+                         {"content": {"m-name": "Typed More"}})
+        status, updated_draft = call("GET", "/api/drafts/delegation-1-members", biz_admin_token)
+        check("saving again replaces it rather than piling up",
+              updated_draft["content"]["m-name"] == "Typed More"
+              and len(call("GET", "/api/drafts", biz_admin_token)[1]["items"]) == 1, updated_draft)
+        status, dropped = call("DELETE", "/api/drafts/delegation-1-members", biz_admin_token)
+        check("submitting the form throws the draft away", dropped["deleted"], dropped)
+        status, gone = call("GET", "/api/drafts/delegation-1-members", biz_admin_token)
+        check("and it is really gone", gone["found"] is False, gone)
+
+        call("PUT", "/api/drafts/stale-one", biz_admin_token, {"content": {"x": 1}})
+        conn = connect_db()
+        conn.execute("UPDATE form_drafts SET updated_at = datetime('now', '-13 hours') "
+                     "WHERE draft_key = 'stale-one'")
+        conn.commit()
+        conn.close()
+        status, after_sweep = call("GET", "/api/drafts", biz_admin_token)
+        check("anything nobody came back to inside twelve hours is swept up",
+              not any(d["key"] == "stale-one" for d in after_sweep["items"]), after_sweep["items"])
+        status, too_big = call("PUT", "/api/drafts/huge", biz_admin_token,
+                               {"content": {"x": "y" * 70000}})
+        check("a draft isn't a dumping ground", too_big == 400 or status == 400, status)
 
         # --- reading a passport ---------------------------------------------------------
         specimen = ("P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<\n"
