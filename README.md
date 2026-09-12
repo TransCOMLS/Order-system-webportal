@@ -176,6 +176,30 @@ and that is what the importer asks for — it says so if a `.hy3` is uploaded.
   file replaces that race rather than doubling it, and any import can be
   taken back out again in one click.
 
+## What a customer sees
+
+The portal does three unrelated jobs, and showing everyone all three makes all
+three harder. So after signing in a customer picks what they came for:
+
+| Mode | What it shows |
+|---|---|
+| Translation & interpreting | Documents and interpreters. No room types, no start lists. |
+| Training camp or visit | The price list — pool time, accommodation, meals, transport. |
+| Competition entry | A registration code, then entries, rooming, accreditation and results. |
+
+It is a filter on the way in, not a restriction. **Invoices, receipts and the
+full order history are common to every mode** — nobody should have to switch
+modes to find an invoice — and switching is one click. The choice is
+remembered, so they land in the right place next time.
+
+**Exchange rates are staff-only.** A customer quoted 65 USD sees 65 USD;
+showing them a rate only invites the question of which rate, on what day, and
+their bank will answer differently anyway. The price list, orders and invoices
+carry no rate for a customer, and `/api/fx` refuses them outright. The one
+exception is a settled receipt, which states the rate the money actually moved
+at — that is a record of fact, not an estimate, and they need it for their own
+books.
+
 ## What it does
 
 - **Orders are baskets.** One order holds many services, each priced from the
@@ -384,7 +408,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 429 checks: signup for both account types (and that signup
+database and runs 438 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_salt  TEXT NOT NULL,
     role           TEXT NOT NULL CHECK (role IN ('individual','business_admin','business_user','staff','admin')),
     org_id         INTEGER REFERENCES organizations(id),
+    purpose        TEXT,
     skills         TEXT,
     phone          TEXT,
     country        TEXT,
@@ -758,6 +759,7 @@ CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(email, created_a
 # ensure_schema(). SQLite only allows ADD COLUMN with a constant default.
 COLUMN_ADDITIONS = {
     "users": [
+        ("purpose", "TEXT"),
         ("email_notifications", "INTEGER NOT NULL DEFAULT 1"),
         ("is_active", "INTEGER NOT NULL DEFAULT 1"),
         ("last_login_at", "TEXT"),
@@ -3004,7 +3006,7 @@ def register():
 def me():
     conn = db()
     user = conn.execute(
-        """SELECT id, name, email, role, org_id, created_at, last_login_at, email_notifications
+        """SELECT id, name, email, role, org_id, purpose, created_at, last_login_at, email_notifications
            FROM users WHERE id = ?""", (g.current_user["sub"],)).fetchone()
     if not user:
         raise ApiError("Account no longer exists", 401)
@@ -3017,6 +3019,7 @@ def me():
     return jsonify({"id": user["id"], "name": user["name"], "email": user["email"], "role": user["role"],
                     "created_at": user["created_at"], "last_login_at": user["last_login_at"],
                     "org": dict(org) if org else None, "unread_notifications": unread,
+                    "purpose": user["purpose"],
                     "email_notifications": bool(user["email_notifications"]),
                     "email_configured": email_enabled()})
 
@@ -3615,14 +3618,110 @@ def movements_csv(order_id):
 # Service catalogue — the published price list
 # --------------------------------------------------------------------------
 
-def catalogue_to_json(row, fx=None):
+# --------------------------------------------------------------------------
+# What the customer came for
+#
+# The portal does three unrelated jobs. A law firm sending a contract to be
+# translated has no use for room types or start lists; a federation coming to a
+# championship has no use for a per-word rate, and its accommodation is a
+# package the regulation fixes rather than something to price line by line.
+# Showing everyone everything makes all three harder.
+#
+# So a customer picks what they came for and sees that. It is a filter on the
+# way in, not a restriction: money is money, so invoices, receipts and the full
+# order history stay whole in every mode, and switching mode is one click.
+# --------------------------------------------------------------------------
+
+PURPOSES = {
+    "translation": {
+        "label": "Translation & interpreting",
+        "blurb": "Documents to translate, or an interpreter for a meeting.",
+        "icon": "✒️",
+        "service_types": ["translation", "scheduling"],
+        "categories": [],
+        "nav": [["/orders.html", "My orders"]],
+        "landing": "/orders.html",
+    },
+    "camp": {
+        "label": "Training camp or visit",
+        "blurb": "Pool time, accommodation, meals and transport for a squad or a group.",
+        "icon": "\U0001F3CA",
+        "service_types": ["package", "hotel", "venue", "transport", "scheduling"],
+        "categories": ["accommodation", "meals", "transportation", "facility", "other"],
+        "nav": [["/orders.html", "My orders"], ["/catalogue.html", "Price list"]],
+        "landing": "/orders.html",
+    },
+    "competition": {
+        "label": "Competition entry",
+        "blurb": "You have a registration code from the organisers: entries, rooming, accreditation and results.",
+        "icon": "\U0001F3C5",
+        "service_types": ["package"],
+        "categories": [],
+        "nav": [["/competitions.html", "Competitions"], ["/results.html", "Results"]],
+        "landing": "/competitions.html",
+    },
+}
+# Wherever the money lives, every mode can reach it.
+COMMON_NAV = [["/invoices.html", "Invoices"], ["/accounts.html", "My people"]]
+
+
+def purpose_of(user, requested=None):
+    key = clean_text(requested, max_length=20) or (user or {}).get("purpose")
+    return key if key in PURPOSES else None
+
+
+@app.get("/api/meta/purposes")
+@require_auth
+def list_purposes():
+    """What a customer can choose to be here for."""
+    conn = db()
+    user = g.current_user
+    row = conn.execute("SELECT purpose FROM users WHERE id = ?", (user["sub"],)).fetchone()
+    # Only offer competition mode to somebody who could use it.
+    teams = user_delegations(conn, user)
+    return jsonify({
+        "items": [{"key": key, **{k: v for k, v in spec.items() if k != "service_types"}}
+                  for key, spec in PURPOSES.items()],
+        "chosen": row["purpose"] if row else None,
+        "has_team": bool(teams),
+        "common_nav": COMMON_NAV,
+    })
+
+
+@app.post("/api/auth/purpose")
+@require_auth
+def set_purpose():
+    """Remember what they picked, so they land there next time."""
+    conn = db()
+    purpose = clean_text(body().get("purpose"), max_length=20)
+    if purpose and purpose not in PURPOSES:
+        raise ApiError(f"Purpose must be one of {', '.join(PURPOSES)}")
+    conn.execute("UPDATE users SET purpose = ? WHERE id = ?", (purpose or None, g.current_user["sub"]))
+    conn.commit()
+    return jsonify({"purpose": purpose or None,
+                    "landing": PURPOSES[purpose]["landing"] if purpose else "/orders.html"})
+
+
+def fx_visible(user):
+    """Exchange rates are an operator's concern.
+
+    A customer quoted 65 USD should see 65 USD. Showing them a rate invites the
+    question of which rate, on what day, and their bank will answer that
+    differently anyway. Staff see rates everywhere; customers see the currency
+    they are billed in, and the actual converted figure on a settled receipt —
+    which is a record of money that moved, not an estimate.
+    """
+    return bool(user) and is_staff(user)
+
+
+def catalogue_to_json(row, fx=None, show_fx=True):
     return {"id": row["id"], "code": row["code"], "category": row["category"],
             "category_label": CATALOGUE_CATEGORIES.get(row["category"], row["category"].title()),
             "description": row["description"], "unit_price": row["unit_price"], "currency": row["currency"],
             "pricing_unit": row["pricing_unit"], "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
             "notes": row["notes"], "is_active": bool(row["is_active"]),
             "unit_capacity": row["unit_capacity"],
-            "approx_thb": approx_thb(row["unit_price"], row["currency"], fx)}
+            "approx_thb": approx_thb(row["unit_price"], row["currency"], fx) if show_fx else None}
 
 
 @app.get("/api/catalogue")
@@ -3636,9 +3735,10 @@ def list_catalogue():
         clauses.append("category = ?"); params.append(category)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     rows = conn.execute(f"SELECT * FROM catalogue_items {where} ORDER BY sort_order, code", params).fetchall()
-    fx = request_fx(conn)
+    show_fx = fx_visible(g.current_user)
+    fx = request_fx(conn) if show_fx else None
     return jsonify({
-        "items": [catalogue_to_json(r, fx) for r in rows],
+        "items": [catalogue_to_json(r, fx, show_fx) for r in rows],
         "categories": CATALOGUE_CATEGORIES,
         "pricing_units": PRICING_UNITS,
         "currency": CATALOGUE_CURRENCY,
@@ -4836,9 +4936,13 @@ def invoice_to_json(conn, row):
            WHERE o.invoice_id = ? AND p.status = 'succeeded' AND p.receipt_no IS NOT NULL
            ORDER BY p.id""", (row["id"],)).fetchall()
     data["receipts"] = [dict(r) for r in receipts]
+    show_fx = fx_visible(getattr(g, "current_user", None))
     data["approx_local"] = (convert_amount(row["total_amount"], row["fx_rate"])
-                            if row["fx_rate"] else None)
+                            if row["fx_rate"] and show_fx else None)
     data["local_currency"] = LOCAL_CURRENCY
+    if not show_fx:
+        for key in ("fx_rate", "fx_as_of", "fx_source"):
+            data.pop(key, None)
     # Each billed order carries its priced lines, so the invoice shows the
     # arithmetic (unit price x quantities) rather than one opaque figure.
     data["orders"] = [dict(line) | {"service_label": service_label(line["service_type"]),
@@ -9236,6 +9340,8 @@ def service_types():
 @app.get("/api/fx")
 @require_auth
 def get_fx():
+    if not fx_visible(g.current_user):
+        raise Forbidden("Exchange rates are for staff")
     conn = db()
     base = (request.args.get("base") or CATALOGUE_CURRENCY).upper()[:3]
     quote = (request.args.get("quote") or LOCAL_CURRENCY).upper()[:3]
@@ -9518,6 +9624,9 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 
 API_JS = r'''
 const TOKEN_KEY = "portal_token";
+const MODE_KEY = "portal_mode";
+function getMode() { try { return localStorage.getItem(MODE_KEY) || null; } catch (e) { return null; } }
+function setMode(mode) { try { if (mode) localStorage.setItem(MODE_KEY, mode); else localStorage.removeItem(MODE_KEY); } catch (e) { /* private window */ } }
 function getToken() { return localStorage.getItem(TOKEN_KEY); }
 function setToken(token) { localStorage.setItem(TOKEN_KEY, token); }
 function clearToken() { localStorage.removeItem(TOKEN_KEY); }
@@ -9596,7 +9705,7 @@ async function requireAuth() {
 }
 
 function isStaff(user) { return !!user && (user.role === "staff" || user.role === "admin"); }
-function logout() { clearToken(); window.location.href = "/login.html"; }
+function logout() { clearToken(); setMode(null); window.location.href = "/login.html"; }
 
 /* ---------- formatting ---------- */
 const STATUS_LABELS = { requested: "Requested", quoted: "Quoted", confirmed: "Confirmed", in_progress: "In progress",
@@ -9669,9 +9778,19 @@ function navLinksFor(user) {
     if (user.role === "admin") links.push(["/accounts.html", "Accounts"]);
     return links;
   }
-  const links = [["/orders.html", "My orders"], ["/competitions.html", "Competitions"],
-                 ["/results.html", "Results"], ["/catalogue.html", "Price list"]];
+  // A customer sees the part of the portal they came for. Money and history
+  // are common to every mode: nobody should have to switch to find an invoice.
+  const modes = {
+    translation: [["/orders.html", "My orders"]],
+    camp: [["/orders.html", "My orders"], ["/catalogue.html", "Price list"]],
+    competition: [["/competitions.html", "Competitions"], ["/results.html", "Results"]],
+  };
+  const mode = getMode();
+  const links = modes[mode] ? [...modes[mode]] : [["/orders.html", "My orders"],
+    ["/competitions.html", "Competitions"], ["/results.html", "Results"], ["/catalogue.html", "Price list"]];
+  if (mode && !links.some(([href]) => href === "/orders.html")) links.push(["/orders.html", "My orders"]);
   if (user.role === "business_admin") links.push(["/invoices.html", "Invoices"], ["/accounts.html", "My people"]);
+  links.push(["/start.html", mode ? "Switch" : "Start"]);
   return links;
 }
 
@@ -9998,7 +10117,15 @@ LOGIN_TEMPLATE = r'''<!doctype html>
       });
     });
 
-    function landingFor(user) { return (user.role === "staff" || user.role === "admin") ? "/staff.html" : "/orders.html"; }
+    function landingFor(user) {
+      // Staff go to the queue. A customer is asked what they came for, unless
+      // they have already said and we remembered it.
+      if (user.role === "staff" || user.role === "admin") return "/staff.html";
+      const remembered = user.purpose || getMode();
+      const landings = { translation: "/orders.html", camp: "/orders.html", competition: "/competitions.html" };
+      if (remembered && landings[remembered]) { setMode(remembered); return landings[remembered]; }
+      return "/start.html";
+    }
 
     $("auth-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -10262,9 +10389,25 @@ ORDERS_TEMPLATE = r'''<!doctype html>
       renderBasket();
 
       serviceTypes = await api("/api/meta/service-types");
+      // Only offer what this customer came for: a translation customer has no
+      // use for room types, and a squad has no use for a per-word rate.
+      const modeServices = { translation: ["translation", "scheduling"],
+                             camp: ["hotel", "venue", "transport", "scheduling"],
+                             competition: [] };
+      const allowed = modeServices[getMode()];
       $("service-type").innerHTML = Object.entries(serviceTypes)
         .filter(([key]) => key !== "package")
+        .filter(([key]) => !allowed || allowed.includes(key))
         .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+      if (getMode() === "translation") {
+        // The price list is accommodation, transport and pool hire — none of it
+        // applies to a document, so that tab stays out of the way.
+        document.querySelector("#order-mode button[data-mode='package']").style.display = "none";
+        document.querySelector("#order-mode button[data-mode='other']").click();
+        $("page-title").textContent = "Translation & interpreting";
+      } else if (getMode() === "camp") {
+        $("page-title").textContent = "Training camp & visits";
+      }
       renderDynamicFields($("service-type").value);
 
       await Promise.all([loadOrders(), loadSummary()]);
@@ -14378,6 +14521,81 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
 </body></html>'''
 
 
+START_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>What can we help with? — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+  .choice-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; margin-top:8px; }
+  .choice { text-align:left; border:1px solid var(--border); border-radius:12px; padding:20px; background:var(--surface);
+            cursor:pointer; font:inherit; color:inherit; transition:border-color .12s, box-shadow .12s; }
+  .choice:hover { border-color:var(--accent); box-shadow:0 6px 18px rgba(28,35,33,.08); }
+  .choice .emoji { font-size:26px; display:block; margin-bottom:8px; }
+  .choice h2 { margin:0 0 4px; font-size:17px; }
+  .choice p { margin:0; color:var(--muted); font-size:14px; }
+  .choice.current { border-color:var(--accent); background:var(--accent-soft); }
+</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><div><h1 id="greeting">What can we help with?</h1>
+      <div class="muted">Pick what you're here for and the portal shows you that. You can switch at any time —
+        your invoices and every past order stay where they are.</div></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="choice-grid" id="choices"></div>
+    <div class="card section-title" id="recent-card" style="display:none;">
+      <div class="card-head"><h2>Carry on where you left off</h2>
+        <a href="/orders.html" class="btn small">All my orders</a></div>
+      <div id="recent"></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let user = null, purposes = null;
+
+    async function choose(key) {
+      const result = await api("/api/auth/purpose", { method: "POST", body: JSON.stringify({ purpose: key }) });
+      setMode(key);
+      window.location.href = result.landing;
+    }
+
+    function render() {
+      $("greeting").textContent = `Hello ${user.name.split(" ")[0]} — what can we help with?`;
+      $("choices").innerHTML = purposes.items.map((p) => `
+        <button class="choice ${p.key === purposes.chosen ? "current" : ""}" data-purpose="${esc(p.key)}">
+          <span class="emoji">${p.icon}</span>
+          <h2>${esc(p.label)}</h2>
+          <p>${esc(p.blurb)}</p>
+          ${p.key === "competition" && !purposes.has_team
+            ? `<p class="muted" style="margin-top:6px;">You'll need the code your organisers sent.</p>` : ""}
+        </button>`).join("");
+      document.querySelectorAll("[data-purpose]").forEach((el) =>
+        el.addEventListener("click", () => guard("error", () => choose(el.dataset.purpose))));
+    }
+
+    (async () => {
+      user = await requireAuth(); if (!user) return;
+      if (isStaff(user)) { window.location.href = "/staff.html"; return; }
+      renderTopbar(user, "/start.html");
+      purposes = await api("/api/meta/purposes");
+      if (!purposes) return;
+      render();
+      try {
+        const orders = await api("/api/orders?limit=5");
+        if (orders && orders.items.length) {
+          show("recent-card", true);
+          $("recent").innerHTML = orders.items.map((o) => `
+            <a class="order-row" href="/order.html?id=${o.id}">
+              <div><div class="service">${esc(o.service_label)}</div>
+                <div class="meta">#${o.id} · ${formatDate(o.created_at)}</div></div>
+              <div>${statusBadge(o.status)}</div>
+              <div class="amount">${o.total_amount > 0 ? formatMoney(o.total_amount, o.currency) : "&mdash;"}</div>
+            </a>`).join("");
+        }
+      } catch (e) { /* a brand new account has nothing to carry on with */ }
+    })();
+  </script>
+</body></html>'''
+
+
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -14489,6 +14707,7 @@ PAGES = {
     "/cards.html": render_page(CARDS_TEMPLATE),
     "/gate.html": render_page(GATE_TEMPLATE),
     "/results.html": render_page(RESULTS_TEMPLATE),
+    "/start.html": render_page(START_TEMPLATE),
 }
 
 
@@ -14921,7 +15140,12 @@ def run_selftest():
         check("a room rate carries its unit and price",
               codes["ACC-02A"]["unit_price"] == 65 and codes["ACC-02A"]["pricing_unit"] == "per_room_night",
               codes.get("ACC-02A"))
-        check("USD totals carry an indicative THB figure", codes["ACC-02A"]["approx_thb"] > 0, codes["ACC-02A"])
+        status, staff_catalogue = call("GET", "/api/catalogue", staff_token)
+        staff_codes = {i["code"]: i for i in staff_catalogue["items"]}
+        check("staff see an indicative THB figure beside the USD price",
+              staff_codes["ACC-02A"]["approx_thb"] > 0, staff_codes["ACC-02A"])
+        check("the customer's copy of the same list carries no rate at all",
+              codes["ACC-02A"]["approx_thb"] is None and catalogue.get("fx") is None, codes["ACC-02A"])
 
         # --- multi-item orders priced off the list -------------------------------
         stay_in, stay_out = (date.today() + timedelta(days=30)), (date.today() + timedelta(days=32))
@@ -15219,13 +15443,20 @@ def run_selftest():
             call("GET", "/api/catalogue", customer_token)
             check("a rate is fetched once a day, not once a page", fetch_calls["n"] == before, fetch_calls["n"])
 
-            status, catalogue = call("GET", "/api/catalogue", customer_token)
+            status, catalogue = call("GET", "/api/catalogue", staff_token)
             room = [i for i in catalogue["items"] if i["code"] == "ACC-03A"][0]
-            check("the price list converts at that rate",
+            check("the price list converts at that rate for staff",
                   room["approx_thb"] == round(85 * 32.4567, 2), room["approx_thb"])
             check("and says which rate it used",
                   catalogue["fx"]["source"] == "stub-source" and catalogue["fx"]["as_of"] == date.today().isoformat(),
                   catalogue["fx"])
+            status, customer_view = call("GET", "/api/catalogue", customer_token)
+            customer_room = [i for i in customer_view["items"] if i["code"] == "ACC-03A"][0]
+            check("but a customer is quoted the price, not an exchange rate",
+                  customer_view["fx"] is None and customer_room["approx_thb"] is None
+                  and customer_room["unit_price"] == 85, customer_room)
+            status, _ = call("GET", "/api/fx", customer_token)
+            check("and can't look the rate up either", status == 403, status)
 
             # a payment records the rate of the day it moved
             status, usd_order = call("POST", "/api/orders", customer_token, {
@@ -15557,6 +15788,24 @@ def run_selftest():
               receipt_payment)
         status, _ = call("GET", f"/api/payments/{declared_id}", new_token)
         check("someone else's payment stays private", status == 403, status)
+
+        # --- what the customer came for -------------------------------------------------
+        status, purposes = call("GET", "/api/meta/purposes", customer_token)
+        check("a customer is asked what they came for",
+              status == 200 and {p["key"] for p in purposes["items"]} == {"translation", "camp", "competition"}
+              and purposes["chosen"] is None, purposes.get("items"))
+        status, chosen = call("POST", "/api/auth/purpose", customer_token, {"purpose": "translation"})
+        check("and the choice is remembered", chosen["purpose"] == "translation"
+              and chosen["landing"] == "/orders.html", chosen)
+        status, profile = call("GET", "/api/auth/me", customer_token)
+        check("so they land there next time without being asked again",
+              profile["purpose"] == "translation", profile.get("purpose"))
+        status, data = call("POST", "/api/auth/purpose", customer_token, {"purpose": "nonsense"})
+        check("an unknown mode is refused", status == 400, data)
+        status, orders_now = call("GET", "/api/orders", customer_token)
+        check("but the mode never hides their money or their history",
+              status == 200 and len(orders_now["items"]) > 0, len(orders_now.get("items", [])))
+        call("POST", "/api/auth/purpose", customer_token, {"purpose": None})
 
         status, company = call("GET", "/api/meta/company")
         check("documents have a letterhead to print", "TransCOM" in company["name"], company)
