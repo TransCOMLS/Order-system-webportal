@@ -101,6 +101,19 @@ separately and carries what a sanctioned event needs:
   optional end date. The organisers are never locked out of their own meet.
 - **Each federation gets its own reference code.** Issuing it emails the team
   a link that opens their own registration; the code works once.
+- **A passport fills its own form in.** Every passport carries a
+  machine-readable zone: two lines on the bio page, defined by ICAO 9303, with
+  check digits on the number, the dates and the line as a whole. Paste those
+  two lines — or upload a PDF that has a text layer — and the given and family
+  names, passport number, issuing country, nationality, date of birth, expiry
+  and gender come back filled in, with the check digits *verified* rather than
+  assumed: a digit out of place is reported, not silently accepted. Nothing is
+  saved until somebody accepts it, and every field stays editable.
+
+  No OCR engine is bundled, because the portal's whole dependency list is Flask
+  and PyJWT and it should stay that way. Set `PORTAL_OCR_CMD` (e.g.
+  `tesseract {input} stdout --psm 6`) and photographed passports are read too;
+  without it, typing the two lines works just as exactly.
 - **Teams register themselves.** Athletes and officials by accreditation
   category (pasted in as a list, then filled out), accreditation photos and
   passport copies, dates of birth, arrival and departure flights, entries —
@@ -426,7 +439,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 455 checks: signup for both account types (and that signup
+database and runs 464 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

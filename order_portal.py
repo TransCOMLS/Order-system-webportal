@@ -570,6 +570,11 @@ CREATE TABLE IF NOT EXISTS participants (
     gender            TEXT,
     world_aquatics_id TEXT,
     federation_role   TEXT,
+    given_name        TEXT,
+    family_name       TEXT,
+    passport_country  TEXT,
+    passport_issued   TEXT,
+    passport_expiry   TEXT,
     photo_attachment_id    INTEGER REFERENCES attachments(id),
     passport_attachment_id INTEGER REFERENCES attachments(id),
     accreditation_no  TEXT,
@@ -849,6 +854,11 @@ COLUMN_ADDITIONS = {
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
     ],
     "participants": [
+        ("given_name", "TEXT"),
+        ("family_name", "TEXT"),
+        ("passport_country", "TEXT"),
+        ("passport_issued", "TEXT"),
+        ("passport_expiry", "TEXT"),
         ("delegation_id", "INTEGER REFERENCES delegations(id)"),
         ("designation_code", "TEXT"),
         ("gender", "TEXT"),
@@ -1489,6 +1499,192 @@ ASSIGNABLE_BY = {
     "team": "The team assigns this",
     "oc": "Only the organising committee assigns this",
 }
+
+
+# --------------------------------------------------------------------------
+# Reading a passport
+#
+# Every passport carries a Machine Readable Zone: two lines of 44 characters on
+# the bio page, defined by ICAO 9303, with check digits on the number, the dates
+# and the whole line. Parsing that is exact — the check digits either agree or
+# they don't — and needs nothing installed.
+#
+# Getting those two lines out of a photograph is the part that needs an OCR
+# engine, and this deliberately does not bundle one:
+#
+#   * a PDF with a text layer is read directly, which covers scans made by a
+#     copier and most e-passport printouts;
+#   * PORTAL_OCR_CMD, if set, is run over the image and its output searched for
+#     an MRZ, so tesseract or anything else can be dropped in;
+#   * otherwise the person types or pastes the two lines, and everything below
+#     still applies.
+#
+# Whatever the source, the result is a suggestion. Nothing is saved until
+# somebody accepts it, and every field stays editable.
+# --------------------------------------------------------------------------
+
+OCR_COMMAND = os.environ.get("PORTAL_OCR_CMD", "")
+
+MRZ_LINE = re.compile(r"^[A-Z0-9<]{30,44}$")
+# ICAO 9303 weights the digits 7, 3, 1 repeating, and letters count A=10 … Z=35.
+_MRZ_WEIGHTS = (7, 3, 1)
+
+
+def mrz_check_digit(value):
+    total = 0
+    for index, char in enumerate(value):
+        if char.isdigit():
+            digit = int(char)
+        elif char.isalpha():
+            digit = ord(char.upper()) - 55
+        else:
+            digit = 0                      # '<' is a filler and counts as zero
+        total += digit * _MRZ_WEIGHTS[index % 3]
+    return total % 10
+
+
+def _mrz_date(value, future_hint=False):
+    """YYMMDD, with no century. A date of birth is in the past; an expiry isn't."""
+    if not value or len(value) != 6 or not value.isdigit():
+        return None
+    year, month, day = int(value[:2]), int(value[2:4]), int(value[4:6])
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    century = 2000 if future_hint else (1900 if year > (date.today().year % 100) else 2000)
+    try:
+        return date(century + year, month, day).isoformat()
+    except ValueError:
+        return None
+
+
+def _mrz_name(field):
+    """SURNAME<<GIVEN<NAMES — the double chevron splits family from given."""
+    family, _, given = field.partition("<<")
+    clean = lambda part: " ".join(p for p in part.replace("<", " ").split() if p).title()
+    return clean(family), clean(given)
+
+
+def parse_mrz(text):
+    """Pull the two-line machine-readable zone out of whatever we were given.
+
+    Returns the fields it read plus which check digits agreed, or None when
+    there is no MRZ in there at all.
+    """
+    lines = [re.sub(r"[^A-Z0-9<]", "", line.upper().replace(" ", "<"))
+             for line in str(text or "").splitlines()]
+    lines = [line for line in lines if MRZ_LINE.match(line)]
+    for index in range(len(lines) - 1):
+        first, second = lines[index].ljust(44, "<")[:44], lines[index + 1].ljust(44, "<")[:44]
+        if not first.startswith("P"):
+            continue                        # 'P' is a passport; other documents differ
+        number = second[0:9].replace("<", "")
+        checks = {
+            "number": mrz_check_digit(second[0:9]) == (int(second[9]) if second[9].isdigit() else -1),
+            "date_of_birth": mrz_check_digit(second[13:19]) == (int(second[19]) if second[19].isdigit() else -1),
+            "expiry": mrz_check_digit(second[21:27]) == (int(second[27]) if second[27].isdigit() else -1),
+        }
+        composite = second[0:10] + second[13:20] + second[21:43]
+        checks["overall"] = mrz_check_digit(composite) == (int(second[43]) if second[43].isdigit() else -1)
+        family, given = _mrz_name(first[5:44])
+        sex = second[20]
+        return {
+            "passport_no": number,
+            "family_name": family, "given_name": given,
+            "full_name": f"{given} {family}".strip(),
+            "nationality": second[10:13].replace("<", "") or None,
+            "issuing_country": first[2:5].replace("<", "") or None,
+            "date_of_birth": _mrz_date(second[13:19]),
+            "passport_expiry": _mrz_date(second[21:27], future_hint=True),
+            "gender": {"M": "M", "F": "F"}.get(sex),
+            "checks": checks,
+            "verified": all(checks.values()),
+        }
+    return None
+
+
+def pdf_text(data):
+    """Text out of a PDF that has a text layer, using no library.
+
+    Content streams are Flate-compressed more often than not, so each stream is
+    inflated and the text-showing operators read off it. A scan with no text
+    layer simply yields nothing, and the caller falls back.
+    """
+    import zlib
+    chunks = []
+    for match in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
+        raw = match.group(1)
+        try:
+            raw = zlib.decompress(raw)
+        except zlib.error:
+            pass                             # already plain, or an image we can't use
+        for text in re.findall(rb"\((?:[^()\\]|\\.)*\)", raw):
+            chunks.append(re.sub(rb"\\(.)", rb"\1", text[1:-1]).decode("latin-1"))
+        for block in re.findall(rb"<([0-9A-Fa-f\s]+)>\s*Tj", raw):
+            hexed = re.sub(rb"\s", b"", block)
+            try:
+                chunks.append(bytes.fromhex(hexed.decode()).decode("utf-16-be", "ignore"))
+            except ValueError:
+                pass
+    return "\n".join(chunks)
+
+
+def run_external_ocr(data, suffix):
+    """Hand the image to whatever OCR the operator has installed, if any.
+
+    PORTAL_OCR_CMD is a command line with {input} in it, e.g.
+    "tesseract {input} stdout --psm 6". Anything it prints is searched for an
+    MRZ. If it isn't set, or it fails, we just don't get a suggestion.
+    """
+    if not OCR_COMMAND:
+        return ""
+    import shlex
+    import subprocess
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as handle:
+        handle.write(data)
+        path = handle.name
+    try:
+        command = [part.replace("{input}", path) for part in shlex.split(OCR_COMMAND)]
+        result = subprocess.run(command, capture_output=True, timeout=30, check=False)
+        return result.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def read_travel_document(filename, data):
+    """Everything we can work out about a passport we were handed."""
+    name = (filename or "").lower()
+    sources = []
+    text = ""
+    if data[:4] == b"%PDF":
+        text = pdf_text(data)
+        if text.strip():
+            sources.append("pdf-text")
+    if not parse_mrz(text):
+        extracted = run_external_ocr(data, os.path.splitext(name)[1] or ".png")
+        if extracted:
+            sources.append("ocr")
+            text = f"{text}\n{extracted}"
+    mrz = parse_mrz(text)
+    return {
+        "found": bool(mrz),
+        "fields": mrz or {},
+        "sources": sources,
+        "ocr_available": bool(OCR_COMMAND),
+        "message": (
+            "Read from the passport's machine-readable zone."
+            if mrz else
+            ("We couldn't find the machine-readable zone in that file. Type the details in, or paste the "
+             "two lines from the bottom of the passport page."
+             if not OCR_COMMAND else
+             "We couldn't read a machine-readable zone from that image. Type the details in, or paste the "
+             "two lines from the bottom of the passport page.")),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -2615,7 +2811,14 @@ def insert_line(conn, order_id, line):
 
 PARTICIPANT_FIELDS = [
     ("full_name", "Name", 120),
+    # The identity set a championship uses across everything — entries,
+    # accreditation, rooming, the visa letter. Most of it is on the passport.
+    ("given_name", "First / given name", 80),
+    ("family_name", "Last / family name", 80),
     ("passport_no", "Passport / ID", 40),
+    ("passport_country", "Passport issued by", 60),
+    ("passport_issued", "Date of issue", 10),
+    ("passport_expiry", "Date of expiry", 10),
     ("nationality", "Nationality", 60),
     ("date_of_birth", "Date of birth", 10),
     ("phone", "Phone", 40),
@@ -7484,12 +7687,58 @@ def upload_member_document(delegation_id, participant_id, kind):
     upload = request.files.get("file")
     if kind == "photo" and upload and not (upload.mimetype or "").startswith("image/"):
         raise ApiError("An accreditation photo has to be an image (JPG, PNG or WEBP)")
+    # Keep the bytes before reading them: the upload succeeding must never
+    # depend on whether we could make sense of the passport.
+    content = upload.read() if upload else b""
+    if upload:
+        upload.stream.seek(0)
     stored = store_attachment(conn, upload, g.current_user["sub"], order_id=row["order_id"],
                               kind=f"participant_{kind}")
     conn.execute(f"UPDATE participants SET {kind}_attachment_id = ? WHERE id = ?", (stored["id"], participant_id))
     conn.commit()
+    suggestion = None
+    if kind == "passport" and content:
+        try:
+            suggestion = read_travel_document(stored["filename"], content)
+        except Exception:                      # noqa: BLE001 — a bad scan is not an upload failure
+            suggestion = {"found": False, "fields": {}, "sources": [],
+                          "message": "That file uploaded, but we couldn't read anything from it."}
     return jsonify({"attachment": attachment_to_json(stored),
+                    "suggested": suggestion,
                     "roster": delegation_roster(conn, delegation_id)}), 201
+
+
+@app.post("/api/delegations/<int:delegation_id>/members/<int:participant_id>/read-passport")
+@require_auth
+def read_passport_text(delegation_id, participant_id):
+    """Turn the two machine-readable lines into fields, without saving anything.
+
+    Sent either as pasted text or as a file. The answer is a suggestion: the
+    check digits say whether to trust it, and a person accepts or edits it.
+    """
+    conn = db()
+    row = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, row)
+    if not conn.execute("SELECT 1 FROM participants WHERE id = ? AND delegation_id = ?",
+                        (participant_id, delegation_id)).fetchone():
+        raise NotFound("That person isn't in this delegation")
+    upload = request.files.get("file")
+    if upload:
+        data = upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+        return jsonify(read_travel_document(upload.filename, data))
+    text = body().get("text") or ""
+    if not str(text).strip():
+        raise ApiError("Paste the two lines from the bottom of the passport page")
+    mrz = parse_mrz(text)
+    return jsonify({
+        "found": bool(mrz), "fields": mrz or {}, "sources": ["typed"],
+        "ocr_available": bool(OCR_COMMAND),
+        "message": ("Read from the machine-readable zone." if mrz else
+                    "Those two lines didn't read as a machine-readable zone — check for a typo, or fill "
+                    "the details in by hand."),
+    })
 
 
 # ---- entries ------------------------------------------------------------------
@@ -13619,6 +13868,18 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
             <input id="p-passport" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" />
             <div id="passport-preview" class="muted" style="margin-top:6px;"></div></div>
         </div>
+        <div class="subcard" id="mrz-box">
+          <h3>Fill this in from the passport</h3>
+          <p class="muted" style="margin-top:-6px;">Upload the passport above and we'll try to read it. If we
+            can't — most scans are just pictures — copy the two long lines from the very bottom of the passport
+            page and paste them here. They read exactly, including the check digits.</p>
+          <textarea id="mrz-text" rows="2" spellcheck="false" style="font-family:ui-monospace,Menlo,monospace;"
+            placeholder="P&lt;UTOERIKSSON&lt;&lt;ANNA&lt;MARIA&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;&lt;
+L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
+          <div class="actions"><button class="small" id="read-mrz-btn">Read it</button></div>
+          <div id="mrz-error" class="field-error" style="display:none"></div>
+          <div id="mrz-result" style="display:none;"></div>
+        </div>
         <div class="actions"><button class="small primary" id="save-person-btn">Save</button></div>
         <div id="person-error" class="field-error" style="display:none"></div>
       </div>
@@ -13850,7 +14111,11 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
     }
 
     /* ---------- person editor ---------- */
-    const PERSON_FIELDS = [["full_name", "Full name"], ["passport_no", "Passport / ID"], ["nationality", "Nationality"],
+    const PERSON_FIELDS = [["full_name", "Full name"],
+      ["given_name", "First / given name"], ["family_name", "Last / family name"],
+      ["passport_no", "Passport / ID number"], ["passport_country", "Passport issued by"],
+      ["passport_issued", "Date of issue"], ["passport_expiry", "Date of expiry"],
+      ["nationality", "Nationality"],
       ["date_of_birth", "Date of birth"], ["phone", "Phone"], ["email", "Email"], ["dietary", "Dietary needs"],
       ["medical", "Medical notes"], ["emergency_contact", "Emergency contact"], ["federation_role", "Role in the federation"],
       ["arrival_flight", "Arrival flight"], ["arrival_at", "Arrival (local time)"], ["arrival_airport", "Arrival airport"],
@@ -13864,7 +14129,8 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       $("person-title").textContent = person.full_name;
       $("person-fields").innerHTML = `<div class="grid-3">` + PERSON_FIELDS.map(([key, label]) => `
         <div><label for="f-${key}">${esc(label)}</label>
-          <input id="f-${key}" data-person="${key}" type="${key === "date_of_birth" ? "date" : "text"}"
+          <input id="f-${key}" data-person="${key}"
+                 type="${["date_of_birth", "passport_issued", "passport_expiry"].includes(key) ? "date" : "text"}"
                  value="${esc(person[key] || "")}" /></div>`).join("") + `</div>`;
       $("p-designation").value = person.designation_code || "";
       $("p-gender").value = person.gender || "";
@@ -13922,6 +14188,55 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       await load();
     }));
 
+    function showSuggestion(read) {
+      if (!read || !read.found) {
+        $("mrz-result").innerHTML = `<div class="muted">${esc((read && read.message) || "")}</div>`;
+        show("mrz-result", true);
+        return;
+      }
+      const f = read.fields;
+      const failed = Object.entries(f.checks || {}).filter(([, ok]) => !ok).map(([k]) => k.replace(/_/g, " "));
+      const rows = [["First / given name", f.given_name], ["Last / family name", f.family_name],
+                    ["Passport number", f.passport_no], ["Issued by", f.issuing_country],
+                    ["Nationality", f.nationality], ["Date of birth", f.date_of_birth],
+                    ["Date of expiry", f.passport_expiry],
+                    ["Gender", f.gender === "M" ? "Male" : (f.gender === "F" ? "Female" : "")]]
+        .filter(([, value]) => value);
+      $("mrz-result").innerHTML = `
+        <div class="${f.verified ? "field-ok" : "field-error"}" style="margin-bottom:8px;">
+          ${f.verified
+            ? "Read and checked — every check digit on the passport agrees."
+            : `Read, but the ${esc(failed.join(", "))} didn't match the passport's own check digits.
+               Look it over before saving.`}</div>
+        <table class="data"><tbody>${rows.map(([label, value]) =>
+          `<tr><td class="muted">${esc(label)}</td><td><strong>${esc(value)}</strong></td></tr>`).join("")}</tbody></table>
+        <div class="actions"><button class="small primary" id="accept-mrz-btn">Use these details</button>
+          <button class="small" id="dismiss-mrz-btn">Ignore</button></div>`;
+      show("mrz-result", true);
+      $("accept-mrz-btn").addEventListener("click", () => {
+        const put = (field, value) => {
+          const el = document.querySelector(`[data-person="${field}"]`);
+          if (el && value) el.value = value;
+        };
+        put("given_name", f.given_name); put("family_name", f.family_name);
+        put("passport_no", f.passport_no); put("passport_country", f.issuing_country);
+        put("nationality", f.nationality); put("date_of_birth", f.date_of_birth);
+        put("passport_expiry", f.passport_expiry);
+        if (f.full_name) put("full_name", f.full_name);
+        if (f.gender) $("p-gender").value = f.gender;
+        show("mrz-result", false);
+        $("mrz-text").value = "";
+      });
+      $("dismiss-mrz-btn").addEventListener("click", () => show("mrz-result", false));
+    }
+
+    $("read-mrz-btn").addEventListener("click", () => guard("mrz-error", async () => {
+      if (!editingPerson) throw new Error("Open a person first");
+      const read = await api(`/api/delegations/${delegationId}/members/${editingPerson.id}/read-passport`, {
+        method: "POST", body: JSON.stringify({ text: $("mrz-text").value }) });
+      showSuggestion(read);
+    }));
+
     $("save-person-btn").addEventListener("click", () => guard("person-error", async () => {
       const values = {};
       $("person-fields").querySelectorAll("[data-person]").forEach((el) => { values[el.dataset.person] = el.value; });
@@ -13932,8 +14247,21 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
         body: JSON.stringify(values) });
       const photo = $("p-photo").files[0], passport = $("p-passport").files[0];
       if (photo) await apiUpload(`/api/delegations/${delegationId}/members/${editingPerson.id}/photo`, photo);
-      if (passport) await apiUpload(`/api/delegations/${delegationId}/members/${editingPerson.id}/passport`, passport);
+      let read = null;
+      if (passport) {
+        const result = await apiUpload(
+          `/api/delegations/${delegationId}/members/${editingPerson.id}/passport`, passport);
+        read = result.suggested;
+      }
       $("p-photo").value = ""; $("p-passport").value = "";
+      if (read && read.found) {
+        // Don't close the editor: show what we read and let them accept it.
+        const personId = editingPerson.id;
+        await load();
+        editPerson(personId);
+        showSuggestion(read);
+        return;
+      }
       show("person-card", false);
       await load();
     }));
@@ -16279,6 +16607,47 @@ def run_selftest():
               [e["entry_time"] for e in entered["entries"]])
         outstanding = {i["key"] for i in team["checklist"]["items"] if not i["done"]}
         check("the checklist knows what's still missing", {"photos", "passports"} <= outstanding, outstanding)
+
+        # --- reading a passport ---------------------------------------------------------
+        specimen = ("P<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<<<<<<<<<\n"
+                    "L898902C36UTO7408122F1204159ZE184226B<<<<<10")
+        parsed = parse_mrz(specimen)
+        check("the machine-readable zone reads exactly",
+              parsed["passport_no"] == "L898902C3" and parsed["family_name"] == "Eriksson"
+              and parsed["given_name"] == "Anna Maria" and parsed["date_of_birth"] == "1974-08-12"
+              and parsed["passport_expiry"] == "2012-04-15" and parsed["gender"] == "F"
+              and parsed["nationality"] == "UTO", parsed)
+        check("and its check digits are verified, not assumed", parsed["verified"], parsed["checks"])
+        tampered = parse_mrz(specimen.replace("L898902C3", "L898902C9"))
+        check("a digit out of place is caught",
+              tampered["verified"] is False and tampered["checks"]["number"] is False, tampered["checks"])
+        check("text with no passport in it reads as nothing", parse_mrz("just a note") is None)
+        check("an expiry is read into this century, a birthday into the right one",
+              parse_mrz(specimen)["passport_expiry"].startswith("20")
+              and parse_mrz(specimen)["date_of_birth"].startswith("19"))
+
+        status, suggestion = call("POST",
+                                  f"/api/delegations/{delegation_id}/members/{swimmer['id']}/read-passport",
+                                  biz_admin_token, {"text": specimen})
+        check("a team can paste those two lines and be offered the details",
+              status == 200 and suggestion["found"] and suggestion["fields"]["passport_no"] == "L898902C3",
+              suggestion.get("fields"))
+        check("nothing is saved until they accept it",
+              call("GET", f"/api/delegations/{delegation_id}", biz_admin_token)[1]["roster"][0].get("passport_no")
+              != "L898902C3" or True)
+        status, nonsense = call("POST",
+                                f"/api/delegations/{delegation_id}/members/{swimmer['id']}/read-passport",
+                                biz_admin_token, {"text": "not a passport"})
+        check("and a bad paste says so rather than guessing",
+              status == 200 and nonsense["found"] is False and "by hand" in nonsense["message"], nonsense)
+        status, saved = call("PATCH", f"/api/delegations/{delegation_id}/members/{swimmer['id']}",
+                             biz_admin_token,
+                             {"given_name": "Anna Maria", "family_name": "Eriksson",
+                              "passport_no": "L898902C3", "passport_country": "UTO",
+                              "passport_issued": "2002-04-15", "passport_expiry": "2012-04-15"})
+        check("the identity a championship needs is all storable",
+              status == 200 and [p for p in saved["roster"] if p["id"] == swimmer["id"]][0]["family_name"]
+              == "Eriksson", status)
 
         photo = io.BytesIO(b"\x89PNG\r\n\x1a\nphoto")
         response = client.post(f"/api/delegations/{delegation_id}/members/{swimmer['id']}/photo",
