@@ -229,6 +229,7 @@ CREATE TABLE IF NOT EXISTS competitions (
                       CHECK (status IN ('draft','open','entries_closed','running','complete','cancelled')),
     contact_email     TEXT,
     notes             TEXT,
+    rules_edition     TEXT,
     results_published INTEGER NOT NULL DEFAULT 0,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
@@ -737,6 +738,7 @@ COLUMN_ADDITIONS = {
     ],
     "competitions": [
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
+        ("rules_edition", "TEXT"),
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
@@ -1087,6 +1089,13 @@ def line_calculation(item):
 # staff copy into a competition and then edit: age-group meets, invitationals
 # and championships all run different event lists.
 # --------------------------------------------------------------------------
+
+# Which edition of the rules a meet runs under. Staff set this per competition
+# and it is printed next to the regulation they upload, so a sanctioned meet can
+# always show what it was run on. World Aquatics amends the Competition
+# Regulations several times a year, so treat this as a default to change, not as
+# a claim that anything in here has been checked against that edition.
+DEFAULT_RULES_EDITION = "World Aquatics Competition Regulations, in force 18 February 2026"
 
 DISCIPLINES = {
     "swimming": {"label": "Swimming", "courses": ["LCM", "SCM"], "timed": True,
@@ -5056,8 +5065,8 @@ def create_competition():
     cur = conn.execute(
         """INSERT INTO competitions (name, short_name, sanctioning_body, organiser, venue, city, country,
                                      start_date, end_date, entry_opens, entry_deadline, course, currency,
-                                     contact_email, notes, created_by)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                     contact_email, notes, rules_edition, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (name, clean_text(data.get("short_name"), max_length=40) or None,
          clean_text(data.get("sanctioning_body"), max_length=120) or "World Aquatics",
          clean_text(data.get("organiser"), max_length=160) or "Thailand Aquatics Sports Association",
@@ -5072,6 +5081,7 @@ def create_competition():
          (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3],
          clean_text(data.get("contact_email"), max_length=160) or None,
          clean_text(data.get("notes"), max_length=2000) or None,
+         clean_text(data.get("rules_edition"), max_length=200) or DEFAULT_RULES_EDITION,
          g.current_user["sub"]))
     competition_id = cur.lastrowid
     # Accreditation categories are the same across aquatics events; seed them
@@ -5114,7 +5124,7 @@ def update_competition(competition_id):
     for key, max_length in (("name", 160), ("short_name", 40), ("sanctioning_body", 120), ("organiser", 160),
                             ("venue", 160), ("city", 80), ("country", 80), ("start_date", 10), ("end_date", 10),
                             ("entry_opens", 10), ("entry_deadline", 10), ("course", 8), ("contact_email", 160),
-                            ("notes", 2000)):
+                            ("notes", 2000), ("rules_edition", 200)):
         if key in data:
             fields[key] = clean_text(data.get(key), key, required=(key == "name"), max_length=max_length) or None
     if "status" in data:
@@ -5726,6 +5736,7 @@ def delegation_to_json(conn, row, detail=False):
                            "status": competition["status"], "start_date": competition["start_date"],
                            "end_date": competition["end_date"], "entry_deadline": competition["entry_deadline"],
                            "currency": competition["currency"],
+                           "rules_edition": competition["rules_edition"],
                            "results_published": bool(competition["results_published"])} if competition else None
     counts = conn.execute(
         """SELECT COUNT(*) AS people,
@@ -7543,6 +7554,7 @@ def list_results(competition_id):
     return jsonify({
         "competition": {"id": competition["id"], "name": competition["name"],
                         "course": competition["course"], "status": competition["status"],
+                        "rules_edition": competition["rules_edition"],
                         "results_published": bool(competition["results_published"])},
         "can_edit": is_staff(g.current_user),
         "my_delegations": my_delegations,
@@ -11156,6 +11168,15 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Rules &amp; regulations</h2><span class="muted">The document everything else follows</span></div>
         <div id="regulations"></div>
+        <label for="rules-edition" style="margin-top:12px;">Rules this meet runs under</label>
+        <div class="toolbar" style="margin-bottom:0;">
+          <input id="rules-edition" type="text" class="grow"
+                 placeholder="e.g. World Aquatics Competition Regulations, in force 18 February 2026" />
+          <button class="small" id="save-rules-btn">Save</button>
+        </div>
+        <div class="muted" style="font-size:12.5px;margin-top:4px;">World Aquatics amends these several times a
+          year. Whatever you put here is shown to every team and on the scoreboard, so the meet can always say
+          which edition it ran on.</div>
         <div class="actions">
           <input type="file" id="reg-file" accept="application/pdf,image/jpeg,image/png,image/webp" />
           <button class="small" id="upload-reg-btn">Upload regulation</button>
@@ -11275,6 +11296,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ready to invite teams</span>`
           : `<span class="muted">Codes can be issued once the regulation is on file and the programme, prices and accreditation categories are set.</span>`}</div>`;
 
+      $("rules-edition").value = competition.rules_edition || "";
       $("regulations").innerHTML = (competition.regulations || []).length === 0
         ? `<div class="muted">No regulation uploaded yet. Teams can't be invited until it's here.</div>`
         : `<table class="data"><tbody>` + competition.regulations.map((f) => `<tr>
@@ -11491,6 +11513,12 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "teams") await loadTeams();
       });
     });
+
+    $("save-rules-btn").addEventListener("click", () => guard("reg-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH",
+        body: JSON.stringify({ rules_edition: $("rules-edition").value }) });
+      await loadCompetition();
+    }));
 
     $("upload-reg-btn").addEventListener("click", () => guard("reg-error", async () => {
       const file = $("reg-file").files[0];
@@ -11751,7 +11779,8 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       $("team-results-link").href = `/results.html?id=${comp.id}`;
       $("subtitle").innerHTML = `${esc(comp.name || "")}${comp.start_date ? ` · ${formatDate(comp.start_date)}` : ""}
         ${comp.entry_deadline ? ` · entries close ${formatDate(comp.entry_deadline)}` : ""}
-        ${delegation.order_id ? ` · <a href="/order.html?id=${delegation.order_id}">booking &amp; invoice</a>` : ""}`;
+        ${delegation.order_id ? ` · <a href="/order.html?id=${delegation.order_id}">booking &amp; invoice</a>` : ""}
+        ${comp.rules_edition ? `<div class="muted" style="font-size:12.5px;">Run under ${esc(comp.rules_edition)}</div>` : ""}`;
       const colours = { registering: "--st-requested", submitted: "--st-quoted", approved: "--st-completed",
                         changes_requested: "--st-on_hold", withdrawn: "--st-cancelled" };
       const key = colours[delegation.status] || "--st-requested";
@@ -12480,9 +12509,10 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
 
     function renderPublish() {
       const published = competition.results_published;
-      $("subtitle").textContent = published
+      const under = competition.rules_edition ? ` Run under ${competition.rules_edition}.` : "";
+      $("subtitle").textContent = (published
         ? "Published — every team can see these."
-        : "Not published yet — only staff can see these.";
+        : "Not published yet — only staff can see these.") + under;
       $("publish-box").innerHTML = isStaff(user)
         ? `<button class="${published ? "small" : "primary"}" id="publish-btn">${
             published ? "Unpublish" : "Publish results"}</button>`
@@ -13911,6 +13941,14 @@ def run_selftest():
         check("accreditation categories come ready to edit",
               competition["counts"]["designations"] == len(STANDARD_DESIGNATIONS), competition["counts"])
         comp_id = competition["id"]
+        check("a new competition records which edition of the rules it runs under",
+              competition["rules_edition"] == DEFAULT_RULES_EDITION
+              and "18 February 2026" in DEFAULT_RULES_EDITION, competition.get("rules_edition"))
+        status, amended = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                               {"rules_edition": "World Aquatics CR, in force 1 July 2027"})
+        check("and it can be moved on when World Aquatics amends them",
+              status == 200 and amended["rules_edition"] == "World Aquatics CR, in force 1 July 2027", amended)
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"rules_edition": DEFAULT_RULES_EDITION})
         status, _ = call("POST", "/api/competitions", customer_token, {"name": "Fake meet"})
         check("customers can't create competitions", status == 403, status)
 
@@ -14308,6 +14346,8 @@ def run_selftest():
         status, seen = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)
         check("and then the teams can read them", status == 200 and seen["count"] > 0, status)
         check("but they can't edit them", seen["can_edit"] is False, seen["can_edit"])
+        check("the scoreboard says which rules the meet ran under",
+              seen["competition"]["rules_edition"] == DEFAULT_RULES_EDITION, seen["competition"])
         check("a team is told which results are theirs to filter to",
               seen["my_delegations"] == [delegation_id], seen["my_delegations"])
         status, ours = call("GET", f"/api/competitions/{comp_id}/results?delegation_id={delegation_id}",

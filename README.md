@@ -54,6 +54,13 @@ monthly invoicing (and sets the payment terms) once it's approved.
 Training camps are ordinary orders. A sanctioned competition is switched on
 separately and carries what a sanctioned event needs:
 
+- **The meet says which rules it ran under.** Each competition records a rules
+  edition — it defaults to *World Aquatics Competition Regulations, in force
+  18 February 2026* and staff change it when World Aquatics amends them (they
+  do so several times a year). It is shown to every team and on the
+  scoreboard. Nothing in this code is validated against any edition: the
+  standard programmes below are an editable starting point, not a claim of
+  conformity, and the uploaded regulation is what actually governs a meet.
 - **The regulation is the source of truth.** Staff upload the rules document,
   then set the event programme, the prices the regulation fixes, and the
   accreditation categories. No team can be invited until all of that is on
@@ -351,7 +358,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 394 checks: signup for both account types (and that signup
+database and runs 397 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
