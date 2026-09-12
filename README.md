@@ -66,13 +66,26 @@ separately and carries what a sanctioned event needs:
   accreditation categories. No team can be invited until all of that is on
   file — the readiness list on the competition page says exactly what's
   missing.
-- **The programme comes ready-made.** One click copies the standard World
-  Aquatics programme for any of the six disciplines — swimming, open water,
-  diving, artistic swimming, water polo and masters — including relays with
-  their swimmer counts and the current artistic events (solo/duet/team
-  technical, free and acrobatic). Age groups can be applied across it, and
-  entry fees set per discipline in bulk. Then edit it: age-group meets and
-  invitationals all differ.
+- **The programme is a table you tick, not a list you type.** A regulation
+  prints its programme as a grid — events down the side, age group and gender
+  across the top, a star in every cell that runs — and the builder works the
+  same way. Click an event name or a column heading to take a whole row or
+  column, then add or remove the selection in one call. Mixed relays get their
+  own column, because a mixed relay is one event (two of each), not a men's and
+  a women's side by side. An event somebody is already entered in is never
+  removed by a bulk action.
+- **Age groups belong to a discipline.** Swimming and diving rarely band the
+  same way and artistic often bands men and women differently, so each band
+  carries its discipline, its ages, the birth years the regulation prints
+  beside them (which is what an entry is actually checked against) and whether
+  it applies to one gender or both. Bands can be added at any point.
+- **Whole championships come as templates.** The 12th Asian Age Group
+  Championships 2026 ships as one: 12 age groups with their birth years, the
+  squad ceilings, and all 118 swimming events exactly as its Rules &
+  Regulations print them — 800 and 1500 Free, 400 IM and the 4 × 200 Free
+  Relay for the two older groups only, both genders. Apply it, then edit.
+  The standard World Aquatics programme for any of the six disciplines is
+  still one click away.
 - **Each federation gets its own reference code.** Issuing it emails the team
   a link that opens their own registration; the code works once.
 - **Teams register themselves.** Athletes and officials by accreditation
@@ -358,7 +371,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 397 checks: signup for both account types (and that signup
+database and runs 418 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

@@ -248,6 +248,12 @@ CREATE TABLE IF NOT EXISTS competition_events (
     relay_count    INTEGER NOT NULL DEFAULT 1,
     course         TEXT,
     age_group      TEXT,
+    age_group_id   INTEGER REFERENCES competition_age_groups(id),
+    relay_mode     TEXT,
+    gender_mix     TEXT,
+    combined_age_min INTEGER,
+    combined_age_max INTEGER,
+    squad_size     INTEGER,
     round          TEXT,
     session_date   TEXT,
     session_no     INTEGER,
@@ -255,6 +261,46 @@ CREATE TABLE IF NOT EXISTS competition_events (
     entry_fee      REAL NOT NULL DEFAULT 0,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     is_active      INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS competition_age_groups (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT NOT NULL DEFAULT 'swimming',
+    code           TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    age_min        INTEGER,
+    age_max        INTEGER,
+    birth_year_from INTEGER,
+    birth_year_to  INTEGER,
+    gender         TEXT NOT NULL DEFAULT 'X' CHECK (gender IN ('M','F','X')),
+    as_of_date     TEXT,
+    note           TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (competition_id, discipline, code, gender)
+);
+
+-- What each discipline of a meet allows: how many people a team may bring,
+-- whether officials count inside that number, and when it runs. The Asian Age
+-- Group R&R is typical: "Swimming: maximum of 50 participants, including 6
+-- officials" — one ceiling that athletes and officials share.
+CREATE TABLE IF NOT EXISTS competition_disciplines (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT NOT NULL,
+    max_total      INTEGER,
+    max_athletes   INTEGER,
+    max_officials  INTEGER,
+    officials_count_in_total INTEGER NOT NULL DEFAULT 1,
+    arrival_date   TEXT,
+    departure_date TEXT,
+    start_date     TEXT,
+    end_date       TEXT,
+    venue          TEXT,
+    notes          TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (competition_id, discipline)
 );
 
 CREATE TABLE IF NOT EXISTS competition_rates (
@@ -650,6 +696,8 @@ CREATE INDEX IF NOT EXISTS idx_records_competition ON competition_records(compet
 CREATE INDEX IF NOT EXISTS idx_accreditations_competition ON accreditations(competition_id);
 CREATE INDEX IF NOT EXISTS idx_accreditations_participant ON accreditations(participant_id);
 CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competition_id);
+CREATE INDEX IF NOT EXISTS idx_age_groups_competition ON competition_age_groups(competition_id);
+CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(competition_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code);
 CREATE INDEX IF NOT EXISTS idx_delegations_competition ON delegations(competition_id);
@@ -739,6 +787,14 @@ COLUMN_ADDITIONS = {
     "competitions": [
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
         ("rules_edition", "TEXT"),
+    ],
+    "competition_events": [
+        ("age_group_id", "INTEGER REFERENCES competition_age_groups(id)"),
+        ("relay_mode", "TEXT"),
+        ("gender_mix", "TEXT"),
+        ("combined_age_min", "INTEGER"),
+        ("combined_age_max", "INTEGER"),
+        ("squad_size", "INTEGER"),
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
@@ -1109,8 +1165,39 @@ DISCIPLINES = {
                 "scoring": "Hy-Tek Meet Manager / Lenex"},
 }
 
-STROKES = {"FREE": "Freestyle", "BACK": "Backstroke", "BREAST": "Breaststroke", "FLY": "Butterfly",
-           "MEDLEY": "Individual medley", "IMRELAY": "Medley relay"}
+# Event wording follows the championship regulations rather than the Lenex
+# stroke codes: a start list says "200 m Individual Medley" and
+# "4 × 100 m Medley Relay (Mixed)", not "200 MEDLEY M".
+STROKES = {"FREE": "Free", "BACK": "Back", "BREAST": "Breast", "FLY": "Butterfly",
+           "MEDLEY": "Individual Medley", "IMRELAY": "Medley Relay"}
+STROKE_LONG = {"FREE": "Freestyle", "BACK": "Backstroke", "BREAST": "Breaststroke", "FLY": "Butterfly",
+               "MEDLEY": "Individual Medley", "IMRELAY": "Medley Relay"}
+
+# The distances an age-group meet picks from, per stroke. Which of them actually
+# run, for which age group and gender, is a decision staff tick off in the
+# programme matrix — the regulations differ every time. In the 12th Asian Age
+# Group Championships, for instance, 800 and 1500 Free, 400 IM and the 4 × 200
+# Free Relay run for the two older groups only, and for both genders.
+STROKE_DISTANCES = {
+    "FREE": [50, 100, 200, 400, 800, 1500],
+    "BACK": [50, 100, 200],
+    "BREAST": [50, 100, 200],
+    "FLY": [50, 100, 200],
+    "MEDLEY": [200, 400],
+}
+RELAY_SHAPES = [
+    {"relay_count": 4, "distance": 100, "stroke": "FREE"},
+    {"relay_count": 4, "distance": 200, "stroke": "FREE"},
+    {"relay_count": 4, "distance": 100, "stroke": "IMRELAY"},
+]
+# How a relay's swimmers are banded.
+RELAY_MODES = {
+    "age_group": "Within one age group",
+    "combined_age": "Combined age of the team",
+    "open": "Open — any age",
+}
+# A mixed relay is two of each; the starting order is the team's to choose.
+GENDER_MIXES = {"2M2F": "2 male + 2 female"}
 
 # Masters swim in five-year bands; relays are banded on the sum of the ages.
 MASTERS_AGE_GROUPS = ["25-29", "30-34", "35-39", "40-44", "45-49", "50-54", "55-59", "60-64",
@@ -1130,6 +1217,51 @@ _SWIM_RELAYS = [
 ]
 
 GENDER_LABELS = {"M": "Men", "F": "Women", "X": "Mixed"}
+# Age-group meets say Boys and Girls; the regulation's own event table is
+# headed B and G.
+YOUTH_GENDER_LABELS = {"M": "Boys", "F": "Girls", "X": "Mixed"}
+
+
+def gender_label(gender, age_group=None):
+    """Men/Women for an open meet, Boys/Girls once an age group caps at 18."""
+    youth = bool(age_group) and (age_group.get("age_max") or 99) <= 18
+    return (YOUTH_GENDER_LABELS if youth else GENDER_LABELS).get(gender, gender)
+
+
+def describe_event(distance=None, stroke=None, relay_count=1, gender="X", age_group=None,
+                   gender_mix=None, discipline="swimming", label=None):
+    """Name an event the way the start list will read it."""
+    who = gender_label(gender, age_group)
+    # A start list reads "Boys 17-18 50 m Free", not "Boys A 50 m Free", so the
+    # band shows as its range where it has one.
+    band = ((age_group or {}).get("name") or "").replace(" years", "").strip() \
+        or (age_group or {}).get("code") or ""
+    if label:                                   # diving and artistic carry their own wording
+        parts = [who, band, label]
+    elif int(relay_count or 1) > 1:
+        shape = f"{int(relay_count)} × {int(distance)} m {STROKES.get(stroke, stroke or '')}"
+        if stroke == "FREE":
+            shape += " Relay"
+        if gender_mix or gender == "X":
+            shape += " (Mixed)"
+        parts = [who if gender != "X" else "", band, shape]
+    else:
+        parts = [who, band, f"{int(distance)} m {STROKES.get(stroke, stroke or '')}"]
+    return " ".join(p for p in parts if p).strip()
+
+
+def event_code(discipline, distance=None, stroke=None, relay_count=1, gender="X", age_group_code=None,
+               label=None):
+    prefix = {"swimming": "SW", "masters": "MA", "open_water": "OW", "diving": "DV",
+              "artistic": "AS", "water_polo": "WP"}.get(discipline, discipline[:2].upper())
+    if label:
+        core = re.sub(r"[^A-Z0-9]+", "", label.upper())[:10]
+    elif int(relay_count or 1) > 1:
+        core = f"{int(relay_count)}X{int(distance)}{(stroke or '')[:2]}"
+    else:
+        core = f"{int(distance)}{(stroke or '')[:2]}"
+    band = f"-{re.sub(r'[^A-Za-z0-9]+', '', age_group_code)}" if age_group_code else ""
+    return f"{prefix}-{core}-{gender}{band}"
 
 
 def _swimming_programme(discipline="swimming"):
@@ -1139,17 +1271,18 @@ def _swimming_programme(discipline="swimming"):
             events.append({
                 "discipline": discipline, "gender": gender, "distance": distance, "stroke": stroke,
                 "relay_count": 1,
-                "code": f"{'MA' if discipline == 'masters' else 'SW'}-{distance}{stroke[:2]}-{gender}",
-                "name": f"{GENDER_LABELS[gender]} {distance}m {STROKES[stroke]}",
+                "code": event_code(discipline, distance, stroke, 1, gender),
+                "name": describe_event(distance, stroke, 1, gender, discipline=discipline),
             })
     for count, distance, stroke, genders in _SWIM_RELAYS:
         for gender in genders:
             events.append({
                 "discipline": discipline, "gender": gender, "distance": distance, "stroke": stroke,
-                "relay_count": count,
-                "code": f"{'MA' if discipline == 'masters' else 'SW'}-{count}X{distance}{stroke[:2]}-{gender}",
-                "name": f"{GENDER_LABELS[gender]} {count}x{distance}m "
-                        f"{'medley relay' if stroke == 'IMRELAY' else 'freestyle relay'}",
+                "relay_count": count, "relay_mode": "age_group",
+                "gender_mix": "2M2F" if gender == "X" else None,
+                "code": event_code(discipline, distance, stroke, count, gender),
+                "name": describe_event(distance, stroke, count, gender, discipline=discipline,
+                                       gender_mix="2M2F" if gender == "X" else None),
             })
     return events
 
@@ -5162,6 +5295,287 @@ def upload_regulation(competition_id):
     return jsonify(attachment_to_json(stored)), 201
 
 
+# ---- age groups --------------------------------------------------------------
+#
+# Age groups belong to a discipline, not to the meet: the 12th Asian Age Group
+# Championships runs 17-18 / 15-16 / 13-14 in swimming, 16-18 / 14-15 / 12-13 in
+# diving, and different bands again for artistic — where the men's and women's
+# bands differ from each other. Each band also carries the birth years the
+# regulation prints beside it, because that is what an entry is actually checked
+# against.
+
+def age_group_to_json(row, counts=None):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"], "discipline": row["discipline"],
+        "discipline_label": DISCIPLINES.get(row["discipline"], {}).get("label", humanise(row["discipline"])),
+        "code": row["code"], "name": row["name"],
+        "age_min": row["age_min"], "age_max": row["age_max"],
+        "birth_year_from": row["birth_year_from"], "birth_year_to": row["birth_year_to"],
+        "gender": row["gender"], "gender_label": GENDER_LABELS.get(row["gender"], row["gender"]),
+        "as_of_date": row["as_of_date"], "note": row["note"],
+        "sort_order": row["sort_order"], "is_active": bool(row["is_active"]),
+        "events": (counts or {}).get(row["id"], 0),
+        "label": f"{row['code']} · {row['name']}",
+    }
+
+
+def load_age_groups(conn, competition_id, discipline=None):
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if discipline:
+        clauses.append("discipline = ?"); params.append(discipline)
+    return conn.execute(
+        f"SELECT * FROM competition_age_groups WHERE {' AND '.join(clauses)} "
+        "ORDER BY discipline, sort_order, id", params).fetchall()
+
+
+def age_group_dict(row):
+    return dict(row) if row is not None else None
+
+
+def eligible_age_group(age_group, date_of_birth, gender=None):
+    """Whether a person born on that date may swim in that band.
+
+    Birth years win when the regulation prints them, because that is how the
+    band was defined; otherwise fall back to age at the reference date.
+    """
+    if not date_of_birth:
+        return None                     # nothing to check against yet
+    if gender and age_group["gender"] != "X" and age_group["gender"] != gender:
+        return False
+    try:
+        born = date.fromisoformat(str(date_of_birth)[:10])
+    except ValueError:
+        return None
+    if age_group["birth_year_from"] or age_group["birth_year_to"]:
+        low = age_group["birth_year_from"] or 0
+        high = age_group["birth_year_to"] or 9999
+        return low <= born.year <= high
+    if age_group["age_min"] or age_group["age_max"]:
+        reference = age_group["as_of_date"] or f"{date.today().year}-12-31"
+        try:
+            as_of = date.fromisoformat(reference)
+        except ValueError:
+            as_of = date.today()
+        age = as_of.year - born.year - ((as_of.month, as_of.day) < (born.month, born.day))
+        return (age_group["age_min"] or 0) <= age <= (age_group["age_max"] or 999)
+    return None
+
+
+@app.get("/api/competitions/<int:competition_id>/age-groups")
+@require_auth
+def list_age_groups(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    counts = {r["age_group_id"]: r["n"] for r in conn.execute(
+        "SELECT age_group_id, COUNT(*) AS n FROM competition_events WHERE competition_id = ? "
+        "AND age_group_id IS NOT NULL GROUP BY age_group_id", (competition_id,))}
+    rows = load_age_groups(conn, competition_id, request.args.get("discipline"))
+    return jsonify({"items": [age_group_to_json(r, counts) for r in rows]})
+
+
+def clean_age_group(data, competition, existing=None):
+    discipline = clean_text(data.get("discipline"), "Discipline", max_length=30) or \
+        (existing["discipline"] if existing else "swimming")
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+    code = clean_text(data.get("code"), "Code", max_length=20) or (existing["code"] if existing else None)
+    if not code:
+        raise ApiError("An age group needs a short code, e.g. A or 13-14")
+    gender = (clean_text(data.get("gender"), max_length=1)
+              or (existing["gender"] if existing else "X")).upper()
+    if gender not in ("M", "F", "X"):
+        raise ApiError("Gender must be M, F or X")
+    numbers = {}
+    for key in ("age_min", "age_max", "birth_year_from", "birth_year_to"):
+        if key in data:
+            value = parse_number(data.get(key))
+            numbers[key] = int(value) if value is not None else None
+        else:
+            numbers[key] = existing[key] if existing else None
+    if numbers["age_min"] and numbers["age_max"] and numbers["age_min"] > numbers["age_max"]:
+        raise ApiError("The youngest age can't be older than the oldest")
+    if numbers["birth_year_from"] and numbers["birth_year_to"] \
+            and numbers["birth_year_from"] > numbers["birth_year_to"]:
+        raise ApiError("Birth years are the wrong way round")
+    name = clean_text(data.get("name"), "Name", max_length=80) or (existing["name"] if existing else None)
+    if not name:
+        band = (f"{numbers['age_min']}-{numbers['age_max']}" if numbers["age_min"] and numbers["age_max"]
+                else (f"{numbers['age_max']} and under" if numbers["age_max"] else code))
+        name = f"{band} years" if numbers["age_min"] or numbers["age_max"] else code
+    return {
+        "discipline": discipline, "code": code, "name": name, "gender": gender,
+        "as_of_date": clean_text(data.get("as_of_date"), max_length=10)
+                      or (existing["as_of_date"] if existing else None)
+                      or (f"{str(competition['start_date'] or date.today().isoformat())[:4]}-12-31"),
+        "note": clean_text(data.get("note"), max_length=200) or (existing["note"] if existing else None),
+        **numbers,
+    }
+
+
+@app.post("/api/competitions/<int:competition_id>/age-groups")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_age_group(competition_id):
+    """Age groups can be added at any point — a discipline is often confirmed
+    long after the meet is created."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    data = body()
+    fields = clean_age_group(data, competition)
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_age_groups WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"] + 1
+    try:
+        cur = conn.execute(
+            """INSERT INTO competition_age_groups (competition_id, discipline, code, name, age_min, age_max,
+                   birth_year_from, birth_year_to, gender, as_of_date, note, sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, fields["discipline"], fields["code"], fields["name"], fields["age_min"],
+             fields["age_max"], fields["birth_year_from"], fields["birth_year_to"], fields["gender"],
+             fields["as_of_date"], fields["note"], order))
+    except sqlite3.IntegrityError:
+        raise ApiError(f"{fields['discipline']} already has an age group called {fields['code']}", 409)
+    audit(conn, "competition.age_group", "competition", competition_id,
+          f"{fields['discipline']} {fields['code']}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(age_group_to_json(row)), 201
+
+
+@app.patch("/api/age-groups/<int:age_group_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_age_group(age_group_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?", (age_group_id,)).fetchone()
+    if not row:
+        raise NotFound("Age group not found")
+    competition = load_competition(conn, row["competition_id"])
+    data = body()
+    fields = clean_age_group(data, competition, row)
+    if "is_active" in data:
+        fields["is_active"] = 1 if data["is_active"] else 0
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    conn.execute(f"UPDATE competition_age_groups SET {assignments} WHERE id = ?",
+                 [*fields.values(), age_group_id])
+    audit(conn, "age_group.update", "age_group", age_group_id, fields.get("code", ""))
+    conn.commit()
+    updated = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?", (age_group_id,)).fetchone()
+    return jsonify(age_group_to_json(updated))
+
+
+@app.delete("/api/age-groups/<int:age_group_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_age_group(age_group_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?", (age_group_id,)).fetchone()
+    if not row:
+        raise NotFound("Age group not found")
+    used = conn.execute("SELECT COUNT(*) AS n FROM competition_events WHERE age_group_id = ?",
+                        (age_group_id,)).fetchone()["n"]
+    if used:
+        raise ApiError(f"{row['code']} still has {used} event(s) on the programme — clear those first")
+    conn.execute("DELETE FROM competition_age_groups WHERE id = ?", (age_group_id,))
+    audit(conn, "age_group.delete", "age_group", age_group_id, row["code"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+# ---- how many people a team may bring ----------------------------------------
+
+def discipline_limit_to_json(row):
+    return {
+        "id": row["id"], "discipline": row["discipline"],
+        "discipline_label": DISCIPLINES.get(row["discipline"], {}).get("label", humanise(row["discipline"])),
+        "max_total": row["max_total"], "max_athletes": row["max_athletes"],
+        "max_officials": row["max_officials"],
+        "officials_count_in_total": bool(row["officials_count_in_total"]),
+        "arrival_date": row["arrival_date"], "departure_date": row["departure_date"],
+        "start_date": row["start_date"], "end_date": row["end_date"],
+        "venue": row["venue"], "notes": row["notes"], "is_active": bool(row["is_active"]),
+        "summary": describe_limit(row),
+    }
+
+
+def describe_limit(row):
+    """The sentence the regulation would have used."""
+    if not row["max_total"] and not row["max_athletes"] and not row["max_officials"]:
+        return "No limit set"
+    if row["max_total"] and row["officials_count_in_total"]:
+        tail = f", including {row['max_officials']} officials" if row["max_officials"] else ", including officials"
+        return f"Maximum of {row['max_total']} participants{tail}"
+    parts = []
+    if row["max_athletes"]:
+        parts.append(f"{row['max_athletes']} athletes")
+    if row["max_officials"]:
+        parts.append(f"{row['max_officials']} officials")
+    if row["max_total"]:
+        parts.append(f"{row['max_total']} in total")
+    return "Maximum " + ", ".join(parts)
+
+
+@app.get("/api/competitions/<int:competition_id>/disciplines")
+@require_auth
+def list_competition_disciplines(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        "SELECT * FROM competition_disciplines WHERE competition_id = ? ORDER BY discipline",
+        (competition_id,)).fetchall()
+    return jsonify({"items": [discipline_limit_to_json(r) for r in rows],
+                    "available": [{"key": k, "label": v["label"]} for k, v in DISCIPLINES.items()]})
+
+
+@app.put("/api/competitions/<int:competition_id>/disciplines/<discipline>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_competition_discipline(competition_id, discipline):
+    """Squad ceilings, and when this discipline runs.
+
+    Every limit is optional: plenty of meets cap nothing. Where a ceiling does
+    apply it is usually one number that athletes and officials share, which is
+    what officials_count_in_total says.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+    data = body()
+
+    def number(key):
+        value = parse_number(data.get(key))
+        return int(value) if value is not None and value > 0 else None
+
+    shared = 1 if data.get("officials_count_in_total", True) else 0
+    existing = conn.execute(
+        "SELECT * FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
+        (competition_id, discipline)).fetchone()
+    values = (number("max_total"), number("max_athletes"), number("max_officials"), shared,
+              clean_text(data.get("arrival_date"), max_length=10) or None,
+              clean_text(data.get("departure_date"), max_length=10) or None,
+              clean_text(data.get("start_date"), max_length=10) or None,
+              clean_text(data.get("end_date"), max_length=10) or None,
+              clean_text(data.get("venue"), max_length=160) or None,
+              clean_text(data.get("notes"), max_length=400) or None)
+    if existing:
+        conn.execute(
+            """UPDATE competition_disciplines SET max_total = ?, max_athletes = ?, max_officials = ?,
+                   officials_count_in_total = ?, arrival_date = ?, departure_date = ?, start_date = ?,
+                   end_date = ?, venue = ?, notes = ? WHERE id = ?""", (*values, existing["id"]))
+        row_id = existing["id"]
+    else:
+        row_id = conn.execute(
+            """INSERT INTO competition_disciplines (competition_id, discipline, max_total, max_athletes,
+                   max_officials, officials_count_in_total, arrival_date, departure_date, start_date,
+                   end_date, venue, notes)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (competition_id, discipline, *values)).lastrowid
+    audit(conn, "competition.discipline", "competition", competition_id, discipline)
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_disciplines WHERE id = ?", (row_id,)).fetchone()
+    return jsonify(discipline_limit_to_json(row))
+
+
 # ---- the event programme ----------------------------------------------------
 
 def competition_event_to_json(row, entry_count=0):
@@ -5352,6 +5766,399 @@ def delete_competition_event(event_id):
     conn.execute("DELETE FROM competition_events WHERE id = ?", (event_id,))
     conn.commit()
     return jsonify({"ok": True})
+
+
+# ---- the programme as a grid --------------------------------------------------
+#
+# A regulation prints its programme as a table: events down the side, age group
+# and gender across the top, a star in every cell that runs. Building that a row
+# at a time is slow and easy to get wrong, so the API works in whole blocks —
+# tick the cells, add or remove them in one call.
+
+def matrix_row_key(stroke, distance, relay_count, gender_mix=None):
+    return f"{int(relay_count or 1)}x{int(distance)}{stroke}{'+' + gender_mix if gender_mix else ''}"
+
+
+def matrix_rows(discipline):
+    """The events this discipline could run, in the order a regulation lists them."""
+    rows = []
+    for stroke in ("FREE", "BREAST", "BACK", "FLY", "MEDLEY"):
+        for distance in STROKE_DISTANCES[stroke]:
+            rows.append({"kind": "individual", "stroke": stroke, "distance": distance, "relay_count": 1,
+                         "gender_mix": None, "mixed": False,
+                         "key": matrix_row_key(stroke, distance, 1),
+                         "label": f"{distance} m {STROKES[stroke]}"})
+    for shape in RELAY_SHAPES:
+        for mix in (None, "2M2F"):
+            rows.append({"kind": "relay", "stroke": shape["stroke"], "distance": shape["distance"],
+                         "relay_count": shape["relay_count"], "gender_mix": mix, "mixed": bool(mix),
+                         "key": matrix_row_key(shape["stroke"], shape["distance"], shape["relay_count"], mix),
+                         "label": describe_event(shape["distance"], shape["stroke"], shape["relay_count"],
+                                                 "X" if mix else "M", gender_mix=mix).replace("Men ", "")})
+    return rows
+
+
+@app.get("/api/competitions/<int:competition_id>/events/matrix")
+@require_auth
+@require_role(*STAFF_ROLES)
+def event_matrix(competition_id):
+    """The grid as it stands: which events exist for which band and gender."""
+    conn = db()
+    load_competition(conn, competition_id)
+    discipline = clean_text(request.args.get("discipline"), max_length=30) or "swimming"
+    bands = [age_group_to_json(r) for r in load_age_groups(conn, competition_id, discipline)]
+    def column(band, gender):
+        return {"age_group_id": band["id"] if band else None, "gender": gender,
+                "age_group": band["code"] if band else None,
+                "age_group_name": band["name"] if band else None,
+                "label": gender_label(gender, {"age_max": (band or {}).get("age_max")}),
+                "mixed": gender == "X",
+                "key": f"{(band or {}).get('id') or ''}:{gender}"}
+
+    columns = []
+    for band in bands:
+        # A mixed relay has its own column: it is one team of two of each, not a
+        # men's event and a women's event side by side.
+        genders = ("M", "F") if band["gender"] == "X" else (band["gender"],)
+        columns += [column(band, g) for g in genders] + [column(band, "X")]
+    if not bands:   # an open meet with no age groups still gets a column set
+        columns = [column(None, g) for g in ("M", "F", "X")]
+    existing = {}
+    for row in conn.execute(
+            "SELECT * FROM competition_events WHERE competition_id = ? AND discipline = ?",
+            (competition_id, discipline)):
+        if not row["distance"]:
+            continue
+        key = (matrix_row_key(row["stroke"], row["distance"], row["relay_count"], row["gender_mix"]),
+               f"{row['age_group_id'] or ''}:{row['gender']}")
+        existing[f"{key[0]}|{key[1]}"] = {"id": row["id"], "entry_fee": row["entry_fee"],
+                                          "max_per_team": row["max_per_team"]}
+    return jsonify({
+        "discipline": discipline, "rows": matrix_rows(discipline), "columns": columns,
+        "cells": existing, "age_groups": bands,
+        "relay_modes": [{"code": c, "label": l} for c, l in RELAY_MODES.items()],
+        "gender_mixes": [{"code": c, "label": l} for c, l in GENDER_MIXES.items()],
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/events/matrix")
+@require_auth
+@require_role(*STAFF_ROLES)
+def apply_event_matrix(competition_id):
+    """Add or remove a whole block of the grid at once.
+
+    Send the cells outright, or send `rows` and `columns` and every combination
+    of the two is taken — which is how a programme table is actually read.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    data = body()
+    discipline = clean_text(data.get("discipline"), max_length=30) or "swimming"
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+    action = (data.get("action") or "add").lower()
+    if action not in ("add", "remove"):
+        raise ApiError("action must be add or remove")
+
+    cells = data.get("cells")
+    if not cells:
+        rows, columns = data.get("rows") or [], data.get("columns") or []
+        if not rows or not columns:
+            raise ApiError("Tick at least one event and one age group column")
+        cells = [dict(r, **c) for r in rows for c in columns]
+    if not isinstance(cells, list) or not cells:
+        raise ApiError("Nothing was selected")
+    if len(cells) > 2000:
+        raise ApiError("That's more than 2000 events in one go — narrow the selection")
+
+    bands = {b["id"]: b for b in load_age_groups(conn, competition_id)}
+    entry_fee = parse_money(data.get("entry_fee"), "entry_fee") if data.get("entry_fee") is not None else None
+    max_per_team = parse_number(data.get("max_per_team"))
+    relay_mode = clean_text(data.get("relay_mode"), max_length=20) or None
+    if relay_mode and relay_mode not in RELAY_MODES:
+        raise ApiError(f"Relay banding must be one of {', '.join(RELAY_MODES)}")
+    combined_min = parse_number(data.get("combined_age_min"))
+    combined_max = parse_number(data.get("combined_age_max"))
+    course = clean_text(data.get("course"), max_length=8) or (
+        competition["course"] if discipline in ("swimming", "masters")
+        else ("OPEN" if discipline == "open_water" else None))
+
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_events WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    added, removed, skipped = 0, 0, 0
+    for cell in cells:
+        gender = (cell.get("gender") or "X").upper()
+        if gender not in ("M", "F", "X"):
+            raise ApiError("Gender must be M, F or X")
+        distance = parse_number(cell.get("distance"))
+        stroke = (clean_text(cell.get("stroke"), max_length=10) or "").upper() or None
+        relay_count = int(parse_number(cell.get("relay_count")) or 1)
+        gender_mix = clean_text(cell.get("gender_mix"), max_length=8) or None
+        if gender_mix and gender_mix not in GENDER_MIXES:
+            raise ApiError(f"Mixed relays must be one of {', '.join(GENDER_MIXES)}")
+        if gender_mix:
+            gender = "X"
+        band_id = cell.get("age_group_id") or None
+        band = bands.get(band_id) if band_id else None
+        if band_id and not band:
+            raise NotFound("That age group isn't on this competition")
+        if not distance:
+            raise ApiError("Every cell needs a distance")
+        code = event_code(discipline, distance, stroke, relay_count, gender,
+                          band["code"] if band else None)
+        found = conn.execute(
+            "SELECT * FROM competition_events WHERE competition_id = ? AND code = ?",
+            (competition_id, code)).fetchone()
+        if action == "remove":
+            if not found:
+                skipped += 1
+                continue
+            entries = conn.execute("SELECT COUNT(*) AS n FROM athlete_entries WHERE competition_event_id = ?",
+                                   (found["id"],)).fetchone()["n"]
+            if entries:
+                skipped += 1          # never drop an event somebody is already entered in
+                continue
+            conn.execute("DELETE FROM competition_events WHERE id = ?", (found["id"],))
+            removed += 1
+            continue
+        if found:
+            skipped += 1
+            continue
+        order += 1
+        added += 1
+        conn.execute(
+            """INSERT INTO competition_events (competition_id, discipline, code, name, gender, distance,
+                   stroke, relay_count, course, age_group, age_group_id, relay_mode, gender_mix,
+                   combined_age_min, combined_age_max, entry_fee, max_per_team, sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, discipline, code,
+             describe_event(distance, stroke, relay_count, gender, age_group_dict(band), gender_mix,
+                            discipline),
+             gender, int(distance), stroke, relay_count, course,
+             band["code"] if band else None, band_id,
+             (relay_mode or ("age_group" if band_id else "open")) if relay_count > 1 else None,
+             gender_mix,
+             int(combined_min) if combined_min and relay_count > 1 else None,
+             int(combined_max) if combined_max and relay_count > 1 else None,
+             entry_fee if entry_fee is not None else 0,
+             int(max_per_team) if max_per_team else None, order))
+    audit(conn, "competition.matrix", "competition", competition_id,
+          f"{discipline}: +{added} -{removed} ({skipped} unchanged)")
+    conn.commit()
+    return jsonify({"added": added, "removed": removed, "unchanged": skipped,
+                    "total": conn.execute(
+                        "SELECT COUNT(*) AS n FROM competition_events WHERE competition_id = ?",
+                        (competition_id,)).fetchone()["n"]}), 200 if action == "remove" else 201
+
+
+@app.post("/api/competitions/<int:competition_id>/events/bulk")
+@require_auth
+@require_role(*STAFF_ROLES)
+def bulk_update_events(competition_id):
+    """Set fees, entry caps or activity on many events at once."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    ids = [int(i) for i in (data.get("event_ids") or []) if str(i).isdigit()]
+    if not ids:
+        raise ApiError("Pick at least one event")
+    fields = {}
+    if "entry_fee" in data:
+        fields["entry_fee"] = parse_money(data.get("entry_fee"), "entry_fee")
+    if "max_per_team" in data:
+        value = parse_number(data.get("max_per_team"))
+        fields["max_per_team"] = int(value) if value else None
+    if "squad_size" in data:
+        value = parse_number(data.get("squad_size"))
+        fields["squad_size"] = int(value) if value else None
+    if "is_active" in data:
+        fields["is_active"] = 1 if data["is_active"] else 0
+    if "round" in data:
+        fields["round"] = clean_text(data.get("round"), max_length=20) or None
+    if "session_date" in data:
+        fields["session_date"] = clean_text(data.get("session_date"), max_length=10) or None
+    if not fields:
+        raise ApiError("Nothing to change")
+    assignments = ", ".join(f"{k} = ?" for k in fields)
+    placeholders = ",".join("?" * len(ids))
+    conn.execute(f"UPDATE competition_events SET {assignments} WHERE competition_id = ? "
+                 f"AND id IN ({placeholders})", [*fields.values(), competition_id, *ids])
+    audit(conn, "competition.events_bulk", "competition", competition_id,
+          f"{len(ids)} event(s): {', '.join(fields)}")
+    conn.commit()
+    return jsonify({"updated": len(ids), "fields": sorted(fields)})
+
+
+@app.post("/api/competitions/<int:competition_id>/events/delete")
+@require_auth
+@require_role(*STAFF_ROLES)
+def bulk_delete_events(competition_id):
+    """Remove several events at once, leaving alone any that already have entries."""
+    conn = db()
+    load_competition(conn, competition_id)
+    ids = [int(i) for i in (body().get("event_ids") or []) if str(i).isdigit()]
+    if not ids:
+        raise ApiError("Pick at least one event")
+    removed, kept = 0, []
+    for event_id in ids:
+        row = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                           (event_id, competition_id)).fetchone()
+        if not row:
+            continue
+        entries = conn.execute("SELECT COUNT(*) AS n FROM athlete_entries WHERE competition_event_id = ?",
+                               (event_id,)).fetchone()["n"]
+        if entries:
+            kept.append(row["name"])
+            continue
+        conn.execute("DELETE FROM competition_events WHERE id = ?", (event_id,))
+        removed += 1
+    audit(conn, "competition.events_delete", "competition", competition_id, f"{removed} removed")
+    conn.commit()
+    return jsonify({"removed": removed, "kept_because_entered": kept})
+
+
+# ---- ready-made programmes ----------------------------------------------------
+#
+# Typing a championship programme in cell by cell is a morning's work. This is
+# the 12th Asian Age Group Championships (Bangkok, 16-25 July 2026) as its own
+# Rules & Regulations print it — age groups with the birth years beside them,
+# the squad ceilings, and the event table star for star. Staff apply it and then
+# edit; the next championship starts from whichever template is closest.
+
+AAGC_2026 = {
+    "key": "asian_age_group_2026",
+    "label": "12th Asian Age Group Championships 2026 (Bangkok)",
+    "note": "Age groups, squad limits and the full event table from the R&R of 30 April 2026.",
+    "as_of_date": "2026-12-31",
+    "age_groups": [
+        ("swimming", "A", "17-18 years", 17, 18, 2008, 2009, "X"),
+        ("swimming", "B", "15-16 years", 15, 16, 2010, 2011, "X"),
+        ("swimming", "C", "13-14 years", 13, 14, 2012, 2013, "X"),
+        ("diving", "A", "16-18 years", 16, 18, 2008, 2010, "X"),
+        ("diving", "B", "14-15 years", 14, 15, 2011, 2012, "X"),
+        ("diving", "C", "12-13 years", 12, 13, 2013, 2014, "X"),
+        ("artistic", "A", "Junior 15-19 years", 15, 19, 2007, 2011, "F"),
+        ("artistic", "A", "Junior 15-20 years", 15, 20, 2006, 2011, "M"),
+        ("artistic", "B", "Youth 13-15 years", 13, 15, 2011, 2013, "F"),
+        ("artistic", "B", "Youth 13-16 years", 13, 16, 2010, 2013, "M"),
+        ("artistic", "C", "12 years and under", None, 12, None, 2014, "X"),
+        ("water_polo", "JUN", "Junior 19 years and under", None, 19, 2007, None, "X"),
+    ],
+    # discipline: max_total, max_athletes, max_officials, officials share the total
+    "limits": {
+        "swimming": (50, None, 6, True),
+        "diving": (15, None, 3, True),
+        "artistic": (None, 14, 4, False),
+        "water_polo": (21, 15, 6, True),
+    },
+    # Every event in the swimming table, and which of A / B / C it runs for.
+    # "ABC" means all three age groups, "AB" the two older ones only.
+    "swimming": [
+        ("FREE", 50, 1, None, "ABC"), ("FREE", 100, 1, None, "ABC"), ("FREE", 200, 1, None, "ABC"),
+        ("FREE", 400, 1, None, "ABC"), ("FREE", 800, 1, None, "AB"), ("FREE", 1500, 1, None, "AB"),
+        ("BREAST", 50, 1, None, "ABC"), ("BREAST", 100, 1, None, "ABC"), ("BREAST", 200, 1, None, "ABC"),
+        ("BACK", 50, 1, None, "ABC"), ("BACK", 100, 1, None, "ABC"), ("BACK", 200, 1, None, "ABC"),
+        ("FLY", 50, 1, None, "ABC"), ("FLY", 100, 1, None, "ABC"), ("FLY", 200, 1, None, "ABC"),
+        ("MEDLEY", 200, 1, None, "ABC"), ("MEDLEY", 400, 1, None, "AB"),
+        ("FREE", 100, 4, None, "ABC"), ("FREE", 200, 4, None, "AB"), ("IMRELAY", 100, 4, None, "ABC"),
+        ("FREE", 100, 4, "2M2F", "ABC"), ("IMRELAY", 100, 4, "2M2F", "ABC"),
+    ],
+    # Entries per federation, per event: two in an individual, one in a team event.
+    "entries_per_team": {"individual": 2, "relay": 1},
+    "phases": [
+        ("intent", "Intent to participate", "2026-04-16"),
+        ("entry_numbers", "Entry by Numbers", "2026-04-16"),
+        ("accommodation", "Accommodation Form", "2026-04-16"),
+        ("final_entry", "Final Entry (SW, AS, DV)", "2026-05-21"),
+        ("team_list", "Team List", "2026-05-21"),
+        ("rooming", "Rooming List", "2026-05-21"),
+        ("travel", "Travel Form", "2026-06-04"),
+    ],
+}
+
+COMPETITION_TEMPLATES = {AAGC_2026["key"]: AAGC_2026}
+
+
+@app.get("/api/meta/templates")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_templates():
+    return jsonify({"items": [{"key": t["key"], "label": t["label"], "note": t["note"],
+                               "age_groups": len(t["age_groups"]),
+                               "events": sum(len(g[4]) * (1 if g[3] else 2) for g in t["swimming"])}
+                              for t in COMPETITION_TEMPLATES.values()]})
+
+
+@app.post("/api/competitions/<int:competition_id>/template")
+@require_auth
+@require_role(*STAFF_ROLES)
+def apply_template(competition_id):
+    """Lay a whole championship down at once: age groups, squad limits and the
+    event table. Anything already there is left alone."""
+    conn = db()
+    load_competition(conn, competition_id)
+    key = clean_text(body().get("template"), "Template", required=True, max_length=60)
+    template = COMPETITION_TEMPLATES.get(key)
+    if not template:
+        raise ApiError(f"Unknown template. Available: {', '.join(COMPETITION_TEMPLATES)}")
+
+    bands, order = {}, 0
+    for discipline, code, name, age_min, age_max, year_from, year_to, gender in template["age_groups"]:
+        order += 1
+        existing = conn.execute(
+            """SELECT * FROM competition_age_groups WHERE competition_id = ? AND discipline = ?
+               AND code = ? AND gender = ?""", (competition_id, discipline, code, gender)).fetchone()
+        if existing:
+            bands[(discipline, code, gender)] = existing["id"]
+            continue
+        bands[(discipline, code, gender)] = conn.execute(
+            """INSERT INTO competition_age_groups (competition_id, discipline, code, name, age_min, age_max,
+                   birth_year_from, birth_year_to, gender, as_of_date, sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, discipline, code, name, age_min, age_max, year_from, year_to, gender,
+             template["as_of_date"], order)).lastrowid
+
+    for discipline, (total, athletes, officials, shared) in template["limits"].items():
+        if conn.execute("SELECT 1 FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
+                        (competition_id, discipline)).fetchone():
+            continue
+        conn.execute(
+            """INSERT INTO competition_disciplines (competition_id, discipline, max_total, max_athletes,
+                   max_officials, officials_count_in_total) VALUES (?,?,?,?,?,?)""",
+            (competition_id, discipline, total, athletes, officials, 1 if shared else 0))
+
+    added, sort_order = 0, conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_events WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    caps = template["entries_per_team"]
+    for stroke, distance, relay_count, mix, groups in template["swimming"]:
+        for code in groups:
+            band_id = bands.get(("swimming", code, "X"))
+            band = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?", (band_id,)).fetchone()
+            for gender in (("X",) if mix else ("M", "F")):
+                event = event_code("swimming", distance, stroke, relay_count, gender, code)
+                if conn.execute("SELECT 1 FROM competition_events WHERE competition_id = ? AND code = ?",
+                                (competition_id, event)).fetchone():
+                    continue
+                sort_order += 1
+                added += 1
+                conn.execute(
+                    """INSERT INTO competition_events (competition_id, discipline, code, name, gender,
+                           distance, stroke, relay_count, course, age_group, age_group_id, relay_mode,
+                           gender_mix, entry_fee, max_per_team, sort_order)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (competition_id, "swimming", event,
+                     describe_event(distance, stroke, relay_count, gender, age_group_dict(band), mix,
+                                    "swimming"),
+                     gender, distance, stroke, relay_count, "LCM", code, band_id,
+                     "age_group" if relay_count > 1 else None, mix, 0,
+                     caps["relay"] if relay_count > 1 else caps["individual"], sort_order))
+    audit(conn, "competition.template", "competition", competition_id,
+          f"{template['label']}: {len(bands)} age group(s), {added} event(s)")
+    conn.commit()
+    return jsonify({"template": template["label"], "age_groups": len(bands), "events_added": added,
+                    "phases": [{"key": k, "label": l, "deadline": d} for k, l, d in template["phases"]]}), 201
 
 
 # ---- prices that come from the regulation -----------------------------------
@@ -8218,6 +9025,18 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 .muted { color: var(--muted); }
 .right { text-align: right; }
 .nowrap { white-space: nowrap; }
+/* the programme grid: a regulation's event table, tickable */
+table.matrix { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+table.matrix th, table.matrix td { border: 1px solid var(--border); padding: 4px 6px; text-align: center; }
+table.matrix th.band { background: var(--accent-soft); font-weight: 600; }
+table.matrix th.colhead, table.matrix td.rowhead { cursor: pointer; user-select: none; }
+table.matrix th.colhead:hover, table.matrix td.rowhead:hover { background: var(--accent-soft); }
+table.matrix td.rowhead { text-align: left; white-space: nowrap; font-weight: 500; position: sticky; left: 0; background: var(--surface); }
+table.matrix td.cell { position: relative; }
+table.matrix td.cell.has { background: var(--st-completed-bg); }
+table.matrix td.na { background: repeating-linear-gradient(45deg, transparent, transparent 4px, var(--border) 4px, var(--border) 5px); }
+table.matrix td.cell input { width: auto; margin: 0; }
+table.matrix .star { color: var(--st-completed-ink); font-size: 11px; margin-left: 2px; }
 .section-title { margin-top: 28px; }
 /* auto margins rather than align-items:center, so a tall signup form can
    still scroll to its own top instead of being clipped */
@@ -11194,18 +12013,67 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
     <div id="pane-programme" style="display:none;">
       <div class="card">
-        <h2>Build the programme</h2>
-        <p class="muted" style="margin-top:-6px;">Copy the standard World Aquatics programme for the disciplines
-          you're running, then edit it — age-group meets and invitationals differ.</p>
-        <div id="discipline-picks" class="grid-3"></div>
-        <div class="grid-3" style="margin-top:8px;">
-          <div><label for="age-groups">Age groups <span class="muted">(optional, comma separated)</span></label>
-            <input id="age-groups" type="text" placeholder="e.g. 13-14, 15-17, Open" /></div>
-          <div><label for="prog-fee">Entry fee per event</label><input id="prog-fee" type="number" step="0.01" /></div>
-          <div style="display:flex;align-items:flex-end;"><button class="small primary" id="apply-prog-btn">Add these events</button></div>
+        <div class="card-head"><h2>Start from a template</h2><span class="muted">Then edit anything</span></div>
+        <p class="muted" style="margin-top:-6px;">A template lays down the age groups with their birth years, the
+          squad limits and the whole event table in one go, exactly as the championship's regulations print them.</p>
+        <div class="toolbar">
+          <select id="template-pick" class="grow"></select>
+          <button class="small primary" id="apply-template-btn">Apply template</button>
+          <button class="small" id="standard-prog-btn">…or copy a standard World Aquatics programme</button>
         </div>
+        <div id="template-note" class="field-ok" style="display:none"></div>
         <div id="prog-error" class="field-error" style="display:none"></div>
       </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>Age groups</h2><span class="muted" id="age-group-count"></span></div>
+        <p class="muted" style="margin-top:-6px;">Age groups belong to a discipline — swimming and diving rarely
+          band the same way, and artistic often bands men and women differently. Birth years are what an entry is
+          actually checked against, so fill them in where the regulation prints them. They can be added at any time.</p>
+        <div class="grid-3">
+          <div><label for="ag-discipline">Discipline</label><select id="ag-discipline"></select></div>
+          <div><label for="ag-code">Code</label><input id="ag-code" type="text" placeholder="A" maxlength="20" /></div>
+          <div><label for="ag-name">Name</label><input id="ag-name" type="text" placeholder="17-18 years" /></div>
+          <div><label for="ag-min">Youngest age</label><input id="ag-min" type="number" min="0" /></div>
+          <div><label for="ag-max">Oldest age</label><input id="ag-max" type="number" min="0" /></div>
+          <div><label for="ag-gender">Applies to</label><select id="ag-gender">
+            <option value="X">Both</option><option value="M">Men / Boys only</option>
+            <option value="F">Women / Girls only</option></select></div>
+          <div><label for="ag-year-from">Born from</label><input id="ag-year-from" type="number" placeholder="2008" /></div>
+          <div><label for="ag-year-to">Born to</label><input id="ag-year-to" type="number" placeholder="2009" /></div>
+          <div style="display:flex;align-items:flex-end;"><button class="small primary" id="add-ag-btn">Add age group</button></div>
+        </div>
+        <div id="ag-error" class="field-error" style="display:none"></div>
+        <div id="age-group-list" style="margin-top:12px;"></div>
+      </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>How many a team may bring</h2><span class="muted">Every limit is optional</span></div>
+        <p class="muted" style="margin-top:-6px;">Leave a limit blank and it isn't enforced. Where a regulation sets
+          one ceiling that athletes and officials share — "maximum of 50 participants, including 6 officials" —
+          tick the box and both count against the same number.</p>
+        <div id="limits-list"></div>
+        <div id="limit-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>The programme</h2><span class="muted" id="matrix-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">Tick the cells that run, the way the regulation's table prints
+          them. Click an event name or a column heading to take the whole row or column. Then add or remove the
+          selection in one go.</p>
+        <div class="toolbar">
+          <select id="matrix-discipline"></select>
+          <input id="matrix-fee" type="number" step="0.01" placeholder="Entry fee" style="width:130px;" />
+          <input id="matrix-cap" type="number" min="1" placeholder="Entries per team" style="width:160px;" />
+          <button class="small primary" id="matrix-add-btn">Add ticked</button>
+          <button class="small danger" id="matrix-remove-btn">Remove ticked</button>
+          <button class="small" id="matrix-clear-btn">Clear ticks</button>
+        </div>
+        <div id="matrix-error" class="field-error" style="display:none"></div>
+        <div id="matrix-ok" class="field-ok" style="display:none"></div>
+        <div id="matrix" style="overflow-x:auto;">Loading&hellip;</div>
+      </div>
+
       <div class="card section-title">
         <div class="card-head"><h2>Events</h2><span class="muted" id="event-count"></span></div>
         <div class="toolbar">
@@ -11213,6 +12081,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <input id="fee-individual" type="number" step="0.01" placeholder="Individual fee" style="width:140px;" />
           <input id="fee-relay" type="number" step="0.01" placeholder="Relay fee" style="width:130px;" />
           <button class="small" id="set-fees-btn">Apply fees</button>
+          <button class="small danger" id="bulk-remove-btn">Remove ticked events</button>
         </div>
         <div id="events-list"></div>
       </div>
@@ -11321,10 +12190,175 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     }
 
     /* ---------- programme ---------- */
-    function renderDisciplinePicks() {
-      $("discipline-picks").innerHTML = Object.entries(meta.disciplines).map(([key, spec]) => `
-        <label class="inline"><input type="checkbox" value="${key}" data-discipline />
-          ${esc(spec.label)} <span class="muted">(${meta.standard_programme_counts[key] || 0})</span></label>`).join("");
+    let ageGroups = [], limits = [], matrix = null;
+    const ticked = new Set();
+    const cellKey = (rowKey, colKey) => `${rowKey}|${colKey}`;
+
+    function renderAgeGroups() {
+      $("age-group-count").textContent = ageGroups.length ? `${ageGroups.length} band(s)` : "";
+      $("age-group-list").innerHTML = ageGroups.length === 0
+        ? `<div class="muted">No age groups yet. An open meet doesn't need any — add them for an age-group championship.</div>`
+        : `<table class="data"><thead><tr><th>Discipline</th><th>Code</th><th>Name</th><th>Ages</th>
+             <th>Born</th><th>Applies to</th><th class="num">Events</th><th></th></tr></thead><tbody>` +
+          ageGroups.map((a) => `<tr>
+            <td class="muted">${esc(a.discipline_label)}</td>
+            <td><strong>${esc(a.code)}</strong></td>
+            <td>${esc(a.name)}</td>
+            <td class="muted nowrap">${a.age_min || a.age_max ? `${a.age_min || ""}${a.age_min && a.age_max ? "–" : ""}${a.age_max || ""}` : "—"}</td>
+            <td class="muted nowrap">${a.birth_year_from || a.birth_year_to ? `${a.birth_year_from || ""}–${a.birth_year_to || ""}` : "—"}</td>
+            <td class="muted">${a.gender === "X" ? "Both" : esc(a.gender_label)}</td>
+            <td class="num">${a.events}</td>
+            <td class="num"><button class="link" onclick="removeAgeGroup(${a.id})">Remove</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function removeAgeGroup(id) {
+      await guard("ag-error", async () => {
+        await api(`/api/age-groups/${id}`, { method: "DELETE" });
+        await Promise.all([loadAgeGroups(), loadMatrix()]);
+      });
+    }
+
+    async function loadAgeGroups() {
+      const data = await api(`/api/competitions/${competitionId}/age-groups`);
+      if (!data) return;
+      ageGroups = data.items;
+      renderAgeGroups();
+    }
+
+    function renderLimits() {
+      const known = new Map(limits.map((l) => [l.discipline, l]));
+      const rows = Object.entries(meta.disciplines).map(([key, spec]) => {
+        const l = known.get(key) || {};
+        return `<tr>
+          <td><strong>${esc(spec.label)}</strong><div class="muted" id="limit-summary-${key}">${esc(l.summary || "No limit set")}</div></td>
+          <td><input type="number" min="1" id="lim-total-${key}" value="${l.max_total || ""}" placeholder="—" style="width:90px;" /></td>
+          <td><input type="number" min="1" id="lim-athletes-${key}" value="${l.max_athletes || ""}" placeholder="—" style="width:90px;" /></td>
+          <td><input type="number" min="1" id="lim-officials-${key}" value="${l.max_officials || ""}" placeholder="—" style="width:90px;" /></td>
+          <td><label class="inline"><input type="checkbox" id="lim-shared-${key}" ${l.officials_count_in_total === false ? "" : "checked"} /> shares the total</label></td>
+          <td class="num"><button class="small" onclick="saveLimit('${key}')">Save</button></td>
+        </tr>`;
+      }).join("");
+      $("limits-list").innerHTML = `<table class="data"><thead><tr><th>Discipline</th><th>Total</th>
+        <th>Athletes</th><th>Officials</th><th>Officials</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
+
+    async function saveLimit(discipline) {
+      await guard("limit-error", async () => {
+        const value = (id) => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
+        const saved = await api(`/api/competitions/${competitionId}/disciplines/${discipline}`, {
+          method: "PUT", body: JSON.stringify({
+            max_total: value(`lim-total-${discipline}`), max_athletes: value(`lim-athletes-${discipline}`),
+            max_officials: value(`lim-officials-${discipline}`),
+            officials_count_in_total: $(`lim-shared-${discipline}`).checked }) });
+        $(`limit-summary-${discipline}`).textContent = saved.summary;
+        await loadLimits(false);
+      });
+    }
+
+    async function loadLimits(render = true) {
+      const data = await api(`/api/competitions/${competitionId}/disciplines`);
+      if (!data) return;
+      limits = data.items;
+      if (render) renderLimits();
+    }
+
+    function renderMatrix() {
+      if (!matrix) return;
+      const { rows, columns, cells } = matrix;
+      if (!columns.length) { $("matrix").innerHTML = `<div class="muted">Add an age group first.</div>`; return; }
+      const bands = [];
+      columns.forEach((c) => {
+        const last = bands[bands.length - 1];
+        if (last && last.name === (c.age_group_name || "Open")) last.span += 1;
+        else bands.push({ name: c.age_group_name || "Open", span: 1 });
+      });
+      $("matrix-note").textContent = `${Object.keys(cells).length} event(s) on the grid${ticked.size ? ` · ${ticked.size} ticked` : ""}`;
+      $("matrix").innerHTML = `<table class="data matrix"><thead>
+          <tr><th rowspan="2" class="rowhead">Event</th>${bands.map((b) => `<th colspan="${b.span}" class="band">${esc(b.name)}</th>`).join("")}</tr>
+          <tr>${columns.map((c) => `<th class="colhead" data-col="${c.key}" title="Tick the whole column">${esc(c.label)}</th>`).join("")}</tr>
+        </thead><tbody>` +
+        rows.map((r) => `<tr>
+          <td class="rowhead" data-row="${r.key}" title="Tick the whole row">${esc(r.label)}</td>` +
+          columns.map((c) => {
+            if (r.mixed !== c.mixed) return `<td class="na"></td>`;
+            const key = cellKey(r.key, c.key);
+            const exists = cells[key];
+            return `<td class="cell ${exists ? "has" : ""}"><input type="checkbox" data-cell="${key}"
+              data-rowkey="${r.key}" data-colkey="${c.key}" ${ticked.has(key) ? "checked" : ""} />
+              ${exists ? "<span class='star'>&#9733;</span>" : ""}</td>`;
+          }).join("") + `</tr>`).join("") + `</tbody></table>`;
+
+      document.querySelectorAll("[data-cell]").forEach((box) => {
+        box.addEventListener("change", () => {
+          if (box.checked) ticked.add(box.dataset.cell); else ticked.delete(box.dataset.cell);
+          $("matrix-note").textContent = `${Object.keys(cells).length} event(s) on the grid · ${ticked.size} ticked`;
+        });
+      });
+      const toggleMany = (boxes) => {
+        const turnOn = [...boxes].some((b) => !b.checked);
+        boxes.forEach((b) => {
+          b.checked = turnOn;
+          if (turnOn) ticked.add(b.dataset.cell); else ticked.delete(b.dataset.cell);
+        });
+        $("matrix-note").textContent = `${Object.keys(cells).length} event(s) on the grid · ${ticked.size} ticked`;
+      };
+      document.querySelectorAll("[data-row]").forEach((th) => th.addEventListener("click", () =>
+        toggleMany(document.querySelectorAll(`[data-rowkey="${th.dataset.row}"]`))));
+      document.querySelectorAll("[data-col]").forEach((th) => th.addEventListener("click", () =>
+        toggleMany(document.querySelectorAll(`[data-colkey="${CSS.escape(th.dataset.col)}"]`))));
+    }
+
+    function defaultDiscipline() {
+      // Land on a discipline that actually has something in it, rather than
+      // whichever one sorts first.
+      const withBands = ageGroups.length ? ageGroups[0].discipline : null;
+      const withEvents = events.length ? events[0].discipline : null;
+      return withEvents || withBands || "swimming";
+    }
+
+    function labelDisciplines() {
+      const counts = {};
+      events.forEach((e) => { counts[e.discipline] = (counts[e.discipline] || 0) + 1; });
+      [...$("matrix-discipline").options].forEach((option) => {
+        const base = option.dataset.label || option.textContent;
+        option.dataset.label = base;
+        option.textContent = counts[option.value] ? `${base} (${counts[option.value]})` : base;
+      });
+    }
+
+    async function loadMatrix() {
+      const discipline = $("matrix-discipline").value || "swimming";
+      matrix = await api(`/api/competitions/${competitionId}/events/matrix?discipline=${discipline}`);
+      renderMatrix();
+    }
+
+    async function applyMatrix(action) {
+      await guard("matrix-error", async () => {
+        hideError("matrix-ok");
+        if (!ticked.size) throw new Error("Tick some cells first — click an event name or a heading to take a whole row or column");
+        const cells = [...ticked].map((key) => {
+          const [rowKey, colKey] = key.split("|");
+          const row = matrix.rows.find((r) => r.key === rowKey);
+          const col = matrix.columns.find((c) => c.key === colKey);
+          return { stroke: row.stroke, distance: row.distance, relay_count: row.relay_count,
+                   gender_mix: row.gender_mix, gender: col.gender, age_group_id: col.age_group_id };
+        });
+        const fee = $("matrix-fee").value.trim(), cap = $("matrix-cap").value.trim();
+        const result = await api(`/api/competitions/${competitionId}/events/matrix`, {
+          method: "POST", body: JSON.stringify({
+            discipline: $("matrix-discipline").value, action, cells,
+            entry_fee: fee === "" ? undefined : Number(fee),
+            max_per_team: cap === "" ? undefined : Number(cap) }) });
+        ticked.clear();
+        $("matrix-ok").textContent = action === "add"
+          ? `Added ${result.added} event(s)${result.unchanged ? `, ${result.unchanged} already there` : ""}.`
+          : `Removed ${result.removed} event(s)${result.unchanged ? `, ${result.unchanged} left alone (already entered)` : ""}.`;
+        show("matrix-ok", true);
+        await Promise.all([loadEvents(), loadAgeGroups()]);
+        labelDisciplines();
+        await loadMatrix();
+      });
     }
 
     function renderEvents() {
@@ -11336,12 +12370,14 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("events-list").innerHTML = shown.length === 0
         ? `<div class="muted">No events yet.</div>`
         : [...groups].map(([label, items]) => `<h3 class="section-title">${esc(label)}</h3>
-          <table class="data"><thead><tr><th>Code</th><th>Event</th><th>Age group</th><th class="num">Fee</th>
-            <th class="num">Entries</th><th></th></tr></thead><tbody>` +
+          <table class="data"><thead><tr><th>Code</th><th>Event</th><th>Age group</th><th class="num">Per team</th>
+            <th class="num">Fee</th><th class="num">Entries</th><th></th></tr></thead><tbody>` +
           items.map((e) => `<tr>
-            <td><strong>${esc(e.code)}</strong>${e.is_relay ? ` <span class="badge plain">relay ×${e.relay_count}</span>` : ""}</td>
+            <td><label class="inline"><input type="checkbox" data-event="${e.id}" />
+              <strong>${esc(e.code)}</strong></label>${e.is_relay ? ` <span class="badge plain">relay ×${e.relay_count}</span>` : ""}</td>
             <td>${esc(e.name)}${e.course ? `<div class="muted">${esc(e.course)}</div>` : ""}</td>
             <td class="muted">${esc(e.age_group || "—")}</td>
+            <td class="num muted">${e.max_per_team || "—"}</td>
             <td class="num">${e.entry_fee ? formatMoney(e.entry_fee, competition.currency) : "—"}</td>
             <td class="num">${e.entry_count}</td>
             <td class="num"><button class="small danger" onclick="removeEvent(${e.id})">Remove</button></td>
@@ -11534,14 +12570,51 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       renderOverview();
     }));
 
-    $("apply-prog-btn").addEventListener("click", () => guard("prog-error", async () => {
-      const disciplines = [...document.querySelectorAll("[data-discipline]:checked")].map((el) => el.value);
-      if (!disciplines.length) throw new Error("Tick at least one discipline");
-      const ageGroups = $("age-groups").value.split(",").map((x) => x.trim()).filter(Boolean);
-      await api(`/api/competitions/${competitionId}/programme`, { method: "POST", body: JSON.stringify({
-        disciplines, age_groups: ageGroups.length ? ageGroups : undefined,
-        entry_fee: Number($("prog-fee").value || 0) }) });
-      await Promise.all([loadEvents(), loadCompetition()]);
+    $("apply-template-btn").addEventListener("click", () => guard("prog-error", async () => {
+      hideError("template-note");
+      const result = await api(`/api/competitions/${competitionId}/template`, { method: "POST",
+        body: JSON.stringify({ template: $("template-pick").value }) });
+      $("template-note").innerHTML = `${esc(result.template)}: ${result.age_groups} age group(s), ` +
+        `${result.events_added} event(s) added.` + (result.phases && result.phases.length
+          ? ` Deadlines it suggests: ${result.phases.map((p) => `${esc(p.label)} ${esc(p.deadline)}`).join(", ")}.` : "");
+      show("template-note", true);
+      await Promise.all([loadEvents(), loadAgeGroups(), loadLimits(), loadCompetition()]);
+      $("matrix-discipline").value = defaultDiscipline();
+      labelDisciplines();
+      await loadMatrix();
+    }));
+
+    $("standard-prog-btn").addEventListener("click", () => guard("prog-error", async () => {
+      const discipline = $("matrix-discipline").value || "swimming";
+      await api(`/api/competitions/${competitionId}/programme`, { method: "POST",
+        body: JSON.stringify({ disciplines: [discipline], entry_fee: 0 }) });
+      await Promise.all([loadEvents(), loadMatrix(), loadCompetition()]);
+    }));
+
+    $("add-ag-btn").addEventListener("click", () => guard("ag-error", async () => {
+      const number = (id) => { const v = $(id).value.trim(); return v === "" ? null : Number(v); };
+      await api(`/api/competitions/${competitionId}/age-groups`, { method: "POST", body: JSON.stringify({
+        discipline: $("ag-discipline").value, code: $("ag-code").value, name: $("ag-name").value,
+        age_min: number("ag-min"), age_max: number("ag-max"), gender: $("ag-gender").value,
+        birth_year_from: number("ag-year-from"), birth_year_to: number("ag-year-to") }) });
+      ["ag-code", "ag-name", "ag-min", "ag-max", "ag-year-from", "ag-year-to"].forEach((id) => { $(id).value = ""; });
+      await Promise.all([loadAgeGroups(), loadMatrix()]);
+    }));
+
+    $("matrix-discipline").addEventListener("change", () => { ticked.clear(); loadMatrix(); });
+    $("matrix-add-btn").addEventListener("click", () => applyMatrix("add"));
+    $("matrix-remove-btn").addEventListener("click", () => applyMatrix("remove"));
+    $("matrix-clear-btn").addEventListener("click", () => { ticked.clear(); renderMatrix(); });
+
+    $("bulk-remove-btn").addEventListener("click", () => guard("error", async () => {
+      const ids = [...document.querySelectorAll("[data-event]:checked")].map((el) => Number(el.dataset.event));
+      if (!ids.length) throw new Error("Tick the events to remove first");
+      const result = await api(`/api/competitions/${competitionId}/events/delete`, { method: "POST",
+        body: JSON.stringify({ event_ids: ids }) });
+      if (result.kept_because_entered.length) {
+        alert(`Left alone because athletes are already entered:\n${result.kept_because_entered.join("\n")}`);
+      }
+      await Promise.all([loadEvents(), loadMatrix()]);
     }));
 
     $("set-fees-btn").addEventListener("click", () => guard("error", async () => {
@@ -11596,9 +12669,21 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       if (!isStaff(user)) { window.location.href = "/competitions.html"; return; }
       renderTopbar(user, "/competitions.html");
       meta = await api("/api/meta/aquatics");
-      renderDisciplinePicks();
+      const disciplineOptions = Object.entries(meta.disciplines)
+        .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+      $("ag-discipline").innerHTML = disciplineOptions;
+      $("matrix-discipline").innerHTML = disciplineOptions;
+      try {
+        const templates = await api("/api/meta/templates");
+        $("template-pick").innerHTML = templates.items.map((t) =>
+          `<option value="${esc(t.key)}">${esc(t.label)} — ${t.age_groups} age groups</option>`).join("")
+          || `<option value="">No templates available</option>`;
+      } catch (e) { $("template-pick").innerHTML = `<option value="">No templates available</option>`; }
       await loadCompetition();
-      await loadEvents();
+      await Promise.all([loadEvents(), loadAgeGroups(), loadLimits()]);
+      $("matrix-discipline").value = defaultDiscipline();
+      labelDisciplines();
+      await loadMatrix();
     })();
   </script>
 </body></html>'''
@@ -13964,16 +15049,122 @@ def run_selftest():
               + len(STANDARD_PROGRAMME["diving"]) + len(STANDARD_PROGRAMME["artistic"]), programme.get("added"))
         status, events = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
         codes = {e["code"]: e for e in events["items"]}
-        check("individual swimming events are there",
-              codes["SW-50FR-M"]["name"] == "Men 50m Freestyle" and codes["SW-1500FR-F"]["distance"] == 1500,
-              codes.get("SW-50FR-M"))
+        check("events are named the way the regulation writes them",
+              codes["SW-50FR-M"]["name"] == "Men 50 m Free"
+              and codes["SW-4X100IM-X"]["name"] == "4 × 100 m Medley Relay (Mixed)"
+              and codes["SW-1500FR-F"]["distance"] == 1500,
+              [codes["SW-50FR-M"]["name"], codes["SW-4X100IM-X"]["name"]])
         check("relays know how many swimmers they take",
               codes["SW-4X100IM-X"]["relay_count"] == 4 and codes["SW-4X100IM-X"]["is_relay"], codes.get("SW-4X100IM-X"))
         check("the artistic programme matches the current one",
-              codes["AS-TEAM-ACRO-X"]["name"] == "Team acrobatic" and codes["AS-SOLO-TEC-M"]["gender"] == "M",
+              codes["AS-TEAM-ACRO-X"]["name"] == "Team acrobatic" and codes["AS-SOLO-TEC-M"]["gender"] == "M",  # noqa: E501
               codes.get("AS-TEAM-ACRO-X"))
         check("diving synchro events carry two divers", codes["DV-3MS-X"]["relay_count"] == 2, codes.get("DV-3MS-X"))
         check("entry fees came from the programme call", codes["SW-50FR-M"]["entry_fee"] == 30, codes["SW-50FR-M"])
+
+        # --- age groups, squad limits and the programme grid --------------------------
+        status, band = call("POST", f"/api/competitions/{comp_id}/age-groups", admin_token,
+                            {"discipline": "swimming", "code": "C", "name": "13-14 years",
+                             "age_min": 13, "age_max": 14, "birth_year_from": 2012, "birth_year_to": 2013})
+        check("an age group belongs to a discipline and carries its birth years",
+              status == 201 and band["birth_year_from"] == 2012 and band["discipline"] == "swimming", band)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/age-groups", admin_token,
+                         {"discipline": "swimming", "code": "C", "name": "duplicate"})
+        check("the same band can't be added twice to one discipline", status == 409, status)
+        status, data = call("POST", f"/api/competitions/{comp_id}/age-groups", admin_token,
+                            {"discipline": "swimming", "code": "X", "age_min": 18, "age_max": 12})
+        check("and the ages have to make sense", status == 400, data)
+        status, older = call("POST", f"/api/competitions/{comp_id}/age-groups", admin_token,
+                             {"discipline": "swimming", "code": "A", "name": "17-18 years",
+                              "age_min": 17, "age_max": 18, "birth_year_from": 2008, "birth_year_to": 2009})
+        check("a second band goes on at any time", status == 201, older)
+
+        status, grid = call("GET", f"/api/competitions/{comp_id}/events/matrix?discipline=swimming", staff_token)
+        check("the programme comes back as a grid to tick",
+              status == 200 and len(grid["rows"]) > 20
+              and any(c["mixed"] for c in grid["columns"]) and any(not c["mixed"] for c in grid["columns"]),
+              {"rows": len(grid["rows"]), "columns": len(grid["columns"])})
+        status, applied = call("POST", f"/api/competitions/{comp_id}/events/matrix", admin_token, {
+            "discipline": "swimming", "action": "add", "entry_fee": 0, "max_per_team": 2,
+            "rows": [{"stroke": "FREE", "distance": 50, "relay_count": 1},
+                     {"stroke": "FREE", "distance": 100, "relay_count": 1},
+                     {"stroke": "BACK", "distance": 50, "relay_count": 1}],
+            "columns": [{"age_group_id": band["id"], "gender": "M"},
+                        {"age_group_id": band["id"], "gender": "F"},
+                        {"age_group_id": older["id"], "gender": "M"},
+                        {"age_group_id": older["id"], "gender": "F"}]})
+        check("a block of the grid goes on in one call",
+              status == 201 and applied["added"] == 12, applied)
+        status, again = call("POST", f"/api/competitions/{comp_id}/events/matrix", admin_token, {
+            "discipline": "swimming", "action": "add",
+            "cells": [{"stroke": "FREE", "distance": 50, "relay_count": 1,
+                       "age_group_id": band["id"], "gender": "M"}]})
+        check("adding one that's already there changes nothing", again["added"] == 0 and again["unchanged"] == 1,
+              again)
+        status, mixed = call("POST", f"/api/competitions/{comp_id}/events/matrix", admin_token, {
+            "discipline": "swimming", "action": "add", "relay_mode": "age_group",
+            "cells": [{"stroke": "IMRELAY", "distance": 100, "relay_count": 4, "gender_mix": "2M2F",
+                       "age_group_id": older["id"], "gender": "X"}]})
+        check("a mixed relay is one event, not a men's and a women's", mixed["added"] == 1, mixed)
+        status, events_now = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        relay = [e for e in events_now["items"] if e["code"] == "SW-4X100IM-X-A"][0]
+        check("and it is named the way the regulation writes it",
+              relay["name"] == "17-18 4 × 100 m Medley Relay (Mixed)", relay["name"])
+        banded = [e for e in events_now["items"] if e["code"] == "SW-50FR-M-C"][0]
+        check("an age-group event says which band and reads as Boys, not Men",
+              banded["name"] == "Boys 13-14 50 m Free" and banded["max_per_team"] == 2, banded["name"])
+
+        status, removed = call("POST", f"/api/competitions/{comp_id}/events/matrix", admin_token, {
+            "discipline": "swimming", "action": "remove",
+            "rows": [{"stroke": "FREE", "distance": 100, "relay_count": 1}],
+            "columns": [{"age_group_id": band["id"], "gender": "M"},
+                        {"age_group_id": band["id"], "gender": "F"}]})
+        check("and a block comes off the same way", status == 200 and removed["removed"] == 2, removed)
+        status, data = call("DELETE", f"/api/age-groups/{band['id']}", admin_token)
+        check("a band still carrying events can't be deleted by accident", status == 400, data)
+
+        # --- a whole championship from a template -------------------------------------
+        status, second = call("POST", "/api/competitions", admin_token,
+                              {"name": "12th Asian Age Group Championships 2026", "short_name": "AAGC",
+                               "start_date": "2026-07-16", "end_date": "2026-07-25", "city": "Bangkok"})
+        aagc = second["id"]
+        status, templates = call("GET", "/api/meta/templates", staff_token)
+        check("templates are offered to staff",
+              status == 200 and any(t["key"] == "asian_age_group_2026" for t in templates["items"]), templates)
+        status, laid = call("POST", f"/api/competitions/{aagc}/template", admin_token,
+                            {"template": "asian_age_group_2026"})
+        check("a template lays the whole championship down at once",
+              status == 201 and laid["age_groups"] == 12 and laid["events_added"] == 118, laid)
+        status, aagc_events = call("GET", f"/api/competitions/{aagc}/events", staff_token)
+        by_code = {e["code"]: e for e in aagc_events["items"]}
+        check("its event table matches the regulation star for star",
+              "SW-800FR-F-B" in by_code and "SW-800FR-F-C" not in by_code
+              and "SW-400ME-M-C" not in by_code and "SW-4X200FR-M-C" not in by_code,
+              sorted(c for c in by_code if "800" in c or "400ME" in c))
+        check("individual events cap entries at two per federation, relays at one",
+              by_code["SW-50FR-M-A"]["max_per_team"] == 2 and by_code["SW-4X100IM-M-A"]["max_per_team"] == 1,
+              [by_code["SW-50FR-M-A"]["max_per_team"], by_code["SW-4X100IM-M-A"]["max_per_team"]])
+        status, aagc_bands = call("GET", f"/api/competitions/{aagc}/age-groups", staff_token)
+        artistic = [b for b in aagc_bands["items"] if b["discipline"] == "artistic" and b["code"] == "A"]
+        check("artistic bands the genders differently, and the template keeps that",
+              len(artistic) == 2 and {b["gender"] for b in artistic} == {"M", "F"}
+              and {b["age_max"] for b in artistic} == {19, 20}, artistic)
+        status, aagc_limits = call("GET", f"/api/competitions/{aagc}/disciplines", staff_token)
+        summaries = {d["discipline"]: d["summary"] for d in aagc_limits["items"]}
+        check("and the squad ceilings come with it",
+              summaries["swimming"] == "Maximum of 50 participants, including 6 officials"
+              and summaries["water_polo"] == "Maximum of 21 participants, including 6 officials", summaries)
+        status, again2 = call("POST", f"/api/competitions/{aagc}/template", admin_token,
+                              {"template": "asian_age_group_2026"})
+        check("applying it twice adds nothing new", again2["events_added"] == 0, again2)
+
+        status, limit = call("PUT", f"/api/competitions/{comp_id}/disciplines/swimming", admin_token,
+                             {"max_total": 50, "max_officials": 6, "officials_count_in_total": True})
+        check("a squad ceiling can be one number athletes and officials share",
+              status == 200 and limit["summary"] == "Maximum of 50 participants, including 6 officials", limit)
+        status, open_limit = call("PUT", f"/api/competitions/{comp_id}/disciplines/diving", admin_token,
+                                  {"max_total": None, "max_officials": None})
+        check("and every limit is optional", open_limit["summary"] == "No limit set", open_limit)
 
         status, fees = call("POST", f"/api/competitions/{comp_id}/events/fees", admin_token,
                             {"individual_fee": 35, "relay_fee": 60, "discipline": "swimming"})
