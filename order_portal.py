@@ -359,6 +359,9 @@ CREATE TABLE IF NOT EXISTS competition_designations (
     privileges     TEXT NOT NULL DEFAULT '[]',
     max_per_team   INTEGER,
     counts_as      TEXT NOT NULL DEFAULT 'official' CHECK (counts_as IN ('athlete','official','guest')),
+    assignable_by  TEXT NOT NULL DEFAULT 'team',
+    disciplines    TEXT,
+    about          TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0
 );
 
@@ -374,6 +377,7 @@ CREATE TABLE IF NOT EXISTS competition_invitations (
     max_athletes   INTEGER,
     max_officials  INTEGER,
     notes          TEXT,
+    discipline     TEXT,
     status         TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued','redeemed','revoked')),
     issued_by      INTEGER REFERENCES users(id),
     issued_at      TEXT NOT NULL DEFAULT (datetime('now')),
@@ -388,6 +392,7 @@ CREATE TABLE IF NOT EXISTS delegations (
     invitation_id    INTEGER REFERENCES competition_invitations(id),
     org_id           INTEGER REFERENCES organizations(id),
     order_id         INTEGER REFERENCES orders(id),
+    discipline       TEXT,
     name             TEXT NOT NULL,
     country          TEXT,
     noc_code         TEXT,
@@ -810,6 +815,12 @@ COLUMN_ADDITIONS = {
         ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
         ("competition_rate_id", "INTEGER REFERENCES competition_rates(id)"),
     ],
+    "delegations": [
+        ("discipline", "TEXT"),
+    ],
+    "competition_invitations": [
+        ("discipline", "TEXT"),
+    ],
     "orders": [
         ("vendor_id", "INTEGER REFERENCES vendors(id)"),
         ("vendor_cost", "REAL NOT NULL DEFAULT 0"),
@@ -820,6 +831,11 @@ COLUMN_ADDITIONS = {
     "competitions": [
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
         ("rules_edition", "TEXT"),
+    ],
+    "competition_designations": [
+        ("assignable_by", "TEXT NOT NULL DEFAULT 'team'"),
+        ("disciplines", "TEXT"),
+        ("about", "TEXT"),
     ],
     "competition_events": [
         ("age_group_id", "INTEGER REFERENCES competition_age_groups(id)"),
@@ -1386,25 +1402,93 @@ PRIVILEGES = {
     "parking": "Venue parking",
 }
 
+# Accreditation categories. Each row is:
+#   code, name, colour, zones, privileges, counts_as, assignable_by, disciplines, about
+#
+# assignable_by says who may put somebody in this category. A team names its own
+# athletes and officials; only the OC issues its own staff, technical officials,
+# media and guests — a team cannot accredit a volunteer or a referee into the
+# organising committee. Where a category is limited to certain disciplines, the
+# regulation says so: an accompanying judge or referee travels with an artistic
+# swimming, water polo or diving team, and a swimming team only gets one if the
+# OC opens it for them.
 STANDARD_DESIGNATIONS = [
-    # code, name, colour, zones, privileges, counts_as
     ("AT", "Athlete", "#2F5D50", ["FOP", "WU", "CR", "AL", "MED", "DC", "MIX", "STA"],
-     ["meals", "transport", "accommodation", "training"], "athlete"),
-    ("HOD", "Head of delegation", "#1D4E8F", ["FOP", "WU", "AL", "TEC", "MIX", "OFF", "VIP", "STA"],
-     ["meals", "transport", "accommodation", "banquet"], "official"),
-    ("CO", "Coach", "#5B3FA6", ["FOP", "WU", "CR", "AL", "TEC", "MIX", "STA"],
-     ["meals", "transport", "accommodation", "training"], "official"),
-    ("TM", "Team manager", "#92620F", ["FOP", "WU", "AL", "TEC", "OFF", "MIX", "STA"],
-     ["meals", "transport", "accommodation"], "official"),
-    ("MD", "Team medical", "#9B2C2C", ["FOP", "WU", "AL", "MED", "DC", "STA"],
-     ["meals", "transport", "accommodation"], "official"),
-    ("TO", "Technical official", "#216B45", ["FOP", "WU", "CR", "TEC", "OFF", "DC", "STA"],
-     ["meals", "transport", "accommodation"], "official"),
-    ("OC", "Organising committee", "#4B4B47", ["FOP", "WU", "CR", "AL", "TEC", "MIX", "MC", "OFF", "VIP", "STA"],
-     ["meals", "transport", "parking"], "official"),
-    ("ME", "Media", "#A0511C", ["MIX", "MC", "STA"], ["meals"], "guest"),
-    ("VIP", "Guest of honour", "#52605C", ["VIP", "STA"], ["meals", "banquet", "parking"], "guest"),
+     ["meals", "transport", "accommodation", "training"], "athlete", "team", None,
+     "Competing at these championships."),
+    ("HOD", "Head of Delegation", "#1D4E8F", ["FOP", "WU", "AL", "TEC", "MIX", "OFF", "VIP", "STA"],
+     ["meals", "transport", "accommodation", "banquet"], "official", "team", None,
+     "Speaks for the federation to the organising committee."),
+    ("TL", "Team Manager / Team Leader", "#92620F", ["FOP", "WU", "AL", "TEC", "OFF", "MIX", "STA"],
+     ["meals", "transport", "accommodation"], "official", "team", None,
+     "Runs the team's day to day at the championships."),
+    ("ATL", "Assistant Team Manager / Team Leader", "#A8781E",
+     ["FOP", "WU", "AL", "TEC", "OFF", "STA"],
+     ["meals", "transport", "accommodation"], "official", "team", None,
+     "Deputy to the team manager."),
+    ("HC", "Head Coach", "#5B3FA6", ["FOP", "WU", "CR", "AL", "TEC", "MIX", "STA"],
+     ["meals", "transport", "accommodation", "training"], "official", "team", None,
+     "Leads the coaching staff."),
+    ("CO", "Coach", "#6B4FB8", ["FOP", "WU", "CR", "AL", "TEC", "STA"],
+     ["meals", "transport", "accommodation", "training"], "official", "team", None,
+     "Coaching the team on deck."),
+    ("TMD", "Team Medical", "#9B2C2C", ["FOP", "WU", "AL", "MED", "DC", "STA"],
+     ["meals", "transport", "accommodation"], "official", "team", None,
+     "Doctor or physiotherapist travelling with the team. Same medical areas as the "
+     "organising committee's own medical staff, without the media and hospitality areas."),
+    ("TSS", "Team Support Staff", "#B04A4A", ["FOP", "WU", "AL", "STA"],
+     ["meals", "transport", "accommodation"], "official", "team", None,
+     "Other staff travelling with the team. Team areas only — not media or hospitality."),
+    ("AJ", "Accompanying Judge / Referee", "#1E6E63", ["FOP", "WU", "CR", "TEC", "OFF", "STA"],
+     ["meals", "transport", "accommodation"], "official", "team",
+     ["artistic", "water_polo", "diving"],
+     "A judge or referee a team brings with it. Artistic swimming, water polo and diving only; "
+     "a swimming team needs the organising committee to open this category for them."),
+
+    ("TD", "Technical Delegate", "#1B5E4A", ["FOP", "WU", "CR", "AL", "TEC", "OFF", "DC", "MIX", "VIP", "STA"],
+     ["meals", "transport", "accommodation"], "official", "oc", None,
+     "Appointed to oversee the technical conduct of the championships."),
+    ("ITO", "International Technical Official", "#216B45",
+     ["FOP", "WU", "CR", "TEC", "OFF", "DC", "STA"],
+     ["meals", "transport", "accommodation"], "official", "oc", None,
+     "Referee, judge or starter appointed internationally."),
+    ("TC", "Technical Controller", "#2A7C54", ["FOP", "WU", "CR", "TEC", "OFF", "STA"],
+     ["meals", "transport", "accommodation"], "official", "oc", ["artistic"],
+     "Controls the technical scoring. Artistic swimming only."),
+    ("NTO", "National Technical Official", "#3A8A62", ["FOP", "WU", "CR", "TEC", "OFF", "STA"],
+     ["meals", "transport"], "official", "oc", None,
+     "Referee, judge or timekeeper appointed by the host federation."),
+
+    ("OC", "Organising Committee", "#4B4B47",
+     ["FOP", "WU", "CR", "AL", "TEC", "MIX", "MC", "OFF", "VIP", "STA"],
+     ["meals", "transport", "parking"], "official", "oc", None,
+     "Runs the championships."),
+    ("OCS", "OC — Security", "#3E3E3A", ["FOP", "WU", "CR", "AL", "TEC", "OFF", "MC", "VIP", "STA"],
+     ["meals", "transport"], "official", "oc", None,
+     "Venue security and access control."),
+    ("OCP", "OC — Support Staff", "#575752", ["WU", "AL", "TEC", "OFF", "STA"],
+     ["meals", "transport"], "official", "oc", None,
+     "Operations staff running the venue."),
+    ("OCV", "OC — Volunteer", "#6E6E68", ["WU", "AL", "OFF", "STA"],
+     ["meals"], "official", "oc", None,
+     "Volunteer on shift at the championships."),
+    ("OCL", "OC — Liaison", "#5A6B66", ["FOP", "WU", "AL", "TEC", "OFF", "MIX", "STA"],
+     ["meals", "transport", "accommodation"], "official", "oc", None,
+     "Attached to a team or a delegation as its point of contact."),
+    ("OCM", "OC — Medical", "#8C2F2F", ["FOP", "WU", "CR", "AL", "MED", "DC", "STA"],
+     ["meals", "transport"], "official", "oc", None,
+     "The championships' own medical team."),
+
+    ("ME", "Media", "#A0511C", ["MIX", "MC", "STA"], ["meals"], "guest", "oc", None,
+     "Accredited press, photographers and broadcasters."),
+    ("VIP", "Guest of Honour", "#52605C", ["VIP", "STA"], ["meals", "banquet", "parking"], "guest", "oc", None,
+     "Invited guests of the organising committee."),
 ]
+
+ASSIGNABLE_BY = {
+    "team": "The team assigns this",
+    "oc": "Only the organising committee assigns this",
+}
 
 
 # --------------------------------------------------------------------------
@@ -5372,12 +5456,14 @@ def create_competition():
 
 
 def seed_designations(conn, competition_id):
-    for index, (code, label, colour, zones, privileges, counts_as) in enumerate(STANDARD_DESIGNATIONS):
+    for index, row in enumerate(STANDARD_DESIGNATIONS):
+        code, label, colour, zones, privileges, counts_as, assignable_by, disciplines, about = row
         conn.execute(
             """INSERT INTO competition_designations (competition_id, code, name, colour, zones, privileges,
-                                                     counts_as, sort_order)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (competition_id, code, label, colour, json.dumps(zones), json.dumps(privileges), counts_as, index))
+                   counts_as, assignable_by, disciplines, about, sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, code, label, colour, json.dumps(zones), json.dumps(privileges), counts_as,
+             assignable_by, json.dumps(disciplines) if disciplines else None, about, index))
 
 
 @app.get("/api/competitions/<int:competition_id>")
@@ -6750,8 +6836,105 @@ def update_competition_rate(rate_id):
 # ---- accreditation categories ------------------------------------------------
 
 def designation_to_json(row):
-    return dict(row) | {"zones": json.loads(row["zones"] or "[]"),
-                        "privileges": json.loads(row["privileges"] or "[]")}
+    """A category, with every abbreviation on it spelled out.
+
+    Nobody should have to know what FOP or DC stands for to read a card, so the
+    zones and privileges always travel with their full wording.
+    """
+    zones = json.loads(row["zones"] or "[]")
+    privileges = json.loads(row["privileges"] or "[]")
+    disciplines = json.loads(row["disciplines"]) if row["disciplines"] else None
+    return dict(row) | {
+        "zones": zones,
+        "zone_list": [{"code": z, "label": ACCESS_ZONES.get(z, z)} for z in zones],
+        "privileges": privileges,
+        "privilege_list": [{"code": x, "label": PRIVILEGES.get(x, x)} for x in privileges],
+        "disciplines": disciplines,
+        "discipline_labels": [DISCIPLINES.get(d, {}).get("label", humanise(d)) for d in (disciplines or [])],
+        "assignable_by": row["assignable_by"] or "team",
+        "assignable_label": ASSIGNABLE_BY.get(row["assignable_by"] or "team", ""),
+        "about": row["about"] or "",
+        "counts_as_label": {"athlete": "Athlete", "official": "Team official",
+                            "guest": "Guest"}.get(row["counts_as"], row["counts_as"]),
+    }
+
+
+def designation_allowed_for_team(conn, competition_id, designation, delegation=None):
+    """May a federation put somebody in this category itself?"""
+    if (designation["assignable_by"] or "team") != "team":
+        return False, (f"{designation['name']} is issued by the organising committee, not by teams. "
+                       f"Ask them to add this person.")
+    allowed = json.loads(designation["disciplines"]) if designation["disciplines"] else None
+    if allowed:
+        theirs = (delegation["discipline"] if delegation else None)
+        if theirs and theirs not in allowed:
+            labels = ", ".join(DISCIPLINES.get(d, {}).get("label", d) for d in allowed)
+            return False, (f"{designation['name']} applies to {labels}. Ask the organising committee to "
+                           f"open it for your team.")
+    return True, None
+
+
+def squad_usage(conn, delegation_id, competition_id):
+    """How many people a team has, split the way a limit counts them."""
+    rows = conn.execute(
+        """SELECT d.counts_as, COUNT(*) AS n FROM participants p
+           LEFT JOIN competition_designations d
+             ON d.competition_id = ? AND d.code = p.designation_code
+           WHERE p.delegation_id = ? GROUP BY d.counts_as""",
+        (competition_id, delegation_id)).fetchall()
+    counts = {r["counts_as"] or "official": r["n"] for r in rows}
+    athletes = counts.get("athlete", 0)
+    officials = counts.get("official", 0) + counts.get("guest", 0)
+    return {"athletes": athletes, "officials": officials, "total": athletes + officials}
+
+
+def check_squad_limit(conn, delegation, designation, competition_id):
+    """Refuse an extra person only where a limit is actually set.
+
+    Most limits a regulation prints are one ceiling that athletes and officials
+    share — "maximum of 50 participants, including 6 officials" — so that shape
+    is the one this understands.
+    """
+    if not delegation["discipline"]:
+        return
+    limit = conn.execute(
+        "SELECT * FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
+        (competition_id, delegation["discipline"])).fetchone()
+    if not limit:
+        return
+    usage = squad_usage(conn, delegation["id"], competition_id)
+    is_athlete = designation["counts_as"] == "athlete"
+    if is_athlete and limit["max_athletes"] and usage["athletes"] + 1 > limit["max_athletes"]:
+        raise ApiError(f"That would be {usage['athletes'] + 1} athletes — this competition allows "
+                       f"{limit['max_athletes']}.")
+    if not is_athlete and limit["max_officials"] and usage["officials"] + 1 > limit["max_officials"]:
+        raise ApiError(f"That would be {usage['officials'] + 1} officials — this competition allows "
+                       f"{limit['max_officials']}.")
+    if limit["max_total"] and usage["total"] + 1 > limit["max_total"]:
+        shared = " (athletes and officials share that number)" if limit["officials_count_in_total"] else ""
+        raise ApiError(f"That would be {usage['total'] + 1} people — this competition allows "
+                       f"{limit['max_total']}{shared}.")
+
+
+@app.get("/api/meta/accreditation")
+@require_auth
+def accreditation_glossary():
+    """Every abbreviation the accreditation system uses, written out.
+
+    Served to teams and staff alike: a card that says FOP should be readable by
+    the person holding it.
+    """
+    return jsonify({
+        "zones": [{"code": c, "label": l} for c, l in ACCESS_ZONES.items()],
+        "privileges": [{"code": c, "label": l} for c, l in PRIVILEGES.items()],
+        "assignable_by": [{"code": c, "label": l} for c, l in ASSIGNABLE_BY.items()],
+        "counts_as": [{"code": "athlete", "label": "Athlete"},
+                      {"code": "official", "label": "Team official"},
+                      {"code": "guest", "label": "Guest"}],
+        "categories": [{"code": d[0], "name": d[1], "about": d[8], "assignable_by": d[6],
+                        "disciplines": d[7]} for d in STANDARD_DESIGNATIONS],
+        "card_sizes": [{"code": c, **v} for c, v in CARD_SIZES.items()],
+    })
 
 
 @app.get("/api/competitions/<int:competition_id>/designations")
@@ -6864,8 +7047,8 @@ def create_invitation(competition_id):
     cur = conn.execute(
         """INSERT INTO competition_invitations (competition_id, code, team_name, country, noc_code,
                                                 contact_name, contact_email, max_athletes, max_officials,
-                                                notes, issued_by)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                                                notes, discipline, issued_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (competition_id, code, team_name,
          clean_text(data.get("country"), max_length=80) or None,
          clean_text(data.get("noc_code"), max_length=8).upper() or None,
@@ -6873,7 +7056,8 @@ def create_invitation(competition_id):
          clean_text(data.get("contact_email"), max_length=160) or None,
          int(data["max_athletes"]) if data.get("max_athletes") else None,
          int(data["max_officials"]) if data.get("max_officials") else None,
-         clean_text(data.get("notes"), max_length=500) or None, g.current_user["sub"]))
+         clean_text(data.get("notes"), max_length=500) or None,
+         clean_text(data.get("discipline"), max_length=30) or None, g.current_user["sub"]))
     invitation = conn.execute("SELECT * FROM competition_invitations WHERE id = ?", (cur.lastrowid,)).fetchone()
 
     if invitation["contact_email"]:
@@ -7130,10 +7314,10 @@ def redeem_invitation():
 
     cur = conn.execute(
         """INSERT INTO delegations (competition_id, invitation_id, org_id, order_id, name, country, noc_code,
-                                    contact_user_id)
-           VALUES (?,?,?,?,?,?,?,?)""",
+                                    discipline, contact_user_id)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
         (competition["id"], invitation["id"], org_id, order_id, invitation["team_name"],
-         invitation["country"], invitation["noc_code"], user["sub"]))
+         invitation["country"], invitation["noc_code"], invitation["discipline"], user["sub"]))
     delegation_id = cur.lastrowid
     conn.execute("UPDATE orders SET delegation_id = ? WHERE id = ?", (delegation_id, order_id))
     conn.execute(
@@ -7213,6 +7397,10 @@ def add_delegation_member(delegation_id):
                         (row["competition_id"], designation)).fetchone()
     if not spec:
         raise ApiError("That accreditation category isn't on this competition")
+    if not is_staff(g.current_user):
+        allowed, why = designation_allowed_for_team(conn, row["competition_id"], spec, row)
+        if not allowed:
+            raise Forbidden(why)
     if spec["max_per_team"]:
         current = conn.execute(
             "SELECT COUNT(*) AS n FROM participants WHERE delegation_id = ? AND designation_code = ?",
@@ -7229,6 +7417,7 @@ def add_delegation_member(delegation_id):
             name = clean_text(name, max_length=120)
             if not name:
                 continue
+            check_squad_limit(conn, row, spec, row["competition_id"])
             cur = conn.execute(
                 """INSERT INTO participants (order_id, delegation_id, designation_code, full_name)
                    VALUES (?,?,?,?)""", (row["order_id"], delegation_id, designation, name))
@@ -7236,6 +7425,7 @@ def add_delegation_member(delegation_id):
         if not created:
             raise ApiError("No names in that list")
     else:
+        check_squad_limit(conn, row, spec, row["competition_id"])
         values = clean_participant(data)
         extra = {"gender": (data.get("gender") or "").upper()[:1] or None,
                  "world_aquatics_id": clean_text(data.get("world_aquatics_id"), max_length=40) or None,
@@ -12677,6 +12867,11 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <p class="muted" style="margin-top:-6px;">Cards print at CR100, A6 or credit-card size, with the areas
           and entitlements each category carries. The gate page checks a card by its number, without signing in.</p>
       </div>
+      <div class="card section-title">
+        <div class="card-head"><h2>What the letters mean</h2>
+          <span class="muted">Shown to teams as well</span></div>
+        <div id="glossary"></div>
+      </div>
       <div class="card section-title"><h2>Accreditation categories</h2>
         <p class="muted" style="margin-top:-6px;">Each category decides which areas that person's card opens and
           what it entitles them to. Cards are produced from these on the accreditation page.</p>
@@ -13062,6 +13257,15 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     }
 
     /* ---------- accreditation ---------- */
+    function renderGlossary(data) {
+      const cell = (list) => list.map((x) =>
+        `<tr><td class="nowrap"><strong>${esc(x.code)}</strong></td><td>${esc(x.label)}</td></tr>`).join("");
+      $("glossary").innerHTML = `<div class="grid-2">
+        <div><h3>Areas a card opens</h3><table class="data"><tbody>${cell(data.zones)}</tbody></table></div>
+        <div><h3>What a card entitles the holder to</h3>
+          <table class="data"><tbody>${cell(data.privileges)}</tbody></table></div></div>`;
+    }
+
     async function loadDesignations() {
       designations = await api(`/api/competitions/${competitionId}/designations`);
       if (!designations) return;
@@ -13177,7 +13381,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "schedule") await loadPhases();
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
-        if (btn.dataset.pane === "accreditation" && !designations) await loadDesignations();
+        if (btn.dataset.pane === "accreditation" && !designations) {
+          await loadDesignations();
+          renderGlossary(await api("/api/meta/accreditation"));
+        }
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
       });
@@ -13391,6 +13598,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
           <textarea id="m-bulk" placeholder="Tan Wei Ming&#10;Siti Rahman"></textarea>
           <div class="actions"><button class="small primary" id="add-member-btn">Add</button></div>
           <div id="member-error" class="field-error" style="display:none"></div>
+          <div id="category-help" style="margin-top:10px;"></div>
         </div>
       </div>
 
@@ -13443,6 +13651,21 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
   <script>
     const delegationId = new URLSearchParams(window.location.search).get("id");
     let user = null, delegation = null, editingPerson = null;
+
+    function renderCategoryHelp(categories) {
+      // Nobody should have to know what FOP or DC stands for to fill this in.
+      $("category-help").innerHTML = `<details><summary class="muted">What do these categories mean, and
+        what does each card open?</summary>
+        <table class="data" style="margin-top:8px;"><thead><tr><th>Category</th><th>Who it's for</th>
+          <th>Areas it opens</th><th>It includes</th></tr></thead><tbody>` +
+        categories.map((d) => `<tr>
+          <td class="nowrap"><span class="badge" style="background:${esc(d.colour || "#eee")};color:#fff;">${esc(d.code)}</span>
+            <div>${esc(d.name)}</div></td>
+          <td class="muted">${esc(d.about || "")}</td>
+          <td class="muted">${(d.zone_list || []).map((z) => esc(z.label)).join(", ")}</td>
+          <td class="muted">${(d.privilege_list || []).map((x) => esc(x.label)).join(", ") || "—"}</td>
+        </tr>`).join("") + `</tbody></table></details>`;
+    }
 
     async function loadPhases() {
       const comp = delegation.competition || {};
@@ -13737,10 +13960,14 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
       loadTeamResults(); loadPhases();
-      const options = (delegation.designations || []).map((d) =>
-        `<option value="${d.code}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
+      // Offer a team only the categories it may assign; the organising
+      // committee's own staff, technical officials and guests aren't theirs.
+      const ours = (delegation.designations || []).filter((d) => d.assignable_by !== "oc");
+      const options = ours.map((d) =>
+        `<option value="${d.code}" title="${esc(d.about || "")}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
       if (!$("m-designation").options.length) $("m-designation").innerHTML = options;
       $("p-designation").innerHTML = options;
+      renderCategoryHelp(ours);
       if (editingPerson) $("p-designation").value = editingPerson.designation_code || "";
     }
 
@@ -16151,6 +16378,87 @@ def run_selftest():
         response = client.get(f"/api/receipts/{receipt_code}")
         check("that receipt checks out in public, like any other",
               response.status_code == 200 and response.get_json()["valid"], response.get_json())
+
+        # --- accreditation categories, spelled out --------------------------------------
+        status, glossary = call("GET", "/api/meta/accreditation", biz_admin_token)
+        zone_codes = {z["code"] for z in glossary["zones"]}
+        check("every abbreviation is written out for teams too",
+              status == 200 and "FOP" in zone_codes
+              and [z for z in glossary["zones"] if z["code"] == "FOP"][0]["label"].startswith("Field of play"),
+              [z for z in glossary["zones"][:3]])
+        check("and each category says what it is and who assigns it",
+              any(c["code"] == "TSS" and c["assignable_by"] == "team" and c["about"]
+                  for c in glossary["categories"])
+              and any(c["code"] == "OCV" and c["assignable_by"] == "oc" for c in glossary["categories"]),
+              [c for c in glossary["categories"] if c["code"] in ("TSS", "OCV")])
+        check("the artistic-only controller is marked as such",
+              [c for c in glossary["categories"] if c["code"] == "TC"][0]["disciplines"] == ["artistic"],
+              [c for c in glossary["categories"] if c["code"] == "TC"])
+
+        status, cats = call("GET", f"/api/competitions/{comp_id}/designations", biz_admin_token)
+        cat_codes = {c["code"]: c for c in cats["items"]}
+        check("a card's areas come with their full wording",
+              cat_codes["AT"]["zone_list"][0]["label"] and cat_codes["AT"]["privilege_list"][0]["label"],
+              cat_codes["AT"]["zone_list"][:2])
+        check("team medical reaches the medical areas but not media or hospitality",
+              "MED" in cat_codes["TMD"]["zones"] and "MC" not in cat_codes["TMD"]["zones"]
+              and "VIP" not in cat_codes["TMD"]["zones"], cat_codes["TMD"]["zones"])
+        check("and team support staff stay out of those too",
+              "MC" not in cat_codes["TSS"]["zones"] and "VIP" not in cat_codes["TSS"]["zones"],
+              cat_codes["TSS"]["zones"])
+
+        # A second federation, so none of this disturbs the first team's cards.
+        status, swim_invite = call("POST", f"/api/competitions/{comp_id}/invitations", admin_token,
+                                   {"team_name": "Capped Federation", "noc_code": "CAP",
+                                    "discipline": "swimming"})
+        status, capped = call("POST", "/api/invitations/redeem", new_token, {"code": swim_invite["code"]})
+        capped_id = capped["id"]
+        check("an invitation can say which discipline the team is coming for",
+              capped["discipline"] == "swimming", capped.get("discipline"))
+
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "OCV", "full_name": "Not Our Volunteer"})
+        check("a team can't accredit somebody into the organising committee",
+              status == 403 and "organising committee" in data.get("error", ""), data)
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "TC", "full_name": "Wrong Sport Controller"})
+        check("nor into one the organisers keep to themselves",
+              status == 403 and "organising committee" in data.get("error", ""), data)
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "AJ", "full_name": "Our Own Referee"})
+        check("a swimming team can't bring its own judge without being allowed to",
+              status == 403 and "Artistic swimming, Water polo, Diving" in data.get("error", ""), data)
+        status, allowed_in = call("POST", f"/api/delegations/{capped_id}/members", staff_token,
+                                  {"designation_code": "AJ", "full_name": "Our Own Referee"})
+        check("though the organisers can open it for them", status == 201, allowed_in)
+        status, _ = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                         {"designation_code": "TSS", "full_name": "Wira Support"})
+        check("but can add its own support staff", status == 201, status)
+        status, _ = call("POST", f"/api/delegations/{capped_id}/members", staff_token,
+                         {"designation_code": "OCL", "full_name": "Nong Liaison"})
+        check("and the organisers can attach their own liaison to that team", status == 201, status)
+
+        # --- squad ceilings, where a regulation sets one --------------------------------
+        # The team already has three officials on it, so a ceiling of five
+        # leaves room for exactly two swimmers.
+        call("PUT", f"/api/competitions/{comp_id}/disciplines/swimming", admin_token,
+             {"max_total": 5, "max_officials": 3, "officials_count_in_total": True})
+        status, _ = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                         {"designation_code": "AT", "names": "One Swimmer\nTwo Swimmer"})
+        check("a team fills up to its ceiling", status == 201, status)
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "AT", "full_name": "One Too Many"})
+        check("and the next person is refused against the shared total",
+              status == 400 and "athletes and officials share" in data.get("error", ""), data)
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "CO", "full_name": "Third Official"})
+        check("the officials sub-cap is counted on its own too",
+              status == 400 and "officials" in data.get("error", ""), data)
+        call("PUT", f"/api/competitions/{comp_id}/disciplines/swimming", admin_token,
+             {"max_total": None, "max_officials": None, "max_athletes": None})
+        status, data = call("POST", f"/api/delegations/{capped_id}/members", new_token,
+                            {"designation_code": "AT", "full_name": "Now Fine"})
+        check("clearing the limit lets the team carry on", status == 201, data)
 
         # --- registration deadlines ------------------------------------------------------
         status, sched = call("POST", f"/api/competitions/{comp_id}/phases/schedule", admin_token, {

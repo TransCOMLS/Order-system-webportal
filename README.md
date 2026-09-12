@@ -108,6 +108,24 @@ separately and carries what a sanctioned event needs:
   times normalised the way Lenex writes them. A live checklist shows both
   sides what is still outstanding, and submitting hands it to the organisers,
   who approve it or send it back with a reason.
+- **Categories say who may assign them, and what every letter means.** A team
+  names its own people — athlete, head of delegation, team manager and
+  assistant, head coach and coach, team medical, team support staff — and an
+  accompanying judge or referee where the discipline allows one (artistic
+  swimming, water polo and diving; a swimming team needs the OC to open it).
+  Everything else is the organising committee's to issue: technical delegate,
+  international technical official, technical controller (artistic only),
+  national technical official, and OC security, support staff, volunteers,
+  liaison and medical, plus media and guests. Team medical and team support
+  staff reach the same medical and team areas as the OC's own staff but not the
+  media or hospitality areas. Every zone and entitlement travels with its full
+  wording, on the staff side and the team side alike, so nobody has to know
+  what FOP or DC stands for to read a card.
+- **Squad limits are optional, and count the way regulations write them.**
+  Leave a limit blank and nothing is enforced. Where a regulation sets one —
+  "Swimming: maximum of 50 participants, including 6 officials" — athletes and
+  officials count against the same ceiling, with an optional sub-cap for
+  officials on top.
 - **Accreditation cards.** Cards print at real stock sizes — CR100
   (98.5 × 67 mm), A6 or credit-card — in portrait or landscape, with the
   photo, the category band in its own colour, the access zones that category
@@ -408,7 +426,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 438 checks: signup for both account types (and that signup
+database and runs 455 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
