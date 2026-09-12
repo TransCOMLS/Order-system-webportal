@@ -303,6 +303,35 @@ CREATE TABLE IF NOT EXISTS competition_disciplines (
     UNIQUE (competition_id, discipline)
 );
 
+CREATE TABLE IF NOT EXISTS competition_phases (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    phase          TEXT NOT NULL,
+    label          TEXT,
+    discipline     TEXT,
+    opens_on       TEXT,
+    closes_on      TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    note           TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (competition_id, phase)
+);
+
+CREATE TABLE IF NOT EXISTS phase_reopenings (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_phase_id INTEGER NOT NULL REFERENCES competition_phases(id),
+    delegation_id        INTEGER NOT NULL REFERENCES delegations(id),
+    reason               TEXT NOT NULL,
+    status               TEXT NOT NULL DEFAULT 'requested'
+                         CHECK (status IN ('requested','granted','refused')),
+    until                TEXT,
+    decision_note        TEXT,
+    requested_by         INTEGER REFERENCES users(id),
+    decided_by           INTEGER REFERENCES users(id),
+    decided_at           TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS competition_rates (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -698,6 +727,8 @@ CREATE INDEX IF NOT EXISTS idx_accreditations_participant ON accreditations(part
 CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competition_id);
 CREATE INDEX IF NOT EXISTS idx_age_groups_competition ON competition_age_groups(competition_id);
 CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(competition_id);
+CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competition_id);
+CREATE INDEX IF NOT EXISTS idx_reopenings_delegation ON phase_reopenings(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code);
 CREATE INDEX IF NOT EXISTS idx_delegations_competition ON delegations(competition_id);
@@ -2614,6 +2645,12 @@ def assert_can_edit_participants(user, order_row):
         raise ApiError(f"This order is {order_row['status']} — its roster is fixed")
 
 
+def assert_order_phase_open(conn, order_row, phase, user):
+    """Orders that belong to a competition follow that competition's windows."""
+    if order_row["competition_id"]:
+        assert_phase_open(conn, order_row["competition_id"], phase, order_row["delegation_id"], user)
+
+
 def order_items_editable(user, order_row):
     try:
         assert_can_edit_items(user, order_row)
@@ -3422,6 +3459,9 @@ def update_participant(participant_id):
     order = load_visible_order(conn, person["order_id"], g.current_user)
     assert_can_edit_participants(g.current_user, order)
     values = clean_participant(data, person)
+    # Flight details are the travel form; everything else about a person isn't.
+    if any(k.startswith(("arrival", "departure")) for k in values):
+        assert_order_phase_open(conn, order, "travel", g.current_user)
     conn.execute(f"UPDATE participants SET {', '.join(f'{k} = ?' for k in values)} WHERE id = ?",
                  list(values.values()) + [participant_id])
     conn.commit()
@@ -3456,6 +3496,7 @@ def assign_participant(participant_id):
         raise NotFound("That person isn't on this order")
     order = load_visible_order(conn, person["order_id"], g.current_user)
     assert_can_edit_participants(g.current_user, order)
+    assert_order_phase_open(conn, order, "rooming", g.current_user)
 
     item_id = data.get("order_item_id")
     item = conn.execute("SELECT * FROM order_items WHERE id = ? AND order_id = ?",
@@ -3493,6 +3534,7 @@ def unassign_participant(participant_id, item_id):
         raise NotFound("That person isn't on this order")
     order = load_visible_order(conn, person["order_id"], g.current_user)
     assert_can_edit_participants(g.current_user, order)
+    assert_order_phase_open(conn, order, "rooming", g.current_user)
     conn.execute("DELETE FROM participant_assignments WHERE participant_id = ? AND order_item_id = ?",
                  (participant_id, item_id))
     conn.commit()
@@ -6154,11 +6196,368 @@ def apply_template(competition_id):
                      gender, distance, stroke, relay_count, "LCM", code, band_id,
                      "age_group" if relay_count > 1 else None, mix, 0,
                      caps["relay"] if relay_count > 1 else caps["individual"], sort_order))
+    for phase, label, deadline in template["phases"]:
+        if conn.execute("SELECT 1 FROM competition_phases WHERE competition_id = ? AND phase = ?",
+                        (competition_id, phase)).fetchone():
+            continue
+        conn.execute(
+            """INSERT INTO competition_phases (competition_id, phase, label, closes_on, sort_order)
+               VALUES (?,?,?,?,?)""",
+            (competition_id, phase, label, deadline, REGISTRATION_PHASES[phase]["order"]))
     audit(conn, "competition.template", "competition", competition_id,
           f"{template['label']}: {len(bands)} age group(s), {added} event(s)")
     conn.commit()
     return jsonify({"template": template["label"], "age_groups": len(bands), "events_added": added,
                     "phases": [{"key": k, "label": l, "deadline": d} for k, l, d in template["phases"]]}), 201
+
+
+# --------------------------------------------------------------------------
+# Registration phases
+#
+# A championship does not take a team's registration in one go. It asks for a
+# rough headcount and a room count first, then names against events once the
+# numbers are in, then who sleeps in which room, then flights. The 12th Asian
+# Age Group Championships is typical:
+#
+#   Intent to participate      16 Apr    contact details
+#   Entry by Numbers           16 Apr    entries per discipline, officials included
+#   Accommodation Form         16 Apr    rooms to reserve, beds per room
+#   Final Entry (SW, AS, DV)   21 May    names against events
+#   Team List                  21 May    team composition
+#   Rooming List               21 May    who is in which room
+#   Travel Form                4 Jun     arrival and departure of every member
+#
+# Each phase opens and closes on its own dates. A phase that is shut can be
+# reopened for one team when the OC accepts a reason — an injury replacement, a
+# changed flight — without reopening it for everyone.
+# --------------------------------------------------------------------------
+
+REGISTRATION_PHASES = {
+    "intent": {
+        "label": "Intent to participate", "order": 1,
+        "about": "Contact details for the team, including the address the OC should write to.",
+    },
+    "entry_numbers": {
+        "label": "Entry by Numbers", "order": 2,
+        "about": "A rough count of entries per discipline, officials included. No names yet.",
+    },
+    "accommodation": {
+        "label": "Accommodation Form", "order": 3,
+        "about": "How many rooms to reserve, and how many beds in each.",
+    },
+    "final_entry": {
+        "label": "Final Entry", "order": 4,
+        "about": "Every athlete by name, against the events they swim.",
+        "after": ["entry_numbers"],
+    },
+    "team_list": {
+        "label": "Team List", "order": 5,
+        "about": "The team as it will travel — athletes and officials with their designations.",
+    },
+    "rooming": {
+        "label": "Rooming List", "order": 6,
+        "about": "Who sleeps in which room, against the rooms the accommodation form reserved.",
+        "after": ["accommodation"],
+    },
+    "travel": {
+        "label": "Travel Form", "order": 7,
+        "about": "Arrival and departure for every member, so the OC can meet them.",
+        "min_days_before": 14,
+    },
+}
+PHASE_ORDER = sorted(REGISTRATION_PHASES, key=lambda k: REGISTRATION_PHASES[k]["order"])
+
+
+def phase_state(row, today=None):
+    """Where a phase stands right now, in the words a team would use."""
+    today = today or date.today().isoformat()
+    if not row["is_active"]:
+        return "not_used"
+    if row["opens_on"] and today < row["opens_on"]:
+        return "upcoming"
+    if row["closes_on"] and today > row["closes_on"]:
+        return "closed"
+    return "open"
+
+
+PHASE_STATE_LABELS = {"open": "Open", "closed": "Closed", "upcoming": "Not open yet",
+                      "not_used": "Not used at this competition"}
+
+
+def phase_to_json(row, today=None, reopened=False):
+    spec = REGISTRATION_PHASES.get(row["phase"], {})
+    state = "open" if reopened else phase_state(row, today)
+    return {
+        "id": row["id"], "phase": row["phase"],
+        "label": row["label"] or spec.get("label", humanise(row["phase"])),
+        "about": spec.get("about", ""),
+        "discipline": row["discipline"],
+        "opens_on": row["opens_on"], "closes_on": row["closes_on"],
+        "is_active": bool(row["is_active"]),
+        "state": state, "state_label": "Reopened for you" if reopened else PHASE_STATE_LABELS[state],
+        "reopened": reopened,
+        "note": row["note"], "order": spec.get("order", 99),
+    }
+
+
+def load_phases(conn, competition_id):
+    return conn.execute(
+        "SELECT * FROM competition_phases WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition_id,)).fetchall()
+
+
+def phase_open_for(conn, competition_id, phase, delegation_id=None, today=None):
+    """Is this team allowed to submit this form right now?
+
+    A phase the OC has reopened for one team counts as open for that team and
+    for nobody else.
+    """
+    row = conn.execute(
+        "SELECT * FROM competition_phases WHERE competition_id = ? AND phase = ?",
+        (competition_id, phase)).fetchone()
+    if not row:
+        return True, None          # a competition that doesn't run phases never blocks anything
+    today = today or date.today().isoformat()
+    if delegation_id and conn.execute(
+            """SELECT 1 FROM phase_reopenings WHERE competition_phase_id = ? AND delegation_id = ?
+               AND status = 'granted' AND (until IS NULL OR until >= ?)""",
+            (row["id"], delegation_id, today)).fetchone():
+        return True, row
+    return phase_state(row, today) == "open", row
+
+
+def assert_phase_open(conn, competition_id, phase, delegation_id=None, user=None):
+    if user is not None and is_staff(user):
+        return                                  # the OC is never locked out of its own meet
+    allowed, row = phase_open_for(conn, competition_id, phase, delegation_id)
+    if allowed:
+        return
+    label = (row["label"] if row else None) or REGISTRATION_PHASES.get(phase, {}).get("label", phase)
+    state = phase_state(row) if row else "closed"
+    if state == "upcoming":
+        raise Forbidden(f"{label} opens on {row['opens_on']}.")
+    closed_on = f" — it closed on {row['closes_on']}" if row and row["closes_on"] else ""
+    raise Forbidden(f"{label} is closed{closed_on}. Ask the organisers to reopen it for your team.")
+
+
+@app.get("/api/competitions/<int:competition_id>/phases")
+@require_auth
+def list_phases(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    user = g.current_user
+    mine = user_delegations(conn, user)
+    delegation_id = None
+    if request.args.get("delegation_id"):
+        delegation_id = int(request.args["delegation_id"])
+    elif mine:
+        for team in mine.values():
+            if team["competition_id"] == competition_id:
+                delegation_id = team["id"]
+                break
+    reopened = set()
+    if delegation_id:
+        reopened = {r["competition_phase_id"] for r in conn.execute(
+            """SELECT competition_phase_id FROM phase_reopenings WHERE delegation_id = ?
+               AND status = 'granted' AND (until IS NULL OR until >= ?)""",
+            (delegation_id, date.today().isoformat()))}
+    rows = load_phases(conn, competition_id)
+    return jsonify({
+        "items": [phase_to_json(r, reopened=r["id"] in reopened) for r in rows],
+        "delegation_id": delegation_id,
+        "available": [{"phase": k, "label": v["label"], "about": v["about"], "order": v["order"]}
+                      for k, v in sorted(REGISTRATION_PHASES.items(), key=lambda kv: kv[1]["order"])],
+    })
+
+
+@app.put("/api/competitions/<int:competition_id>/phases/<phase>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_phase(competition_id, phase):
+    """Open and close dates for one part of the registration.
+
+    The ordering the regulations imply is checked and refused if broken: names
+    can't be due before the numbers are in, and rooming can't run before the
+    rooms have been booked. Travel is wanted a set number of days out.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    spec = REGISTRATION_PHASES.get(phase)
+    if not spec:
+        raise ApiError(f"Phase must be one of {', '.join(PHASE_ORDER)}")
+    data = body()
+    opens_on = clean_text(data.get("opens_on"), max_length=10) or None
+    closes_on = clean_text(data.get("closes_on"), max_length=10) or None
+    if opens_on and closes_on and closes_on < opens_on:
+        raise ApiError("That phase would close before it opens")
+
+    existing = {r["phase"]: r for r in load_phases(conn, competition_id)}
+    for earlier in spec.get("after", []):
+        before = existing.get(earlier)
+        if before and before["closes_on"] and opens_on and opens_on < before["closes_on"]:
+            raise ApiError(f"{spec['label']} can't open before {REGISTRATION_PHASES[earlier]['label']} "
+                           f"closes on {before['closes_on']}")
+    if spec.get("min_days_before") and closes_on and competition["start_date"]:
+        try:
+            gap = (date.fromisoformat(competition["start_date"]) - date.fromisoformat(closes_on)).days
+            if gap < spec["min_days_before"]:
+                raise ApiError(f"{spec['label']} has to close at least {spec['min_days_before']} days before "
+                               f"the competition starts — that's {gap} day(s)")
+        except ValueError:
+            pass
+
+    values = (clean_text(data.get("label"), max_length=80) or spec["label"],
+              clean_text(data.get("discipline"), max_length=30) or None,
+              opens_on, closes_on,
+              0 if data.get("is_active") is False else 1,
+              clean_text(data.get("note"), max_length=400) or None,
+              spec["order"])
+    row = existing.get(phase)
+    if row:
+        conn.execute("""UPDATE competition_phases SET label = ?, discipline = ?, opens_on = ?, closes_on = ?,
+                            is_active = ?, note = ?, sort_order = ? WHERE id = ?""", (*values, row["id"]))
+        phase_id = row["id"]
+    else:
+        phase_id = conn.execute(
+            """INSERT INTO competition_phases (competition_id, phase, label, discipline, opens_on, closes_on,
+                   is_active, note, sort_order) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (competition_id, phase, *values)).lastrowid
+    audit(conn, "competition.phase", "competition", competition_id, f"{phase}: {opens_on or '—'} → {closes_on or '—'}")
+    conn.commit()
+    saved = conn.execute("SELECT * FROM competition_phases WHERE id = ?", (phase_id,)).fetchone()
+    return jsonify(phase_to_json(saved))
+
+
+@app.post("/api/competitions/<int:competition_id>/phases/schedule")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_phase_schedule(competition_id):
+    """Set the whole schedule at once, the way the regulation's table lists it."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    entries = body().get("phases") or []
+    if not entries:
+        raise ApiError("Send the phases to set")
+    saved = []
+    for entry in entries:
+        phase = clean_text(entry.get("phase"), "phase", required=True, max_length=30)
+        if phase not in REGISTRATION_PHASES:
+            raise ApiError(f"Unknown phase {phase}")
+        spec = REGISTRATION_PHASES[phase]
+        row = conn.execute("SELECT * FROM competition_phases WHERE competition_id = ? AND phase = ?",
+                           (competition_id, phase)).fetchone()
+        values = (clean_text(entry.get("label"), max_length=80) or spec["label"],
+                  clean_text(entry.get("discipline"), max_length=30) or None,
+                  clean_text(entry.get("opens_on"), max_length=10) or None,
+                  clean_text(entry.get("closes_on"), max_length=10) or None,
+                  0 if entry.get("is_active") is False else 1,
+                  clean_text(entry.get("note"), max_length=400) or None, spec["order"])
+        if row:
+            conn.execute("""UPDATE competition_phases SET label = ?, discipline = ?, opens_on = ?,
+                                closes_on = ?, is_active = ?, note = ?, sort_order = ? WHERE id = ?""",
+                         (*values, row["id"]))
+            saved.append(row["id"])
+        else:
+            saved.append(conn.execute(
+                """INSERT INTO competition_phases (competition_id, phase, label, discipline, opens_on,
+                       closes_on, is_active, note, sort_order) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (competition_id, phase, *values)).lastrowid)
+    audit(conn, "competition.phases", "competition", competition_id, f"{len(saved)} phase(s) scheduled")
+    conn.commit()
+    return jsonify({"items": [phase_to_json(r) for r in load_phases(conn, competition_id)]}), 201
+
+
+# ---- reopening a closed form for one team -------------------------------------
+
+@app.post("/api/delegations/<int:delegation_id>/phase-requests")
+@require_auth
+def request_phase_reopen(delegation_id):
+    """A team asking the OC to let them back into a form that has closed."""
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, delegation)
+    data = body()
+    phase = clean_text(data.get("phase"), "phase", required=True, max_length=30)
+    if phase not in REGISTRATION_PHASES:
+        raise ApiError(f"Phase must be one of {', '.join(PHASE_ORDER)}")
+    reason = clean_text(data.get("reason"), "Reason", required=True, max_length=600)
+    row = conn.execute("SELECT * FROM competition_phases WHERE competition_id = ? AND phase = ?",
+                       (delegation["competition_id"], phase)).fetchone()
+    if not row:
+        raise NotFound("That form isn't part of this competition")
+    pending = conn.execute(
+        """SELECT 1 FROM phase_reopenings WHERE competition_phase_id = ? AND delegation_id = ?
+           AND status = 'requested'""", (row["id"], delegation_id)).fetchone()
+    if pending:
+        raise ApiError("You already have a request in for that form", 409)
+    cur = conn.execute(
+        """INSERT INTO phase_reopenings (competition_phase_id, delegation_id, reason, status, requested_by)
+           VALUES (?,?,?,'requested',?)""", (row["id"], delegation_id, reason, g.current_user["sub"]))
+    notify_email(conn, staff_user_ids(conn),
+                 f"{delegation['name']} asks to reopen {row['label']}",
+                 f"{delegation['name']} has asked for {row['label']} to be reopened.\n\nReason given:\n{reason}",
+                 kind="competition", exclude=g.current_user["sub"])
+    audit(conn, "phase.reopen_request", "delegation", delegation_id, f"{phase}: {reason[:80]}")
+    conn.commit()
+    return jsonify({"id": cur.lastrowid, "phase": phase, "status": "requested"}), 201
+
+
+@app.get("/api/competitions/<int:competition_id>/phase-requests")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_phase_requests(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT r.*, p.phase, p.label, d.name AS team, u.name AS requested_by_name
+           FROM phase_reopenings r
+           JOIN competition_phases p ON p.id = r.competition_phase_id
+           JOIN delegations d ON d.id = r.delegation_id
+           LEFT JOIN users u ON u.id = r.requested_by
+           WHERE p.competition_id = ? ORDER BY r.id DESC""", (competition_id,)).fetchall()
+    return jsonify({"items": [{
+        "id": r["id"], "phase": r["phase"], "label": r["label"], "team": r["team"],
+        "delegation_id": r["delegation_id"], "reason": r["reason"], "status": r["status"],
+        "until": r["until"], "decision_note": r["decision_note"],
+        "requested_by": r["requested_by_name"], "created_at": r["created_at"],
+    } for r in rows]})
+
+
+@app.post("/api/phase-requests/<int:request_id>/decide")
+@require_auth
+@require_role(*STAFF_ROLES)
+def decide_phase_request(request_id):
+    """Grant a team its way back in, with an end date, or turn it down."""
+    conn = db()
+    row = conn.execute(
+        """SELECT r.*, p.label, p.competition_id, d.name AS team, d.contact_user_id
+           FROM phase_reopenings r JOIN competition_phases p ON p.id = r.competition_phase_id
+           JOIN delegations d ON d.id = r.delegation_id WHERE r.id = ?""", (request_id,)).fetchone()
+    if not row:
+        raise NotFound("Request not found")
+    data = body()
+    decision = (data.get("decision") or "").lower()
+    if decision not in ("grant", "refuse"):
+        raise ApiError("decision must be grant or refuse")
+    until = clean_text(data.get("until"), max_length=10) or None
+    note = clean_text(data.get("note"), max_length=400) or None
+    conn.execute(
+        """UPDATE phase_reopenings SET status = ?, until = ?, decision_note = ?, decided_by = ?,
+               decided_at = datetime('now') WHERE id = ?""",
+        ("granted" if decision == "grant" else "refused", until, note, g.current_user["sub"], request_id))
+    if row["contact_user_id"]:
+        notify_email(conn, [row["contact_user_id"]],
+                     f"{row['label']} — {'reopened' if decision == 'grant' else 'not reopened'}",
+                     (f"{row['label']} has been reopened for {row['team']}"
+                      + (f" until {until}." if until else ".")
+                      if decision == "grant" else
+                      f"Your request to reopen {row['label']} was not granted.")
+                     + (f"\n\n{note}" if note else ""),
+                     kind="competition", exclude=g.current_user["sub"])
+    audit(conn, "phase.reopen_decision", "delegation", row["delegation_id"], f"{decision} {row['label']}")
+    conn.commit()
+    return jsonify({"id": request_id, "status": "granted" if decision == "grant" else "refused",
+                    "until": until})
 
 
 # ---- prices that come from the regulation -----------------------------------
@@ -6838,6 +7237,7 @@ def add_entry(delegation_id):
     row = load_delegation(conn, delegation_id)
     require_delegation_access(conn, g.current_user, row)
     competition = load_competition(conn, row["competition_id"])
+    assert_phase_open(conn, competition["id"], "final_entry", delegation_id, g.current_user)
     if not is_staff(g.current_user):
         if competition["status"] not in ("open", "draft"):
             raise ApiError("Entries for this competition are closed")
@@ -11976,6 +12376,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div class="tabs" id="tabs">
       <button data-pane="overview" class="active">Overview</button>
       <button data-pane="programme">Programme</button>
+      <button data-pane="schedule">Deadlines</button>
       <button data-pane="prices">Prices</button>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
@@ -12087,6 +12488,24 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
     </div>
 
+    <div id="pane-schedule" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Registration deadlines</h2><span class="muted" id="phase-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">A championship takes a team's registration in parts: a rough
+          headcount and a room count first, then names against events, then who is in which room, then flights.
+          Set when each part opens and closes. Leave a part off and it never blocks anyone.</p>
+        <div id="phases-list">Loading&hellip;</div>
+        <div id="phase-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title">
+        <div class="card-head"><h2>Requests to reopen</h2><span class="muted">Injury replacements, changed flights</span></div>
+        <p class="muted" style="margin-top:-6px;">Granting one puts that team — and only that team — back into a
+          form that has closed.</p>
+        <div id="phase-requests">Loading&hellip;</div>
+        <div id="request-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
     <div id="pane-prices" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Prices for this competition</h2><span class="muted" id="price-note"></span></div>
@@ -12187,6 +12606,76 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("status-select").innerHTML = Object.entries(COMP_STATUS)
         .map(([key, label]) => `<option value="${key}" ${competition.status === key ? "selected" : ""}>${label}</option>`).join("");
       $("status-box").innerHTML = `<span class="badge" style="background:var(--st-confirmed-bg);color:var(--st-confirmed-ink)">${COMP_STATUS[competition.status]}</span>`;
+    }
+
+    /* ---------- deadlines ---------- */
+    let phases = null;
+
+    function phaseBadge(item) {
+      const colours = { open: "--st-completed", closed: "--st-cancelled", upcoming: "--st-quoted",
+                        not_used: "--st-closed" };
+      const key = colours[item.state] || "--st-requested";
+      return `<span class="badge" style="background:var(${key}-bg);color:var(${key}-ink)">${esc(item.state_label)}</span>`;
+    }
+
+    function renderPhases() {
+      const known = new Map(phases.items.map((p) => [p.phase, p]));
+      const open = phases.items.filter((p) => p.state === "open").length;
+      $("phase-note").textContent = phases.items.length
+        ? `${phases.items.length} part(s) · ${open} open now` : "Nothing scheduled yet";
+      $("phases-list").innerHTML = `<table class="data"><thead><tr><th>Part of the registration</th>
+          <th>Opens</th><th>Closes</th><th>Status</th><th></th></tr></thead><tbody>` +
+        phases.available.map((spec) => {
+          const p = known.get(spec.phase) || {};
+          return `<tr>
+            <td><strong>${esc(spec.label)}</strong><div class="muted">${esc(spec.about)}</div></td>
+            <td><input type="date" id="ph-open-${spec.phase}" value="${p.opens_on || ""}" style="width:160px;" /></td>
+            <td><input type="date" id="ph-close-${spec.phase}" value="${p.closes_on || ""}" style="width:160px;" /></td>
+            <td>${p.id ? phaseBadge(p) : `<span class="muted">not used</span>`}</td>
+            <td class="num"><button class="small" onclick="savePhase('${spec.phase}')">Save</button></td>
+          </tr>`;
+        }).join("") + `</tbody></table>`;
+    }
+
+    async function savePhase(phase) {
+      await guard("phase-error", async () => {
+        await api(`/api/competitions/${competitionId}/phases/${phase}`, { method: "PUT",
+          body: JSON.stringify({ opens_on: $(`ph-open-${phase}`).value || null,
+                                 closes_on: $(`ph-close-${phase}`).value || null }) });
+        await loadPhases();
+      });
+    }
+
+    async function loadPhases() {
+      phases = await api(`/api/competitions/${competitionId}/phases`);
+      if (!phases) return;
+      renderPhases();
+      const requests = await api(`/api/competitions/${competitionId}/phase-requests`);
+      $("phase-requests").innerHTML = requests.items.length === 0
+        ? `<div class="muted">No team has asked to be let back in.</div>`
+        : `<table class="data"><thead><tr><th>Team</th><th>Form</th><th>Reason</th><th>Status</th>
+             <th></th></tr></thead><tbody>` +
+          requests.items.map((r) => `<tr>
+            <td><strong>${esc(r.team)}</strong><div class="muted">${esc(r.requested_by || "")} · ${formatDate(r.created_at)}</div></td>
+            <td>${esc(r.label)}</td>
+            <td class="muted">${esc(r.reason)}</td>
+            <td>${esc(fieldLabel(r.status))}${r.until ? `<div class="muted">until ${formatDate(r.until)}</div>` : ""}</td>
+            <td class="num">${r.status === "requested"
+              ? `<button class="small primary" onclick="decideRequest(${r.id}, 'grant')">Reopen</button>
+                 <button class="small" onclick="decideRequest(${r.id}, 'refuse')">Decline</button>` : ""}</td>
+          </tr>`).join("") + `</tbody></table>`;
+    }
+
+    async function decideRequest(id, decision) {
+      await guard("request-error", async () => {
+        let until = null;
+        if (decision === "grant") {
+          until = window.prompt("Reopen until which date? (YYYY-MM-DD, blank for no end date)", "") || null;
+        }
+        await api(`/api/phase-requests/${id}/decide`, { method: "POST",
+          body: JSON.stringify({ decision, until }) });
+        await loadPhases();
+      });
     }
 
     /* ---------- programme ---------- */
@@ -12541,8 +13030,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["overview", "programme", "prices", "accreditation", "invitations", "teams"]
+        ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "schedule") await loadPhases();
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) await loadDesignations();
         if (btn.dataset.pane === "invitations") await loadInvitations();
@@ -12708,6 +13198,24 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       <div id="submit-error" class="field-error" style="display:none"></div>
     </div>
 
+    <div class="card section-title" id="phases-card" style="display:none;">
+      <div class="card-head"><h2>What's due when</h2><span class="muted" id="team-phase-note"></span></div>
+      <div id="team-phases"></div>
+      <div class="subcard" id="reopen-box" style="display:none;">
+        <h3>Ask to be let back in</h3>
+        <p class="muted" style="margin-top:-6px;">If something has to change after a form has closed — an injury
+          replacement, a changed flight — tell the organisers why and they can reopen it for your team alone.</p>
+        <div class="grid-2">
+          <div><label for="reopen-phase">Which form</label><select id="reopen-phase"></select></div>
+          <div><label for="reopen-reason">Why</label><input id="reopen-reason" type="text"
+            placeholder="e.g. Tan Wei Ming injured, replaced by Lim Jia Hao" /></div>
+        </div>
+        <div class="actions"><button class="small primary" id="reopen-btn">Send the request</button></div>
+        <div id="reopen-error" class="field-error" style="display:none"></div>
+        <div id="reopen-ok" class="field-ok" style="display:none"></div>
+      </div>
+    </div>
+
     <div class="card section-title" id="results-card" style="display:none;">
       <div class="card-head"><h2>Our results</h2><span class="muted" id="results-note"></span></div>
       <div id="team-results"></div>
@@ -12792,6 +13300,33 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
   <script>
     const delegationId = new URLSearchParams(window.location.search).get("id");
     let user = null, delegation = null, editingPerson = null;
+
+    async function loadPhases() {
+      const comp = delegation.competition || {};
+      const data = await api(`/api/competitions/${comp.id}/phases?delegation_id=${delegation.id}`);
+      if (!data || !data.items.length) { show("phases-card", false); return; }
+      show("phases-card", true);
+      const open = data.items.filter((p) => p.state === "open" || p.reopened);
+      $("team-phase-note").textContent = open.length
+        ? `${open.length} open for you now` : "Nothing open at the moment";
+      const colours = { open: "--st-completed", closed: "--st-cancelled", upcoming: "--st-quoted",
+                        not_used: "--st-closed" };
+      $("team-phases").innerHTML = `<table class="data"><thead><tr><th>Form</th><th>Opens</th><th>Closes</th>
+          <th>Status</th></tr></thead><tbody>` +
+        data.items.map((p) => {
+          const key = colours[p.reopened ? "open" : p.state] || "--st-requested";
+          return `<tr>
+            <td><strong>${esc(p.label)}</strong><div class="muted">${esc(p.about)}</div></td>
+            <td class="muted nowrap">${p.opens_on ? formatDate(p.opens_on) : "—"}</td>
+            <td class="muted nowrap">${p.closes_on ? formatDate(p.closes_on) : "—"}</td>
+            <td><span class="badge" style="background:var(${key}-bg);color:var(${key}-ink)">${esc(p.state_label)}</span></td>
+          </tr>`;
+        }).join("") + `</tbody></table>`;
+      const closed = data.items.filter((p) => p.state === "closed" && !p.reopened);
+      show("reopen-box", closed.length > 0);
+      $("reopen-phase").innerHTML = closed.map((p) =>
+        `<option value="${esc(p.phase)}">${esc(p.label)}</option>`).join("");
+    }
 
     async function loadTeamResults() {
       const comp = delegation.competition || {};
@@ -12999,6 +13534,15 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       });
     });
 
+    $("reopen-btn").addEventListener("click", () => guard("reopen-error", async () => {
+      hideError("reopen-ok");
+      await api(`/api/delegations/${delegation.id}/phase-requests`, { method: "POST",
+        body: JSON.stringify({ phase: $("reopen-phase").value, reason: $("reopen-reason").value }) });
+      $("reopen-reason").value = "";
+      $("reopen-ok").textContent = "Sent — the organisers will let you know.";
+      show("reopen-ok", true);
+    }));
+
     $("close-person").addEventListener("click", () => show("person-card", false));
 
     $("add-member-btn").addEventListener("click", () => guard("member-error", async () => {
@@ -13049,7 +13593,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
-      loadTeamResults();
+      loadTeamResults(); loadPhases();
       const options = (delegation.designations || []).map((d) =>
         `<option value="${d.code}">${esc(d.code)} — ${esc(d.name)}</option>`).join("");
       if (!$("m-designation").options.length) $("m-designation").innerHTML = options;
@@ -15358,6 +15902,57 @@ def run_selftest():
         response = client.get(f"/api/receipts/{receipt_code}")
         check("that receipt checks out in public, like any other",
               response.status_code == 200 and response.get_json()["valid"], response.get_json())
+
+        # --- registration deadlines ------------------------------------------------------
+        status, sched = call("POST", f"/api/competitions/{comp_id}/phases/schedule", admin_token, {
+            "phases": [{"phase": "entry_numbers", "closes_on": "2026-04-16"},
+                       {"phase": "accommodation", "closes_on": "2026-04-16"},
+                       {"phase": "final_entry", "opens_on": "2026-04-17", "closes_on": "2026-05-21"},
+                       {"phase": "rooming", "opens_on": "2026-04-17", "closes_on": "2026-05-28"},
+                       {"phase": "travel", "closes_on": "2026-06-04"}]})
+        check("the whole registration schedule goes in at once",
+              status == 201 and len(sched["items"]) == 5, sched.get("items"))
+        status, data = call("PUT", f"/api/competitions/{comp_id}/phases/final_entry", admin_token,
+                            {"opens_on": "2026-04-10", "closes_on": "2026-05-21"})
+        check("names can't be due before the numbers are in",
+              status == 400 and "Entry by Numbers" in data.get("error", ""), data)
+        status, data = call("PUT", f"/api/competitions/{comp_id}/phases/travel", admin_token,
+                            {"closes_on": "2027-03-09"})
+        check("and travel has to close a fortnight before the meet", status == 400
+              and "14 days" in data.get("error", ""), data)
+
+        status, _ = call("PUT", f"/api/competitions/{comp_id}/phases/final_entry", admin_token,
+                         {"opens_on": "2020-01-01", "closes_on": "2020-02-01"})
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": codes["SW-200BA-M"]["id"]})
+        check("a team can't enter once final entry has closed",
+              status == 403 and "closed" in data.get("error", ""), data)
+        status, entered_anyway = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                      {"participant_id": swimmer["id"],
+                                       "competition_event_id": codes["SW-200BA-M"]["id"]})
+        check("but the organisers are never locked out of their own meet", status == 201, entered_anyway)
+        call("DELETE", f"/api/entries/{entered_anyway['id']}", staff_token)
+
+        status, asked = call("POST", f"/api/delegations/{delegation_id}/phase-requests", biz_admin_token,
+                             {"phase": "final_entry", "reason": "Jonas Lee injured, replaced by Lim Jia Hao"})
+        check("so the team asks to be let back in", status == 201 and asked["status"] == "requested", asked)
+        status, _ = call("POST", f"/api/delegations/{delegation_id}/phase-requests", biz_admin_token,
+                         {"phase": "final_entry", "reason": "again"})
+        check("and can't spam the same request", status == 409, status)
+        status, queue = call("GET", f"/api/competitions/{comp_id}/phase-requests", staff_token)
+        check("the request reaches the organisers with its reason",
+              status == 200 and queue["items"][0]["reason"].startswith("Jonas Lee injured"), queue["items"][:1])
+        status, granted = call("POST", f"/api/phase-requests/{asked['id']}/decide", staff_token,
+                               {"decision": "grant", "until": "2030-01-01"})
+        check("granting it reopens that form for that team", granted["status"] == "granted", granted)
+        status, now_allowed = call("POST", f"/api/delegations/{delegation_id}/entries", biz_admin_token,
+                                   {"participant_id": swimmer["id"],
+                                    "competition_event_id": codes["SW-200BA-M"]["id"]})
+        check("and they can enter again", status == 201, now_allowed)
+        status, phases_seen = call("GET", f"/api/competitions/{comp_id}/phases?delegation_id={delegation_id}",
+                                   biz_admin_token)
+        final = [p for p in phases_seen["items"] if p["phase"] == "final_entry"][0]
+        check("their own view says so", final["reopened"] and final["state_label"] == "Reopened for you", final)
 
         # --- accreditation cards -----------------------------------------------------
         status, cards = call("POST", f"/api/competitions/{comp_id}/accreditations", staff_token,

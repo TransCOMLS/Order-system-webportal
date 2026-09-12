@@ -86,6 +86,19 @@ separately and carries what a sanctioned event needs:
   Relay for the two older groups only, both genders. Apply it, then edit.
   The standard World Aquatics programme for any of the six disciplines is
   still one click away.
+- **Registration comes in parts, each with its own window.** A championship
+  asks for a rough headcount and a room count first, then names against events,
+  then who sleeps in which room, then flights — intent, entry by numbers,
+  accommodation, final entry, team list, rooming, travel. Each part opens and
+  closes on its own dates, the ordering the regulations imply is enforced
+  (names can't be due before the numbers are in; rooming can't run before the
+  rooms are booked; travel has to close a fortnight out), and a part left
+  unscheduled never blocks anyone. Teams see what is open, what has shut, and
+  what is still to come.
+- **A closed form can be reopened for one team.** Injuries and changed flights
+  don't wait for deadlines: the team sends the reason, the OC grants or
+  declines, and a grant puts that team — and only that team — back in, with an
+  optional end date. The organisers are never locked out of their own meet.
 - **Each federation gets its own reference code.** Issuing it emails the team
   a link that opens their own registration; the code works once.
 - **Teams register themselves.** Athletes and officials by accreditation
@@ -371,7 +384,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 418 checks: signup for both account types (and that signup
+database and runs 429 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
