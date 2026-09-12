@@ -1,0 +1,168 @@
+# Changelog
+
+How this portal grew, from the single file that was uploaded to what is here
+now. Newest first. Every entry is one commit on
+`claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
+(`python3 order_portal.py --selftest`) at that point.
+
+The file started at **1,230 lines** and is now **19,094**. The dependency list
+has not changed: Flask and PyJWT.
+
+---
+
+## Where it started — 1,230 lines, no tests
+
+The uploaded `order_portal.py` was a working single-file Flask + SQLite portal:
+customers could raise an order, staff could see a queue and move it through a
+status machine, with JWT login, PBKDF2 password hashing and a small HTML
+frontend served as inlined strings. Orders were one service each, prices were
+typed in by hand, and there was no test suite.
+
+Everything below keeps that shape — one file, no build step, stdlib plus Flask
+and PyJWT — because that is what makes it deployable.
+
+---
+
+## Competitions, in depth
+
+### Take the card design as artwork, and print it properly — 515 checks
+Staff upload the card artwork (SVG, PNG, JPEG, PDF), front and back, same file
+or separate. Vector stays vector — nothing is re-encoded. Artwork fills, fits
+or is placed by hand, with bleed for trimmed stock. Output is a print-ready PDF
+(one card per page at exact millimetre size, trim marks, photo embedded at
+original quality, barcode drawn as vectors) or a card-bureau zip (`cards.csv`
+naming each photo, the photos, the print PDF, the artwork, a README).
+*Fixed: portrait cards were coming out landscape.*
+
+### Record what actually arrived, not just what was expected — 500 checks
+Transfer advices and bank credits disagree — charges, roundings, part payments.
+A payment now keeps both figures, and `/finance.html` lists every one with the
+difference, mismatches first. Because the ledger is hash-chained, a correction
+**re-seals** it and writes who changed what, from what, to what, into the audit
+trail: a correction is an event, not an erasure.
+
+### Add the report pack, in CSV, Excel and PDF — 488 checks
+Athletes (with entries), results and medal tally (with records), financial
+(invoiced against received), accommodation and rooming. A federation gets its
+own team, staff get every team in one file. Excel and PDF are written from the
+standard library — `.xlsx` is a zip of XML, a PDF table in a built-in font
+needs no font embedding — rather than adding openpyxl and reportlab.
+
+### Stop losing half-filled forms — 473 checks
+Long forms save as they are typed and offer it back on return. A draft is
+private to one person, cleared on submit, and swept after 12 hours.
+
+### Read a passport instead of retyping it — 464 checks
+The ICAO 9303 machine-readable zone is parsed with its check digits *verified* —
+a digit out of place is reported, not accepted. Paste the two lines or upload a
+text-layer PDF and the names, number, nationality, dates and gender come back
+filled in; nothing is saved until it is accepted. No OCR engine is bundled;
+`PORTAL_OCR_CMD` takes one if you install it.
+
+### Make accreditation categories match how a championship issues them — 455 checks
+The real category list, and who may assign each. A team names its own people
+and can bring an accompanying judge where the discipline allows; the OC's
+security, volunteers, liaison, medical, technical delegates and officials,
+media and guests are the OC's alone. Every abbreviation is written out on both
+sides. Squad ceilings are optional and count the way regulations write them —
+one number athletes and officials share.
+
+### Ask the customer what they came for, and stop showing them rates — 438 checks
+Customers pick translation, training camp or competition, and see that.
+Invoices and order history stay common to every mode. Exchange rates become
+staff-only, stripped server-side so they cannot leak into a customer view.
+
+### Take registration in parts, each with its own window — 429 checks
+Intent, entry by numbers, accommodation, final entry, team list, rooming,
+travel — each with its own dates, and the ordering the regulations imply
+enforced. A closed form can be reopened for one team on request.
+
+### Build the programme as a grid, with age groups that mean something — 418 checks
+The programme becomes the table a regulation prints: events down the side, age
+group and gender across the top, ticked cell by cell or whole rows and columns
+at once. Age groups become records belonging to a discipline, carrying the
+birth years an entry is checked against. The 12th Asian Age Group
+Championships 2026 ships as a template — 12 age groups and all 118 swimming
+events, star for star from its R&R.
+
+### Record which edition of the rules a meet runs under — 397 checks
+Each competition names its rules edition, defaulting to the World Aquatics
+Competition Regulations in force 18 February 2026.
+
+### Show a team its own results — 394 checks
+An "our results" card on the team's page, and a filter on the scoreboard.
+
+### Bill each team for its competition on its own invoice — 392 checks
+A federation comes for one meet, not on monthly terms, and may not be an
+organisation here at all. One invoice per team per competition, referenced,
+dated to the meet, with its receipts beside it.
+
+### Import results from the scoring systems, with medals and records — 376 checks
+Lenex (`.lef`/`.lxf`) for swimming, masters and open water; CSV for ISS,
+DiveRecorder and hand-scored water polo. Races match onto the programme,
+swimmers onto registered athletes; unranked races get ranked, medals come from
+the deciding round, and records on file flag any swim that beats them. Hy-Tek's
+`.hy3` is not guessed at — the importer names the Meet Manager export to use.
+
+### Add accreditation cards, printable at CR100/A6, and a gate check — 336 checks
+Cards at real stock sizes with the category band, access zones, entitlements
+and a Code 128 barcode drawn as inline SVG. What a card opens is copied onto it
+at issue. `/gate.html` checks a card without signing in.
+
+### Add competitions: regulation, programme, prices, codes and team registration — 318 checks
+The whole competition side: upload the regulation, set the programme and the
+prices it fixes, issue a reference code per federation, and let teams register
+athletes, officials, photos, passports and entries against a live checklist.
+
+---
+
+## The service business
+
+### Fix a startup failure when upgrading an older database — 264 checks
+Indexes were being created before the columns they referenced.
+
+### Source each line to its own supplier — 262 checks
+Per-line vendors and costs, and a booking request that shows a supplier only
+their own lines.
+
+### Add vendor booking requests, customer itineraries and back-office exports — 256 checks
+
+### Send notifications by email, and add a day sheet for staff — 243 checks
+An outbox drained by a background worker, so a slow mail server never slows a
+page, and `/today.html` gathering everything happening across every order.
+
+### Add printable quotes, invoices and receipts, and files on an order — 225 checks
+
+### Add rosters, rooming lists, vehicle manifests and flight movements — 215 checks
+Who is on the trip, who is in which room, who is in which vehicle, and every
+arrival and departure with its flight.
+
+### Make payments verifiable — 167 checks
+A customer declaring a payment is a claim, not settlement. Staff verify against
+the bank; receipts carry a public check code; the payment ledger is
+hash-chained so a row altered after the fact is detectable.
+
+### Use the real exchange rate of the day, and keep it updated — 167 checks
+Rates fetched daily and cached, pinned onto payments and invoices at the moment
+they are issued.
+
+### Add the service price list, multi-item orders and role-gated accounts — 144 checks
+Orders become baskets priced off the published list, with the multipliers each
+service is sold in. Staff accounts can only be created by an administrator.
+
+### Fix stale assignment dropdown and mislabelled audit-trail rows
+Found by walking the pages in a browser.
+
+### Build out the order portal: quotes, payments, vendors, invoicing, messaging
+The first large increment, and the first self-test suite.
+
+---
+
+## Running the tests
+
+```
+python3 order_portal.py --selftest
+```
+
+Every increment above ends green, offline, against a throwaway database. Most
+also ended with a browser pass over every page and role.

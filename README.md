@@ -8,6 +8,9 @@ and money follows either a pay-now or bill-monthly path.
 
 **Stack:** Python + Flask + SQLite, vanilla HTML/CSS/JS frontend, no build step.
 
+[CHANGELOG.md](CHANGELOG.md) traces how this grew from the single file that
+was uploaded to what is here now.
+
 ## Run it
 
 ```bash

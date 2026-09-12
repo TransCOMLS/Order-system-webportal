@@ -15050,6 +15050,17 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       user = await requireAuth(); if (!user) return;
       if (!isStaff(user)) { window.location.href = "/competitions.html"; return; }
       renderTopbar(user, "/competitions.html");
+      // A link to a competition that isn't there should say so, not hang.
+      try {
+        await api(`/api/competitions/${competitionId}`);
+      } catch (e) {
+        showError("error", `${e.message}. It may have been removed — go back to all competitions.`);
+        document.querySelectorAll(".tabs, #pane-overview, #pane-programme, #pane-schedule, #pane-prices, "
+          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-reports")
+          .forEach((el) => { el.style.display = "none"; });
+        $("title").textContent = "Competition not found";
+        return;
+      }
       meta = await api("/api/meta/aquatics");
       const disciplineOptions = Object.entries(meta.disciplines)
         .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
