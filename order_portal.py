@@ -674,6 +674,10 @@ CREATE TABLE IF NOT EXISTS payments (
     verified_by   INTEGER REFERENCES users(id),
     verified_at   TEXT,
     verify_note   TEXT,
+    declared_amount REAL,
+    reconciled_by INTEGER REFERENCES users(id),
+    reconciled_at TEXT,
+    reconcile_note TEXT,
     receipt_no    TEXT,
     verify_code   TEXT,
     chain_hash    TEXT,
@@ -805,6 +809,10 @@ COLUMN_ADDITIONS = {
         ("fx_source", "TEXT"),
     ],
     "payments": [
+        ("declared_amount", "REAL"),
+        ("reconciled_by", "INTEGER REFERENCES users(id)"),
+        ("reconciled_at", "TEXT"),
+        ("reconcile_note", "TEXT"),
         ("recorded_by", "INTEGER REFERENCES users(id)"),
         ("reference", "TEXT"),
         ("source", "TEXT NOT NULL DEFAULT 'staff'"),
@@ -4766,6 +4774,12 @@ def payment_to_json(conn, row, user):
         "evidence": [attachment_to_json(a) for a in conn.execute(
             "SELECT * FROM attachments WHERE payment_id = ? ORDER BY id", (row["id"],))],
     }
+    # What was expected against what arrived, where finance has reconciled it.
+    declared = row["declared_amount"] if row["declared_amount"] is not None else row["amount"]
+    data["declared_amount"] = declared
+    data["difference"] = round(row["amount"] - declared, 2)
+    data["reconciled_at"] = row["reconciled_at"]
+    data["reconcile_note"] = row["reconcile_note"]
     if "recorded_by_name" in row.keys():
         data["recorded_by_name"] = row["recorded_by_name"]
     if "verified_by_name" in row.keys():
@@ -5025,6 +5039,169 @@ def verify_payment(payment_id):
     conn.commit()
     return jsonify(payment_to_json(conn, conn.execute(
         "SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone(), user))
+
+
+# ---- reconciling what actually arrived ----------------------------------------
+#
+# The figure on a transfer advice and the figure that lands in the account are
+# often not the same: correspondent bank charges, a rounding, a partial payment
+# against an invoice. Finance needs to record the real number without anyone
+# pretending the first one was never there.
+#
+# So a payment keeps both. The declared amount is what was claimed, the amount
+# is what arrived, and the difference is shown rather than buried. Because the
+# ledger is hash-chained, correcting a sealed payment re-seals it and everything
+# after it, and says in the audit trail exactly who changed what from what to
+# what — a correction is an event, not an erasure.
+
+def reseal_from(conn, payment_id):
+    """Re-chain this payment and every one after it."""
+    previous = conn.execute(
+        "SELECT chain_hash FROM payments WHERE id < ? AND chain_hash IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (payment_id,)).fetchone()
+    running = previous["chain_hash"] if previous else ""
+    rows = conn.execute("SELECT * FROM payments WHERE id >= ? AND chain_hash IS NOT NULL ORDER BY id",
+                        (payment_id,)).fetchall()
+    for row in rows:
+        running = chain_hash(running, row)
+        conn.execute("UPDATE payments SET chain_hash = ? WHERE id = ?", (running, row["id"]))
+    return len(rows)
+
+
+@app.post("/api/payments/<int:payment_id>/reconcile")
+@require_auth
+@require_role(*STAFF_ROLES)
+def reconcile_payment(payment_id):
+    """Record what really arrived against what was expected.
+
+    Takes the amount actually credited, and optionally the local-currency figure
+    and a bank reference. The original figure is kept as the declared amount, so
+    the difference stays visible on the order, the invoice and the financial
+    report.
+    """
+    conn = db()
+    payment = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    if not payment:
+        raise NotFound("Payment not found")
+    if payment["status"] == "refunded":
+        raise ApiError("A refunded payment can't be reconciled — record a new payment instead")
+    data = body()
+    actual = parse_money(data.get("amount"), "amount")
+    if actual is None:
+        raise ApiError("Say how much actually arrived")
+    note = clean_text(data.get("note"), max_length=500)
+    reference = clean_text(data.get("reference"), max_length=120)
+    local_amount = data.get("local_amount")
+
+    was = payment["amount"]
+    declared = payment["declared_amount"] if payment["declared_amount"] is not None else was
+    fields = {"amount": actual, "declared_amount": declared,
+              "reconciled_by": g.current_user["sub"],
+              "reconciled_at": utc_now().strftime("%Y-%m-%d %H:%M:%S")}
+    if note:
+        fields["reconcile_note"] = note
+    if reference:
+        fields["reference"] = reference
+    if local_amount not in (None, ""):
+        credited = round(float(local_amount), 2)
+        fields.update({"fx_amount": credited, "fx_currency": LOCAL_CURRENCY, "fx_source": "bank",
+                       "fx_as_of": date.today().isoformat(),
+                       "fx_rate": round(credited / actual, 6) if actual else None})
+    conn.execute(f"UPDATE payments SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                 [*fields.values(), payment_id])
+
+    # The chain protected the old figure; a deliberate, audited correction
+    # re-seals it rather than leaving the ledger looking tampered with.
+    resealed = reseal_from(conn, payment_id) if payment["chain_hash"] else 0
+    order = load_order(conn, payment["order_id"])
+    refresh_payment_status(conn, order["id"])
+    difference = round(actual - was, 2)
+    audit(conn, "payment.reconciled", "payment", payment_id,
+          f"{fmt_money(was, payment['currency'])} → {fmt_money(actual, payment['currency'])}"
+          f" ({'+' if difference >= 0 else ''}{difference})" + (f" — {note}" if note else ""))
+    log_event(conn, order["id"], order["status"], g.current_user["sub"],
+              f"Payment reconciled: {fmt_money(was, payment['currency'])} expected, "
+              f"{fmt_money(actual, payment['currency'])} received"
+              + (f" — {note}" if note else ""), event="note")
+    conn.commit()
+    updated = conn.execute("SELECT * FROM payments WHERE id = ?", (payment_id,)).fetchone()
+    return jsonify({**payment_to_json(conn, updated, g.current_user),
+                    "was": was, "difference": difference, "resealed": resealed})
+
+
+@app.get("/api/finance/reconciliation")
+@require_auth
+@require_role(*STAFF_ROLES)
+def reconciliation_report():
+    """What was expected against what arrived, for the people chasing it.
+
+    Anything where the two differ is listed first, because that is the work.
+    """
+    conn = db()
+    start = clean_text(request.args.get("from"), max_length=10) or "0000-01-01"
+    end = clean_text(request.args.get("to"), max_length=10) or "9999-12-31"
+    rows = conn.execute(
+        """SELECT p.*, o.currency AS order_currency, o.total_amount, o.competition_id,
+                  d.name AS team, u.name AS customer, i.reference AS invoice_reference
+           FROM payments p JOIN orders o ON o.id = p.order_id
+           LEFT JOIN delegations d ON d.id = o.delegation_id
+           LEFT JOIN users u ON u.id = o.customer_id
+           LEFT JOIN invoices i ON i.id = o.invoice_id
+           WHERE date(p.paid_at) BETWEEN date(?) AND date(?)
+           ORDER BY p.paid_at DESC, p.id DESC""", (start, end)).fetchall()
+    items, expected_total, received_total, differences = [], 0.0, 0.0, 0
+    for row in rows:
+        declared = row["declared_amount"] if row["declared_amount"] is not None else row["amount"]
+        difference = round(row["amount"] - declared, 2)
+        if difference:
+            differences += 1
+        if row["status"] == "succeeded":
+            expected_total += declared
+            received_total += row["amount"]
+        items.append({
+            "id": row["id"], "order_id": row["order_id"], "competition_id": row["competition_id"],
+            "who": row["team"] or row["customer"] or "",
+            "invoice": row["invoice_reference"], "receipt_no": row["receipt_no"],
+            "paid_at": row["paid_at"], "method": row["method"], "status": row["status"],
+            "currency": row["currency"], "declared_amount": round(declared, 2),
+            "amount": round(row["amount"], 2), "difference": difference,
+            "credited": row["fx_amount"], "credited_currency": row["fx_currency"],
+            "reconciled_at": row["reconciled_at"], "note": row["reconcile_note"],
+            "reference": row["reference"],
+        })
+    items.sort(key=lambda i: (i["difference"] == 0, i["paid_at"] or ""), reverse=False)
+    return jsonify({
+        "items": items,
+        "totals": {"expected": round(expected_total, 2), "received": round(received_total, 2),
+                   "difference": round(received_total - expected_total, 2),
+                   "with_differences": differences, "count": len(items)},
+        "ledger": verify_ledger(conn),
+    })
+
+
+@app.get("/api/finance/reconciliation.csv")
+@require_auth
+@require_role(*STAFF_ROLES)
+def reconciliation_csv():
+    conn = db()
+    rows = conn.execute(
+        """SELECT p.*, d.name AS team, u.name AS customer, i.reference AS invoice_reference
+           FROM payments p JOIN orders o ON o.id = p.order_id
+           LEFT JOIN delegations d ON d.id = o.delegation_id
+           LEFT JOIN users u ON u.id = o.customer_id
+           LEFT JOIN invoices i ON i.id = o.invoice_id
+           ORDER BY p.paid_at DESC, p.id DESC""").fetchall()
+    table = []
+    for row in rows:
+        declared = row["declared_amount"] if row["declared_amount"] is not None else row["amount"]
+        table.append([row["receipt_no"] or "", row["paid_at"] or "", row["team"] or row["customer"] or "",
+                      row["invoice_reference"] or "", row["method"], row["currency"],
+                      round(declared, 2), round(row["amount"], 2), round(row["amount"] - declared, 2),
+                      row["fx_amount"] or "", row["fx_currency"] or "", row["status"],
+                      row["reconcile_note"] or ""])
+    return csv_response(table, ["Receipt", "Date", "Who", "Invoice", "Method", "Currency", "Expected",
+                                "Received", "Difference", "Credited", "In", "Status", "Note"],
+                        "reconciliation.csv")
 
 
 @app.get("/api/attachments/<int:attachment_id>")
@@ -10860,7 +11037,7 @@ function navLinksFor(user) {
   if (isStaff(user)) {
     const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
                    ["/results.html", "Results"], ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"],
-                   ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
+                   ["/finance.html", "Finance"], ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
     if (user.role === "admin") links.push(["/accounts.html", "Accounts"]);
     return links;
   }
@@ -15872,6 +16049,136 @@ START_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+FINANCE_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Reconciliation — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+  tr.differs td { background: var(--st-on_hold-bg); }
+  .money-neg { color: var(--danger); }
+</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><div><h1>Reconciliation</h1>
+      <div class="muted">What was expected against what actually arrived. Anything that doesn't match is listed
+        first, because that's the work.</div></div>
+      <button class="small" id="download-btn">Download CSV</button></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div class="stat-grid" id="totals" style="margin-bottom:20px;"></div>
+
+    <div class="card">
+      <div class="toolbar">
+        <input id="from" type="date" /> <span class="muted">to</span> <input id="to" type="date" />
+        <button class="small" id="apply-btn">Show</button>
+        <label class="inline" for="only-diff"><input type="checkbox" id="only-diff" /> Only what doesn't match</label>
+      </div>
+      <div id="list">Loading&hellip;</div>
+    </div>
+
+    <div class="card section-title" id="fix-card" style="display:none;">
+      <div class="card-head"><h2 id="fix-title">Record what arrived</h2>
+        <button class="small" id="close-fix">Close</button></div>
+      <p class="muted" style="margin-top:-6px;">The amount on the advice stays on the record as what was
+        claimed. This is what the bank actually credited.</p>
+      <div class="grid-3">
+        <div><label for="fix-amount">Amount received</label><input id="fix-amount" type="number" step="0.01" /></div>
+        <div><label for="fix-local">Credited in <span id="local-currency">THB</span> <span class="muted">(optional)</span></label>
+          <input id="fix-local" type="number" step="0.01" /></div>
+        <div><label for="fix-reference">Bank reference</label><input id="fix-reference" type="text" /></div>
+      </div>
+      <label for="fix-note">Why it differs</label>
+      <input id="fix-note" type="text" placeholder="e.g. correspondent bank charges" />
+      <div class="actions"><button class="small primary" id="save-fix-btn">Save</button></div>
+      <div id="fix-error" class="field-error" style="display:none"></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let data = null, editing = null;
+
+    function query() {
+      const params = new URLSearchParams();
+      if ($("from").value) params.set("from", $("from").value);
+      if ($("to").value) params.set("to", $("to").value);
+      return params.toString() ? `?${params}` : "";
+    }
+
+    function render() {
+      const t = data.totals;
+      $("totals").innerHTML = `
+        <div class="stat"><div class="stat-label">Expected</div>
+          <div class="stat-value">${formatMoney(t.expected, "")}</div>
+          <div class="stat-note">${t.count} payment(s)</div></div>
+        <div class="stat"><div class="stat-label">Received</div>
+          <div class="stat-value">${formatMoney(t.received, "")}</div>
+          <div class="stat-note">confirmed only</div></div>
+        <div class="stat"><div class="stat-label">Difference</div>
+          <div class="stat-value ${t.difference < 0 ? "money-neg" : ""}">${formatMoney(t.difference, "")}</div>
+          <div class="stat-note">${t.with_differences} need${t.with_differences === 1 ? "s" : ""} attention</div></div>
+        <div class="stat"><div class="stat-label">Ledger</div>
+          <div class="stat-value">${data.ledger.intact ? "Intact" : "Broken"}</div>
+          <div class="stat-note">${data.ledger.checked} sealed payment(s)</div></div>`;
+
+      const rows = data.items.filter((i) => !$("only-diff").checked || i.difference !== 0);
+      $("list").innerHTML = rows.length === 0
+        ? `<div class="empty-state">Nothing in that period.</div>`
+        : `<table class="data"><thead><tr><th>Who</th><th>Reference</th><th>Method</th>
+             <th class="num">Expected</th><th class="num">Received</th><th class="num">Difference</th>
+             <th>Status</th><th></th></tr></thead><tbody>` +
+          rows.map((i) => `<tr class="${i.difference !== 0 ? "differs" : ""}">
+            <td><strong>${esc(i.who)}</strong>
+              <div class="muted">#${i.order_id}${i.receipt_no ? ` · ${esc(i.receipt_no)}` : ""} · ${formatDate(i.paid_at)}</div></td>
+            <td class="muted">${esc(i.invoice || i.reference || "")}
+              ${i.note ? `<div class="muted">${esc(i.note)}</div>` : ""}</td>
+            <td class="muted">${fieldLabel(i.method)}</td>
+            <td class="num">${formatMoney(i.declared_amount, i.currency)}</td>
+            <td class="num">${formatMoney(i.amount, i.currency)}
+              ${i.credited ? `<div class="muted">${formatMoney(i.credited, i.credited_currency)} credited</div>` : ""}</td>
+            <td class="num ${i.difference < 0 ? "money-neg" : ""}">${i.difference ? formatMoney(i.difference, i.currency) : "&mdash;"}</td>
+            <td>${paymentStateBadge(i.status)}${i.reconciled_at ? `<div class="muted">reconciled</div>` : ""}</td>
+            <td class="num"><button class="small" data-fix="${i.id}">Record</button></td>
+          </tr>`).join("") + `</tbody></table>`;
+
+      document.querySelectorAll("[data-fix]").forEach((btn) => btn.addEventListener("click", () => {
+        editing = data.items.find((i) => i.id === Number(btn.dataset.fix));
+        $("fix-title").textContent = `Record what arrived — ${editing.who}`;
+        $("fix-amount").value = editing.amount;
+        $("fix-local").value = editing.credited || "";
+        $("fix-reference").value = editing.reference || "";
+        $("fix-note").value = editing.note || "";
+        show("fix-card", true);
+        $("fix-amount").focus();
+      }));
+    }
+
+    async function load() {
+      data = await api(`/api/finance/reconciliation${query()}`);
+      if (!data) return;
+      render();
+    }
+
+    $("apply-btn").addEventListener("click", () => guard("error", load));
+    $("only-diff").addEventListener("change", render);
+    $("close-fix").addEventListener("click", () => show("fix-card", false));
+    $("save-fix-btn").addEventListener("click", () => guard("fix-error", async () => {
+      await api(`/api/payments/${editing.id}/reconcile`, { method: "POST", body: JSON.stringify({
+        amount: Number($("fix-amount").value),
+        local_amount: $("fix-local").value === "" ? null : Number($("fix-local").value),
+        reference: $("fix-reference").value, note: $("fix-note").value }) });
+      show("fix-card", false);
+      await load();
+    }));
+
+    (async () => {
+      const user = await requireAuth(); if (!user) return;
+      if (!isStaff(user)) { window.location.href = "/orders.html"; return; }
+      renderTopbar(user, "/finance.html");
+      downloadOnClick("download-btn", "/api/finance/reconciliation.csv", "reconciliation.csv");
+      await guard("error", load);
+    })();
+  </script>
+</body></html>'''
+
+
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -15984,6 +16291,7 @@ PAGES = {
     "/gate.html": render_page(GATE_TEMPLATE),
     "/results.html": render_page(RESULTS_TEMPLATE),
     "/start.html": render_page(START_TEMPLATE),
+    "/finance.html": render_page(FINANCE_TEMPLATE),
 }
 
 
@@ -17898,6 +18206,48 @@ def run_selftest():
         check("the frontend can read the rounds and record types",
               any(r["code"] == "FIN" for r in meta_results["rounds"])
               and any(r["code"] == "WR" for r in meta_results["record_types"]), meta_results.keys())
+
+        # --- what actually arrived, against what was expected ------------------------------
+        status, _ = call("POST", f"/api/orders/{order_id}/payments", staff_token,
+                         {"amount": 1000, "method": "bank_transfer", "reference": "SWIFT EXPECTED"})
+        check("a transfer is recorded at the figure on the advice", status == 201, status)
+        expected = [p for p in call("GET", f"/api/orders/{order_id}/payments", staff_token)[1]["items"]
+                    if p["reference"] == "SWIFT EXPECTED"][0]
+        ledger_before = call("GET", "/api/payments/ledger", admin_token)[1]
+        check("and the ledger is intact before anyone touches it", ledger_before["intact"], ledger_before)
+        status, fixed = call("POST", f"/api/payments/{expected['id']}/reconcile", staff_token,
+                             {"amount": 985.50, "note": "Correspondent bank charges",
+                              "reference": "SWIFT 88123"})
+        check("finance records what really landed",
+              status == 200 and fixed["amount"] == 985.5 and fixed["was"] == 1000
+              and fixed["difference"] == -14.5, fixed)
+        check("the figure that was claimed is kept, not overwritten",
+              fixed["declared_amount"] == 1000 and fixed["reconcile_note"] == "Correspondent bank charges",
+              {k: fixed.get(k) for k in ("declared_amount", "amount", "reconcile_note")})
+        ledger_after = call("GET", "/api/payments/ledger", admin_token)[1]
+        check("a deliberate correction re-seals the chain rather than breaking it",
+              ledger_after["intact"] and fixed["resealed"] >= 1, (ledger_after, fixed["resealed"]))
+        status, trail = call("GET", "/api/audit?entity=payment&limit=100", admin_token)
+        check("and says in the audit trail exactly what changed",
+              any(e["action"] == "payment.reconciled" and "1,000.00" in (e["detail"] or "")
+                  and "985.50" in (e["detail"] or "") for e in trail["items"]),
+              [e["detail"] for e in trail["items"][:3]])
+
+        status, sheet = call("GET", "/api/finance/reconciliation", staff_token)
+        check("the reconciliation sheet puts the differences first",
+              status == 200 and sheet["items"][0]["difference"] != 0
+              and sheet["totals"]["with_differences"] >= 1, sheet["totals"])
+        check("and totals expected against received",
+              sheet["totals"]["received"] < sheet["totals"]["expected"], sheet["totals"])
+        response = client.get("/api/finance/reconciliation.csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        check("it downloads for the bookkeeper",
+              response.status_code == 200 and "Difference" in response.get_data(as_text=True), response.status_code)
+        status, _ = call("GET", "/api/finance/reconciliation", customer_token)
+        check("customers never see it", status == 403, status)
+        status, data = call("POST", f"/api/payments/{expected['id']}/reconcile", biz_admin_token,
+                            {"amount": 1})
+        check("and can't rewrite what arrived", status == 403, status)
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)

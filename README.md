@@ -318,6 +318,15 @@ books.
   transport runs with their route, sessions starting and ending, every
   arrival and departure with flight number and time — grouped by day and
   printable.
+- **What arrived, against what was expected.** The figure on a transfer advice
+  and the figure that lands in the account are often not the same —
+  correspondent bank charges, a rounding, a part payment. `/finance.html` lists
+  every payment with both, puts the mismatches first, and lets finance record
+  the real number. The claimed figure is kept as the declared amount rather
+  than overwritten, so the difference stays visible on the order, the invoice
+  and the financial report. Because the payment ledger is hash-chained, a
+  correction **re-seals the chain** and writes who changed what, from what, to
+  what, into the audit trail: a correction is an event, not an erasure.
 - **Reports in CSV, Excel and PDF.** Four of them — athletes and officials
   (with their entries on a second sheet), results and medal tally (with the
   records), financial (invoiced against received, with every payment), and
@@ -379,7 +388,8 @@ sheet), `/document.html` (quote / invoice / receipt), `/today.html` (day
 sheet), `/competitions.html` and `/competition.html` (competition setup),
 `/join.html` and `/team.html` (a federation's own registration),
 `/cards.html` (accreditation design and printing), `/gate.html` (card check),
-`/results.html` (results, medal tally and records), `/accounts.html`
+`/results.html` (results, medal tally and records), `/finance.html`
+(reconciliation), `/start.html` (what a customer came for), `/accounts.html`
 (user accounts).
 
 ### Currency and exchange rates
@@ -458,7 +468,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 488 checks: signup for both account types (and that signup
+database and runs 500 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
