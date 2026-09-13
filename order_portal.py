@@ -2060,14 +2060,33 @@ def xlsx_bytes(sheets):
 _HELV_WIDTH = 0.55
 
 
+# The built-in PDF fonts encode Latin-1, which has no em dash, no curly quotes
+# and no ellipsis — and those are all over this portal's own wording. Map them
+# to what they mean rather than letting them come out as "?".
+_PDF_TRANSLITERATE = str.maketrans({
+    "\u2014": "-", "\u2013": "-", "\u2212": "-",          # em, en and minus dashes
+    "\u2018": "'", "\u2019": "'", "\u201a": ",",
+    "\u201c": '"', "\u201d": '"', "\u201e": '"',
+    "\u2026": "...", "\u2022": "*", "\u00b7": "-",
+    "\u00a0": " ", "\u2009": " ", "\u202f": " ",
+    "\u00d7": "x", "\u2192": "->", "\u2265": ">=", "\u2264": "<=",
+    "\u2713": "y", "\u2717": "n",
+})
+
+
+def _pdf_latin1(value):
+    text = str(value or "").translate(_PDF_TRANSLITERATE)
+    text = unicodedata.normalize("NFKD", text)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
 def _pdf_escape(text):
     return (str(text).replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)"))
 
 
 def _pdf_text(value):
     """Latin-1 is what the built-in fonts encode; anything else is transliterated."""
-    text = unicodedata.normalize("NFKD", str(value))
-    return text.encode("latin-1", "replace").decode("latin-1")
+    return _pdf_latin1(value)
 
 
 def pdf_table_bytes(title, subtitle, headers, rows, landscape=True, footer=None):
@@ -11391,7 +11410,7 @@ MM_TO_PT = 72.0 / 25.4
 
 
 def _pdf_string(value):
-    text = unicodedata.normalize("NFKD", str(value or "")).encode("latin-1", "replace").decode("latin-1")
+    text = _pdf_latin1(value)
     return text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
 
 
@@ -11556,6 +11575,352 @@ def card_pdf_bytes(cards, template, competition, both_sides=True):
         out += f"{offsets.get(number, 0):010d} 00000 n \n".encode("latin-1")
     out += (f"trailer\n<< /Size {highest} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").encode("latin-1")
     return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# Certificates
+#
+#   "Certificate of participation will be given to all swimmers."
+#   "Certificate of Recognition will be awarded to all new record holders."
+#                                — Thailand Age Group Championships 2025/2026
+#                                  and the 46th SEA Age Group 2024
+#
+# Both are printed by hand from a template with the names pasted in, which is
+# where the spelling mistakes come from. Every name is already on file with the
+# passport spelling, and so is every placing and every record — so the portal
+# lays them onto the organisers' own artwork and hands back one PDF.
+# --------------------------------------------------------------------------
+
+CERTIFICATE_KINDS = {
+    "participation": {
+        "label": "Certificate of participation",
+        "heading": "Certificate of Participation",
+        "line": "has taken part in",
+        "about": "Every accredited athlete. \"Certificate of participation will be given to all "
+                 "swimmers.\"",
+    },
+    "placing": {
+        "label": "Certificate of placing",
+        "heading": "Certificate of Achievement",
+        "line": "placed",
+        "about": "Every medallist, with the event and the placing.",
+    },
+    "record": {
+        "label": "Certificate of recognition (records)",
+        "heading": "Certificate of Recognition",
+        "line": "set a new",
+        "about": "Every new record holder. \"Certificate of Recognition will be awarded to all new "
+                 "record holders.\"",
+    },
+    "official": {
+        "label": "Certificate of appreciation (officials)",
+        "heading": "Certificate of Appreciation",
+        "line": "officiated at",
+        "about": "The appointed technical panel, with the function each of them held.",
+    },
+}
+
+# A4 landscape, which is what a certificate is printed on everywhere these
+# documents come from.
+CERTIFICATE_PAGE = (842, 595)
+
+
+def read_attachment_bytes(row):
+    """The stored bytes of an attachment, or None. Attachments live in the
+    database, so this is a read rather than a file open."""
+    if not row:
+        return None
+    content = row["content"] if "content" in row.keys() else None
+    return bytes(content) if content else None
+
+
+def format_long_date(value):
+    """2026-07-02 -> 2 July 2026. Blank stays blank."""
+    parsed = parse_date(value)
+    if not parsed:
+        return ""
+    return f"{parsed.day} {parsed.strftime('%B')} {parsed.year}"
+
+
+def _text_width(text, size, bold=False):
+    """Roughly how wide a run of Helvetica is, so a line can be centred.
+
+    Not font metrics — an average, which is all centring needs at these sizes.
+    """
+    return len(str(text)) * size * (0.58 if bold else 0.52)
+
+
+def certificate_rows(conn, competition_id, kind, delegation_id=None):
+    """Who gets one, and what it says about them."""
+    params = [competition_id]
+    team_clause = ""
+    if delegation_id:
+        team_clause = " AND d.id = ?"
+        params.append(delegation_id)
+
+    if kind == "participation":
+        rows = conn.execute(
+            f"""SELECT p.full_name, d.name AS team, d.noc_code, d.country
+                FROM participants p JOIN delegations d ON d.id = p.delegation_id
+                LEFT JOIN competition_designations g
+                  ON g.competition_id = d.competition_id AND g.code = p.designation_code
+                WHERE d.competition_id = ?{team_clause} AND g.counts_as = 'athlete'
+                ORDER BY d.name, p.full_name""", params).fetchall()
+        return [{"name": r["full_name"], "team": r["team"] or r["country"],
+                 "noc_code": r["noc_code"], "detail": None} for r in rows]
+
+    if kind == "placing":
+        rows = conn.execute(
+            f"""SELECT r.athlete_name, r.team_name, r.event_name, r.place, r.medal, r.result_time,
+                       r.score, d.name AS team, d.noc_code
+                FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
+                WHERE r.competition_id = ?{team_clause.replace('d.id', 'r.delegation_id')}
+                  AND r.medal IS NOT NULL
+                ORDER BY r.event_name, r.place""", params).fetchall()
+        return [{"name": r["athlete_name"] or r["team_name"],
+                 "team": r["team"] or r["team_name"], "noc_code": r["noc_code"],
+                 "detail": f"{MEDAL_LABELS.get(r['medal'] or '', '')} — {r['event_name']}"
+                           + (f", {short_time(r['result_time'], '')}" if r["result_time"] else ""),
+                 "ordinal": ordinal(r["place"])} for r in rows]
+
+    if kind == "record":
+        rows = conn.execute(
+            f"""SELECT r.athlete_name, r.team_name, r.event_name, r.result_time, r.score,
+                       r.record_flag, d.name AS team, d.noc_code
+                FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
+                WHERE r.competition_id = ?{team_clause.replace('d.id', 'r.delegation_id')}
+                  AND r.record_flag IS NOT NULL AND r.record_flag <> ''
+                ORDER BY r.event_name""", params).fetchall()
+        out = []
+        for r in rows:
+            kinds = [RECORD_TYPES.get(code, code) for code in (r["record_flag"] or "").split(",") if code]
+            mark = short_time(r["result_time"], "") or (f"{r['score']:.2f}" if r["score"] else "")
+            out.append({"name": r["athlete_name"] or r["team_name"],
+                        "team": r["team"] or r["team_name"], "noc_code": r["noc_code"],
+                        "detail": f"{' and '.join(kinds)} — {r['event_name']}"
+                                  + (f", {mark}" if mark else "")})
+        return out
+
+    rows = conn.execute(
+        """SELECT full_name, country, function, grade FROM competition_officials
+           WHERE competition_id = ? ORDER BY function, full_name""", (competition_id,)).fetchall()
+    return [{"name": r["full_name"], "team": r["country"], "noc_code": None,
+             "detail": OFFICIAL_FUNCTIONS.get(r["function"], r["function"])} for r in rows]
+
+
+def ordinal(number):
+    if not number:
+        return ""
+    if 10 <= int(number) % 100 <= 20:
+        return f"{int(number)}th"
+    return f"{int(number)}{ {1: 'st', 2: 'nd', 3: 'rd'}.get(int(number) % 10, 'th') }"
+
+
+def certificate_pdf_bytes(rows, kind, competition, background=None, signatories=()):
+    """One A4 landscape page per certificate, over the organisers' own artwork.
+
+    The background is embedded exactly as uploaded when it is a JPEG — nothing
+    is re-encoded — and when there is none the page is laid out plainly, which
+    still prints. Text is centred over it; the recipient's name is set from the
+    spelling already on file rather than retyped.
+    """
+    spec = CERTIFICATE_KINDS.get(kind, CERTIFICATE_KINDS["participation"])
+    page_w, page_h = CERTIFICATE_PAGE
+    objects, page_ids, images = [], [], []
+    next_id = 5
+
+    def add_object(payload):
+        nonlocal next_id
+        number = next_id
+        next_id += 1
+        objects.append((number, payload))
+        return number
+
+    background_id = None
+    if background and background[:2] == b"\xff\xd8":
+        size = _jpeg_size(background)
+        if size:
+            background_id = add_object(
+                b"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB "
+                b"/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream"
+                % (size[0], size[1], len(background), background))
+            images.append(background_id)
+
+    def centred(text, size, y, font="F1", grey=0.0):
+        width = _text_width(text, size, bold=(font == "F2"))
+        x = max(20, (page_w - width) / 2)
+        return (f"{grey:.2f} {grey:.2f} {grey:.2f} rg BT /{font} {size} Tf {x:.1f} {y:.1f} Td "
+                f"({_pdf_string(text)}) Tj ET")
+
+    for row in rows:
+        stream = []
+        if background_id:
+            stream.append(f"q {page_w} 0 0 {page_h} 0 0 cm /Im{background_id} Do Q")
+        else:
+            # A plain border, so a certificate with no artwork still looks like one.
+            stream.append("0.18 0.36 0.31 RG 3 w 24 24 794 547 re S")
+            stream.append("0.18 0.36 0.31 RG 1 w 34 34 774 527 re S")
+        y = page_h - 130
+        stream.append(centred(competition["name"], 15, y, "F2", 0.25))
+        y -= 26
+        if competition["venue"] or competition["city"]:
+            where = " · ".join(x for x in (competition["venue"], competition["city"]) if x)
+            stream.append(centred(where, 10, y, "F1", 0.45))
+            y -= 30
+        else:
+            y -= 14
+        stream.append(centred(spec["heading"], 23, y, "F2", 0.12))
+        y -= 46
+        stream.append(centred("This is to certify that", 11, y, "F1", 0.4))
+        y -= 44
+        stream.append(centred(row["name"], 29, y, "F2", 0.0))
+        y -= 22
+        if row.get("team"):
+            team = row["team"] + (f" ({row['noc_code']})" if row.get("noc_code") else "")
+            stream.append(centred(team, 11, y, "F1", 0.4))
+        y -= 34
+        if kind == "placing" and row.get("ordinal"):
+            stream.append(centred(f"{spec['line']} {row['ordinal']}", 12, y, "F1", 0.25))
+        else:
+            stream.append(centred(spec["line"], 12, y, "F1", 0.25))
+        y -= 24
+        stream.append(centred(row.get("detail") or competition["name"], 14, y, "F2", 0.12))
+        y -= 40
+        when = " – ".join(x for x in (format_long_date(competition["start_date"]),
+                                      format_long_date(competition["end_date"])) if x)
+        if when:
+            stream.append(centred(when, 10, y, "F1", 0.45))
+        # Signature rules along the bottom, one per signatory.
+        names = list(signatories) or ["Organising Committee"]
+        span = page_w / (len(names) + 1)
+        for index, who in enumerate(names, start=1):
+            cx = span * index
+            stream.append(f"0.35 0.35 0.35 RG 0.8 w {cx - 90:.1f} 96 m {cx + 90:.1f} 96 l S")
+            width = _text_width(who, 9)
+            stream.append(f"0.35 0.35 0.35 rg BT /F1 9 Tf {cx - width / 2:.1f} 80 Td "
+                          f"({_pdf_string(who)}) Tj ET")
+
+        content = "\n".join(stream).encode("latin-1", "replace")
+        content_id = add_object(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content))
+        xobjects = ("/XObject << " + " ".join(f"/Im{i} {i} 0 R" for i in images) + " >> ") if images else ""
+        resources = f"/Font << /F1 3 0 R /F2 4 0 R >> {xobjects}"
+        page_ids.append(add_object(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+             f"/Resources << {resources} >> /Contents {content_id} 0 R >>").encode("latin-1")))
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("latin-1")),
+        (3, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        (4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"),
+    ] + objects
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for number, payload in sorted(objects):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode("latin-1") + payload + b"\nendobj\n"
+    xref_at = len(out)
+    highest = max(offsets) + 1
+    out += f"xref\n0 {highest}\n".encode("latin-1") + b"0000000000 65535 f \n"
+    for number in range(1, highest):
+        out += f"{offsets.get(number, 0):010d} 00000 n \n".encode("latin-1")
+    out += (f"trailer\n<< /Size {highest} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").encode("latin-1")
+    return bytes(out)
+
+
+@app.post("/api/competitions/<int:competition_id>/certificate-artwork")
+@require_auth
+@require_role(*STAFF_ROLES)
+def upload_certificate_artwork(competition_id):
+    """The organisers' own certificate design, as a JPEG at A4 landscape.
+
+    JPEG because that is what can be embedded without re-encoding and without
+    adding a dependency; a PDF or vector design should be exported to one at
+    print resolution first, and it says so.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    # Check it before storing it, so the message says what to do rather than
+    # something generic about slips, and nothing is written then deleted.
+    upload = request.files.get("file")
+    if not upload or not upload.filename:
+        raise ApiError("No file was uploaded")
+    head = upload.stream.read(2)
+    upload.stream.seek(0)
+    if head != b"\xff\xd8":
+        raise ApiError("Certificate artwork has to be a JPEG at A4 landscape — export the design to "
+                       "one at print resolution and upload that.")
+    stored = store_attachment(conn, upload, g.current_user["sub"], kind="certificate_art")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?", (competition_id, stored["id"]))
+    conn.execute("DELETE FROM attachments WHERE competition_id = ? AND kind = 'certificate_art' AND id != ?",
+                 (competition_id, stored["id"]))
+    audit(conn, "competition.certificate_art", "competition", competition_id, stored["filename"])
+    conn.commit()
+    return jsonify(attachment_to_json(stored)), 201
+
+
+@app.get("/api/competitions/<int:competition_id>/certificates")
+@require_auth
+def preview_certificates(competition_id):
+    """Who would get one, before anything is printed."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    delegation_id = None
+    if not is_staff(g.current_user):
+        mine = [t["id"] for t in user_delegations(conn, g.current_user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        delegation_id = mine[0]
+    elif request.args.get("delegation_id"):
+        delegation_id = int(request.args["delegation_id"])
+    counts = {kind: len(certificate_rows(conn, competition_id, kind, delegation_id))
+              for kind in CERTIFICATE_KINDS}
+    artwork = conn.execute(
+        """SELECT * FROM attachments WHERE competition_id = ? AND kind = 'certificate_art'
+           ORDER BY id DESC LIMIT 1""", (competition_id,)).fetchone()
+    return jsonify({
+        "kinds": [{"kind": k, **v, "count": counts[k]} for k, v in CERTIFICATE_KINDS.items()],
+        "artwork": attachment_to_json(artwork) if artwork else None,
+        "delegation_id": delegation_id,
+    })
+
+
+@app.get("/api/competitions/<int:competition_id>/certificates/<kind>.pdf")
+@require_auth
+def certificates_pdf(competition_id, kind):
+    """The lot, as one PDF — or one team's."""
+    if kind not in CERTIFICATE_KINDS:
+        raise NotFound(f"Certificate must be one of {', '.join(CERTIFICATE_KINDS)}")
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    delegation_id = None
+    if not is_staff(g.current_user):
+        mine = [t["id"] for t in user_delegations(conn, g.current_user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        delegation_id = mine[0]
+        if kind == "official":
+            raise Forbidden("Officials' certificates are the organising committee's to issue")
+    elif request.args.get("delegation_id"):
+        delegation_id = int(request.args["delegation_id"])
+    rows = certificate_rows(conn, competition_id, kind, delegation_id)
+    if not rows:
+        raise ApiError(f"Nobody qualifies for a {CERTIFICATE_KINDS[kind]['label'].lower()} yet")
+    artwork = conn.execute(
+        """SELECT * FROM attachments WHERE competition_id = ? AND kind = 'certificate_art'
+           ORDER BY id DESC LIMIT 1""", (competition_id,)).fetchone()
+    signatories = [s.strip() for s in (request.args.get("signatories") or "").split("|") if s.strip()]
+    pdf = certificate_pdf_bytes(rows, kind, competition,
+                                background=read_attachment_bytes(artwork) if artwork else None,
+                                signatories=signatories)
+    slug = re.sub(r"[^a-z0-9]+", "-",
+                  f"{competition['short_name'] or competition['name']}-{kind}".lower()).strip("-")
+    return Response(pdf, mimetype="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="{slug}-certificates.pdf"'})
 
 
 def cards_for_print(conn, competition_id, ids=None, delegation_id=None):
@@ -17672,6 +18037,30 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="report-list"></div>
         <div id="report-error" class="field-error" style="display:none"></div>
       </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Certificates</h2>
+          <span class="muted">Printed from the names already on file</span></div>
+        <p class="muted" style="margin-top:-6px;">"Certificate of participation will be given to all
+          swimmers." "Certificate of Recognition will be awarded to all new record holders." Every name,
+          placing and record is already here with the passport spelling, so nothing is retyped. Upload
+          the design as a JPEG at A4 landscape and it becomes the background; without one the
+          certificate still prints, plainly.</p>
+        <div class="toolbar">
+          <input type="file" id="cert-art" accept="image/jpeg" />
+          <button class="small" id="cert-art-btn">Upload the design</button>
+          <span class="muted" id="cert-art-note"></span>
+        </div>
+        <div class="grid-2">
+          <div><label for="cert-sign-1">Signature line 1</label>
+            <input id="cert-sign-1" type="text" placeholder="Technical Delegate" /></div>
+          <div><label for="cert-sign-2">Signature line 2</label>
+            <input id="cert-sign-2" type="text" placeholder="President, Organising Committee" /></div>
+        </div>
+        <div id="cert-list" style="margin-top:12px;"></div>
+        <div id="cert-error" class="field-error" style="display:none"></div>
+      </div>
+
     </div>
 
     <div id="pane-teams" style="display:none;">
@@ -18210,6 +18599,37 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("judges-error", e.message); }
     }
 
+    /* ---------- certificates ---------- */
+    async function loadCertificates() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/certificates`);
+        $("cert-art-note").textContent = data.artwork
+          ? `Design on file: ${data.artwork.filename}` : "No design uploaded — plain certificates.";
+        $("cert-list").innerHTML = `<table class="data"><thead><tr>
+            <th>Certificate</th><th>Who gets one</th><th class="num">How many</th><th></th>
+          </tr></thead><tbody>` + data.kinds.map((k) => `<tr>
+            <td><strong>${esc(k.label)}</strong></td>
+            <td class="muted">${esc(k.about)}</td>
+            <td class="num">${k.count}</td>
+            <td class="num">${k.count
+              ? `<button class="small" data-cert="${k.kind}">Print</button>`
+              : `<span class="muted">nobody yet</span>`}</td>
+          </tr>`).join("") + `</tbody></table>`;
+        $("cert-list").querySelectorAll("[data-cert]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("cert-error", async () => {
+            const who = [$("cert-sign-1").value, $("cert-sign-2").value].filter(Boolean).join("|");
+            const team = $("report-team").value;
+            const query = [who ? `signatories=${encodeURIComponent(who)}` : "",
+                           team ? `delegation_id=${team}` : ""].filter(Boolean).join("&");
+            await downloadFile(
+              `/api/competitions/${competitionId}/certificates/${btn.dataset.cert}.pdf`
+                + (query ? `?${query}` : ""),
+              `certificates-${btn.dataset.cert}.pdf`);
+          }));
+        });
+      } catch (e) { showError("cert-error", e.message); }
+    }
+
     /* ---------- start lists ---------- */
     function fillSeedingSettings() {
       const sd = competition.seeding || {};
@@ -18461,7 +18881,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
          "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
-        if (btn.dataset.pane === "reports") await loadReports();
+        if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") await loadPhases();
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
@@ -18494,6 +18914,17 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("wd-settings-ok").textContent = "Saved.";
       show("wd-settings-ok", true);
       setTimeout(() => show("wd-settings-ok", false), 2500);
+    }));
+
+    $("cert-art-btn").addEventListener("click", () => guard("cert-error", async () => {
+      const file = $("cert-art").files[0];
+      if (!file) { showError("cert-error", "Pick a JPEG first."); return; }
+      const form = new FormData();
+      form.append("file", file);
+      await api(`/api/competitions/${competitionId}/certificate-artwork`,
+                { method: "POST", body: form });
+      $("cert-art").value = "";
+      await loadCertificates();
     }));
 
     $("judges-check-btn").addEventListener("click", () => guard("judges-error", loadJudges));
@@ -22969,6 +23400,86 @@ def run_selftest():
               delegate["designation_code"] == "TD"
               and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
               [(o["function"], o["designation_code"]) for o in after["items"][:4]])
+
+        # --- certificates ----------------------------------------------------------------
+        # "Certificate of participation will be given to all swimmers."
+        # "Certificate of Recognition will be awarded to all new record holders."
+        check("a number reads as an ordinal, including the teens",
+              [ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 101)]
+              == ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "101st"],
+              [ordinal(n) for n in (11, 12, 13, 21)])
+        check("and a date reads the way a certificate prints it",
+              format_long_date("2026-07-02") == "2 July 2026" and format_long_date(None) == "",
+              format_long_date("2026-07-02"))
+        check("an em dash survives into a PDF instead of coming out as a question mark",
+              _pdf_string("Gold — Men 50 m Free") == "Gold - Men 50 m Free"
+              and "…" not in _pdf_string("one…"), _pdf_string("Gold — 50 m"))
+
+        status, offered = call("GET", f"/api/competitions/{comp_id}/certificates", staff_token)
+        kinds = {k["kind"]: k for k in offered["kinds"]}
+        check("the organisers are told who qualifies before anything is printed",
+              status == 200 and set(kinds) == {"participation", "placing", "record", "official"}
+              and kinds["participation"]["count"] > 0, {k: v["count"] for k, v in kinds.items()})
+        check("and that no design is on file yet", offered["artwork"] is None, offered["artwork"])
+
+        response = client.get(f"/api/competitions/{comp_id}/certificates/participation.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("participation certificates print for every athlete",
+              response.status_code == 200 and response.data[:4] == b"%PDF"
+              and b"Certificate of Participation" in response.data, response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/certificates/placing.pdf"
+                              "?signatories=Technical%20Delegate%7CPresident",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("and the medallists' carry the placing and both signature lines",
+              response.status_code == 200 and b"Certificate of Achievement" in response.data
+              and b"Technical Delegate" in response.data and b"President" in response.data,
+              response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/certificates/record.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("record holders get a certificate of recognition",
+              response.status_code == 200 and b"Certificate of Recognition" in response.data,
+              response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/certificates/official.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("and the technical panel a certificate of appreciation",
+              response.status_code == 200 and b"Certificate of Appreciation" in response.data,
+              response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/certificates/nonsense.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("an unknown kind of certificate is refused", response.status_code == 404,
+              response.status_code)
+
+        response = client.get(f"/api/competitions/{comp_id}/certificates/participation.pdf",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("a team can print its own", response.status_code == 200, response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/certificates/official.pdf",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("but not the officials' — those are the OC's to issue",
+              response.status_code == 403, response.status_code)
+
+        response = client.post(f"/api/competitions/{comp_id}/certificate-artwork",
+                               data={"file": (io.BytesIO(b"<svg/>"), "design.svg")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("a design that isn't a JPEG is refused, and says what to upload instead",
+              response.status_code == 400
+              and "JPEG" in (response.get_json() or {}).get("error", ""), response.get_json())
+        jpeg = (b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+                b"\xff\xc0\x00\x11\x08\x02\x54\x03\x52\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+                b"\xff\xd9")
+        response = client.post(f"/api/competitions/{comp_id}/certificate-artwork",
+                               data={"file": (io.BytesIO(jpeg), "design.jpg")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("and the organisers' own design is taken as it is", response.status_code == 201,
+              response.get_json())
+        response = client.get(f"/api/competitions/{comp_id}/certificates/participation.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("after which it is the background, embedded rather than re-encoded",
+              response.status_code == 200 and b"DCTDecode" in response.data, response.status_code)
+        status, after = call("GET", f"/api/competitions/{comp_id}/certificates", staff_token)
+        check("and the design shows as on file", after["artwork"]["filename"] == "design.jpg",
+              after["artwork"])
 
         # --- the race card ---------------------------------------------------------------
         # Seeding put a name in every lane; the card is where what happened in

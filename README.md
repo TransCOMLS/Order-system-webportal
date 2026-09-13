@@ -278,6 +278,26 @@ separately and carries what a sanctioned event needs:
   receipts issued against it and the check code on each; paying the booking
   settles the invoice.
 
+### Certificates
+
+"Certificate of participation will be given to all swimmers." "Certificate of
+Recognition will be awarded to all new record holders." Both are usually
+printed from a template with the names pasted in, which is where the spelling
+mistakes come from — and every name is already on file with the passport
+spelling, as is every placing and every record.
+
+Four kinds come out of what is already there: **participation** for every
+accredited athlete, **achievement** for every medallist with the event and the
+placing, **recognition** for every new record holder with the record and the
+mark, and **appreciation** for the technical panel with the function each of
+them held. Each prints as one A4 landscape PDF, one page per certificate, for
+the whole meet or one team.
+
+Upload the organisers' own design as a JPEG at A4 landscape and it becomes the
+background, embedded exactly as supplied rather than re-encoded; with no design
+the certificate still prints, plainly, inside a ruled border. Signature lines
+are whatever is typed into them.
+
 ### Start lists
 
 Between entries closing and the first race sits the one job the portal could

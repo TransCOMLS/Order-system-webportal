@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **23,913**. The dependency list
+The file started at **1,230 lines** and is now **24,424**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,19 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Print the certificates — 682 checks
+"Certificate of participation will be given to all swimmers." "Certificate of
+Recognition will be awarded to all new record holders." Both were being typed
+into a template by hand, which is where the misspelt names come from. Four
+kinds now come straight out of what is already on file — participation,
+achievement with the placing, recognition with the record and the mark,
+appreciation with each official's function — one A4 landscape page each, for
+the whole meet or one team, over the organisers' own JPEG design or inside a
+plain ruled border when there is none.
+*Fixed along the way: em dashes, curly quotes and ellipses were coming out of
+every PDF as question marks, because the built-in fonts encode Latin-1. They
+are transliterated now.*
 
 ### Type the times straight onto the start list — 666 checks
 The other half of seeding. The start list comes back as a race card with the
