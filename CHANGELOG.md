@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **20,028**. The dependency list
+The file started at **1,230 lines** and is now **21,178**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,24 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Charge withdrawals the way the regulation charges them — 580 checks
+Free at the team managers' meeting, an administrative fee after it, a higher
+penalty for a no-show, an hour's notice to the championship referee, all of it
+waived on a medical certificate — and every one of those numbers a setting,
+because diving sends withdrawals to the technical delegate, artistic swimming
+wants two hours, the masters rules take the whole day with one event, and water
+polo charges the federation more after the draw than before it. A team is told
+what a withdrawal costs before it confirms. Pulling a whole team remembers
+exactly which entries it pulled, so taking it back restores those and no
+others. The fee list is a report.
+
+Alongside it, the other half of the same page: an event that did not draw the
+minimum number of entries is cancelled, the teams that were in it are told
+which of their events went, and their entries reopen for the grace period the
+regulation gives them — three steps that used to be three separate jobs. Where
+a championship runs the minus-one rule, an event now pays one fewer medal than
+it had starters.
 
 ### Put the technical panel on the entry list — 547 checks
 Every regulation prints the officials' table before the programme: technical

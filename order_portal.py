@@ -233,6 +233,19 @@ CREATE TABLE IF NOT EXISTS competitions (
     rules_edition     TEXT,
     team_scoring      TEXT NOT NULL DEFAULT 'medals',
     results_published INTEGER NOT NULL DEFAULT 0,
+    min_entries_per_event INTEGER,
+    cancellation_grace_days INTEGER NOT NULL DEFAULT 3,
+    minus_one_rule    INTEGER NOT NULL DEFAULT 0,
+    withdrawal_notice_hours REAL NOT NULL DEFAULT 1,
+    withdrawal_free_until TEXT,
+    withdrawal_fee    REAL NOT NULL DEFAULT 0,
+    no_show_fee       REAL NOT NULL DEFAULT 0,
+    withdrawal_scope  TEXT NOT NULL DEFAULT 'event',
+    medical_waiver    INTEGER NOT NULL DEFAULT 1,
+    team_withdrawal_fee REAL NOT NULL DEFAULT 0,
+    team_withdrawal_fee_late REAL NOT NULL DEFAULT 0,
+    withdrawals_to    TEXT NOT NULL DEFAULT 'referee',
+    draw_at           TEXT,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
@@ -262,6 +275,11 @@ CREATE TABLE IF NOT EXISTS competition_events (
     session_no     INTEGER,
     max_per_team   INTEGER,
     entry_fee      REAL NOT NULL DEFAULT 0,
+    min_entries    INTEGER,
+    session_start  TEXT,
+    cancelled      INTEGER NOT NULL DEFAULT 0,
+    cancelled_at   TEXT,
+    cancelled_reason TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     is_active      INTEGER NOT NULL DEFAULT 1
 );
@@ -458,6 +476,37 @@ CREATE TABLE IF NOT EXISTS athlete_entries (
                          CHECK (status IN ('entered','accepted','withdrawn','rejected')),
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (participant_id, competition_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS withdrawals (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id       INTEGER NOT NULL REFERENCES competitions(id),
+    delegation_id        INTEGER REFERENCES delegations(id),
+    participant_id       INTEGER REFERENCES participants(id),
+    athlete_entry_id     INTEGER REFERENCES athlete_entries(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    kind                 TEXT NOT NULL DEFAULT 'withdrawal'
+                         CHECK (kind IN ('withdrawal','no_show','team')),
+    reason               TEXT,
+    session_date         TEXT,
+    deadline_at          TEXT,
+    declared_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    declared_by          INTEGER REFERENCES users(id),
+    received_by          TEXT,
+    is_late              INTEGER NOT NULL DEFAULT 0,
+    fee                  REAL NOT NULL DEFAULT 0,
+    currency             TEXT,
+    fee_basis            TEXT,
+    waived               INTEGER NOT NULL DEFAULT 0,
+    waiver_reason        TEXT,
+    certificate_id       INTEGER REFERENCES attachments(id),
+    status               TEXT NOT NULL DEFAULT 'recorded'
+                         CHECK (status IN ('recorded','accepted','rejected')),
+    decided_by           INTEGER REFERENCES users(id),
+    decided_at           TEXT,
+    decision_note        TEXT,
+    reinstate_entries    TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS competition_results (
@@ -798,6 +847,8 @@ CREATE INDEX IF NOT EXISTS idx_invitations_code ON competition_invitations(code)
 CREATE INDEX IF NOT EXISTS idx_delegations_competition ON delegations(competition_id);
 CREATE INDEX IF NOT EXISTS idx_entries_delegation ON athlete_entries(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_entries_event ON athlete_entries(competition_event_id);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_competition ON withdrawals(competition_id);
+CREATE INDEX IF NOT EXISTS idx_withdrawals_delegation ON withdrawals(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -894,6 +945,22 @@ COLUMN_ADDITIONS = {
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
         ("rules_edition", "TEXT"),
         ("team_scoring", "TEXT NOT NULL DEFAULT 'medals'"),
+        ("min_entries_per_event", "INTEGER"),
+        ("cancellation_grace_days", "INTEGER NOT NULL DEFAULT 3"),
+        ("minus_one_rule", "INTEGER NOT NULL DEFAULT 0"),
+        ("withdrawal_notice_hours", "REAL NOT NULL DEFAULT 1"),
+        ("withdrawal_free_until", "TEXT"),
+        ("withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
+        ("no_show_fee", "REAL NOT NULL DEFAULT 0"),
+        ("withdrawal_scope", "TEXT NOT NULL DEFAULT 'event'"),
+        ("medical_waiver", "INTEGER NOT NULL DEFAULT 1"),
+        ("team_withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
+        ("team_withdrawal_fee_late", "REAL NOT NULL DEFAULT 0"),
+        ("withdrawals_to", "TEXT NOT NULL DEFAULT 'referee'"),
+        ("draw_at", "TEXT"),
+    ],
+    "withdrawals": [
+        ("reinstate_entries", "TEXT"),
     ],
     "accreditation_templates": [
         ("front_artwork_id", "INTEGER REFERENCES attachments(id)"),
@@ -921,6 +988,11 @@ COLUMN_ADDITIONS = {
         ("combined_age_min", "INTEGER"),
         ("combined_age_max", "INTEGER"),
         ("squad_size", "INTEGER"),
+        ("min_entries", "INTEGER"),
+        ("session_start", "TEXT"),
+        ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
+        ("cancelled_at", "TEXT"),
+        ("cancelled_reason", "TEXT"),
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
@@ -6138,6 +6210,7 @@ def competition_to_json(conn, row, detail=False):
             "SELECT * FROM attachments WHERE competition_id = ? AND kind = 'regulation' ORDER BY id DESC",
             (row["id"],))]
         data["readiness"] = competition_readiness(conn, row)
+        data["withdrawal_rules"] = competition_withdrawal_rules(row)
     return data
 
 
@@ -6288,6 +6361,29 @@ def update_competition(competition_id):
         fields["status"] = data["status"]
     if "currency" in data:
         fields["currency"] = (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3]
+    # Withdrawal and cancellation settings — every regulation sets these
+    # differently, so none of them is hard-coded.
+    for key in ("min_entries_per_event", "cancellation_grace_days"):
+        if key in data:
+            fields[key] = int(data[key]) if str(data[key]).strip() not in ("", "None") else None
+    for key in ("minus_one_rule", "medical_waiver"):
+        if key in data:
+            fields[key] = 1 if data[key] else 0
+    for key in ("withdrawal_notice_hours", "withdrawal_fee", "no_show_fee",
+                "team_withdrawal_fee", "team_withdrawal_fee_late"):
+        if key in data:
+            fields[key] = round(float(data[key] or 0), 2)
+    if "withdrawal_scope" in data:
+        if data["withdrawal_scope"] not in WITHDRAWAL_SCOPES:
+            raise ApiError("A withdrawal covers either one event or the whole day")
+        fields["withdrawal_scope"] = data["withdrawal_scope"]
+    if "withdrawals_to" in data:
+        if data["withdrawals_to"] not in WITHDRAWAL_RECEIVERS:
+            raise ApiError("Unknown person to present withdrawals to")
+        fields["withdrawals_to"] = data["withdrawals_to"]
+    for key in ("withdrawal_free_until", "draw_at"):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=25) or None
     if fields:
         assignments = ", ".join(f"{k} = ?" for k in fields)
         conn.execute(f"UPDATE competitions SET {assignments}, updated_at = datetime('now') WHERE id = ?",
@@ -6612,6 +6708,8 @@ def competition_event_to_json(row, entry_count=0):
     data["combined_age_rule"] = " and ".join(limits) or None
     data["relay_mode_label"] = RELAY_MODES.get(row["relay_mode"] or "", None)
     data["gender_mix_label"] = GENDER_MIXES.get(row["gender_mix"] or "", None)
+    data["cancelled"] = bool(row["cancelled"])
+    data["short_of_minimum"] = bool(row["min_entries"] and entry_count < row["min_entries"])
     return data
 
 
@@ -6760,10 +6858,10 @@ def update_competition_event(event_id):
         raise NotFound("Event not found")
     fields = {}
     for key, max_length in (("name", 120), ("age_group", 20), ("session_date", 10), ("round", 20),
-                            ("course", 8), ("stroke", 20)):
+                            ("course", 8), ("stroke", 20), ("session_start", 8)):
         if key in data:
             fields[key] = clean_text(data.get(key), key, max_length=max_length) or None
-    for key in ("session_no", "max_per_team", "distance", "relay_count"):
+    for key in ("session_no", "max_per_team", "distance", "relay_count", "min_entries"):
         if key in data:
             fields[key] = int(data[key]) if data[key] not in (None, "") else None
     if "entry_fee" in data:
@@ -8025,6 +8123,538 @@ def accredit_officials(competition_id):
     return jsonify({"created": created, "order_id": order_id}), 201
 
 
+# --------------------------------------------------------------------------
+# Withdrawals, no-shows and event cancellation
+#
+# Every regulation read so far says the same three things, and the portal had
+# none of them.
+#
+#   "Withdrawals may be done during the Team Managers' Meeting. An
+#    administrative fee of 15 USD shall be imposed for each withdrawal after
+#    the Team Managers' Meeting. Team Managers must present withdrawals to the
+#    Championship Referee no less than one (1) hour prior to the start of the
+#    championship start time of the day. A penalty fee of 30 USD shall be
+#    imposed for no shows. The administrative fee and penalty fee shall be
+#    waived if the swimmer produces a valid medical certificate."
+#                                     — 46th SEA Age Group 2024, swimming
+#
+#   "If an athlete withdraws from any event on a given day, it will be
+#    considered a withdrawal from all events on that day."
+#                                     — Thailand Masters 2025
+#
+#   "The events shall be cancelled if entries received on the closing date are
+#    below the minimum number. Participating teams that are affected by the
+#    cancellation shall be informed and given 3 days to resubmit alternate
+#    entries."                        — 46th SEA Age Group 2024
+#
+# Diving sends withdrawals to the Technical Delegate instead of the referee and
+# artistic swimming wants two hours, not one; water polo charges the federation
+# rather than the swimmer, more after the draw than before it. All of that is
+# per-competition settings on top of one mechanism.
+# --------------------------------------------------------------------------
+
+WITHDRAWAL_KINDS = {
+    "withdrawal": {
+        "label": "Withdrawal",
+        "about": "Declared before the deadline. The athlete does not swim; the entry stays on file.",
+    },
+    "no_show": {
+        "label": "No show",
+        "about": "Called to the blocks and did not appear. Charged at the higher rate.",
+    },
+    "team": {
+        "label": "Team withdrawal",
+        "about": "The whole team pulls out of the competition. Charged to the federation.",
+    },
+}
+
+# Who the withdrawal has to reach. Swimming says the referee, diving the
+# technical delegate, and water polo the competition manager.
+WITHDRAWAL_RECEIVERS = {
+    "referee": "Championship Referee",
+    "technical_delegate": "Technical Delegate",
+    "competition_manager": "Competition Manager",
+    "organising_committee": "Organising Committee",
+}
+
+WITHDRAWAL_SCOPES = {
+    "event": "One event only",
+    "day": "Every event that athlete has on the day",
+}
+
+
+def competition_withdrawal_rules(competition):
+    """The settings as one dict, with the wording each one came from."""
+    scope = competition["withdrawal_scope"] or "event"
+    receiver = competition["withdrawals_to"] or "referee"
+    return {
+        "notice_hours": float(competition["withdrawal_notice_hours"] or 0),
+        "free_until": competition["withdrawal_free_until"],
+        "withdrawal_fee": float(competition["withdrawal_fee"] or 0),
+        "no_show_fee": float(competition["no_show_fee"] or 0),
+        "team_fee": float(competition["team_withdrawal_fee"] or 0),
+        "team_fee_late": float(competition["team_withdrawal_fee_late"] or 0),
+        "draw_at": competition["draw_at"],
+        "scope": scope,
+        "scope_label": WITHDRAWAL_SCOPES.get(scope, scope),
+        "medical_waiver": bool(competition["medical_waiver"]),
+        "receiver": receiver,
+        "receiver_label": WITHDRAWAL_RECEIVERS.get(receiver, receiver),
+        "currency": competition["currency"],
+        "min_entries_per_event": competition["min_entries_per_event"],
+        "cancellation_grace_days": int(competition["cancellation_grace_days"] or 0),
+        "minus_one_rule": bool(competition["minus_one_rule"]),
+    }
+
+
+def session_starts_at(competition, event):
+    """When the day the event is on starts.
+
+    The deadline is measured from the start of the session, not from the event
+    itself: an event at four o'clock is still covered by the one-hour notice
+    before the session that began at nine.
+    """
+    if not event:
+        return None
+    day = event["session_date"] or competition["start_date"]
+    if not day:
+        return None
+    start = (event["session_start"] or "").strip() or "09:00"
+    if len(start) == 5:
+        start += ":00"
+    return f"{str(day)[:10]}T{start[:8]}"
+
+
+def withdrawal_deadline(competition, event):
+    """One hour (or whatever the regulation says) before the session starts."""
+    start = session_starts_at(competition, event)
+    hours = float(competition["withdrawal_notice_hours"] or 0)
+    if not start or hours <= 0:
+        return start
+    try:
+        moment = datetime.fromisoformat(start)
+    except ValueError:
+        return start
+    return (moment - timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+def price_withdrawal(competition, kind, declared_at, deadline_at, has_certificate):
+    """What it costs, and why — the reason is written onto the record.
+
+    Nothing is charged for a withdrawal made while withdrawals are still free
+    (at the team managers' meeting, in every regulation here). After that the
+    administrative fee applies, a no-show costs more, and a valid medical
+    certificate waives either where the competition allows it.
+    """
+    rules = competition_withdrawal_rules(competition)
+    late = False
+    if kind == "team":
+        draw = rules["draw_at"]
+        after_draw = bool(draw and declared_at >= draw)
+        fee = rules["team_fee_late"] if after_draw else rules["team_fee"]
+        basis = ("Withdrawal after the drawing ceremony" if after_draw
+                 else "Withdrawal after the closing date for entries")
+        late = after_draw
+    elif kind == "no_show":
+        fee = rules["no_show_fee"]
+        basis = "No show"
+        late = True
+    else:
+        free_until = rules["free_until"]
+        if free_until and declared_at <= free_until:
+            return {"fee": 0.0, "basis": "Declared while withdrawals were still free", "late": False,
+                    "waived": False, "waiver_reason": None, "currency": rules["currency"]}
+        fee = rules["withdrawal_fee"]
+        late = bool(deadline_at and declared_at > deadline_at)
+        basis = ("Withdrawal after the deadline" if late
+                 else "Withdrawal after the team managers' meeting")
+    waived, waiver_reason = False, None
+    if has_certificate and rules["medical_waiver"] and kind != "team":
+        waived, waiver_reason = True, "Valid medical certificate produced"
+    return {"fee": round(float(fee or 0), 2), "basis": basis, "late": late,
+            "waived": waived, "waiver_reason": waiver_reason, "currency": rules["currency"]}
+
+
+def withdrawal_to_json(row):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"],
+        "delegation_id": row["delegation_id"], "participant_id": row["participant_id"],
+        "athlete_entry_id": row["athlete_entry_id"],
+        "competition_event_id": row["competition_event_id"],
+        "kind": row["kind"], "kind_label": WITHDRAWAL_KINDS.get(row["kind"], {}).get("label", row["kind"]),
+        "reason": row["reason"], "session_date": row["session_date"],
+        "deadline_at": row["deadline_at"], "declared_at": row["declared_at"],
+        "received_by": row["received_by"],
+        "received_by_label": WITHDRAWAL_RECEIVERS.get(row["received_by"] or "", row["received_by"]),
+        "is_late": bool(row["is_late"]), "fee": row["fee"], "currency": row["currency"],
+        "fee_basis": row["fee_basis"], "waived": bool(row["waived"]),
+        "waiver_reason": row["waiver_reason"], "certificate_id": row["certificate_id"],
+        "payable": 0.0 if row["waived"] else row["fee"],
+        "status": row["status"], "decision_note": row["decision_note"], "decided_at": row["decided_at"],
+        "athlete_name": row["athlete_name"] if "athlete_name" in row.keys() else None,
+        "delegation_name": row["delegation_name"] if "delegation_name" in row.keys() else None,
+        "event_name": row["event_name"] if "event_name" in row.keys() else None,
+        "event_no": row["event_no"] if "event_no" in row.keys() else None,
+    }
+
+
+WITHDRAWAL_SELECT = """
+    SELECT w.*, p.full_name AS athlete_name, d.name AS delegation_name,
+           e.name AS event_name, e.event_no AS event_no
+      FROM withdrawals w
+      LEFT JOIN participants p ON p.id = w.participant_id
+      LEFT JOIN delegations d ON d.id = w.delegation_id
+      LEFT JOIN competition_events e ON e.id = w.competition_event_id
+"""
+
+
+def same_day_entries(conn, entry, event):
+    """Every other entry that athlete holds on the same day.
+
+    Masters rules treat a withdrawal from one event as a withdrawal from the
+    whole day, so the other entries have to come with it.
+    """
+    if not event or not event["session_date"]:
+        return []
+    return conn.execute(
+        """SELECT a.* FROM athlete_entries a JOIN competition_events ev ON ev.id = a.competition_event_id
+           WHERE a.participant_id = ? AND ev.session_date = ? AND a.id != ? AND a.status != 'withdrawn'""",
+        (entry["participant_id"], event["session_date"], entry["id"])).fetchall()
+
+
+@app.get("/api/competitions/<int:competition_id>/withdrawals")
+@require_auth
+def list_withdrawals(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    user = g.current_user
+    params = [competition_id]
+    where = "WHERE w.competition_id = ?"
+    if not is_staff(user):
+        mine = [t["id"] for t in user_delegations(conn, user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        where += f" AND w.delegation_id IN ({','.join('?' * len(mine))})"
+        params += mine
+    rows = conn.execute(WITHDRAWAL_SELECT + where + " ORDER BY w.declared_at DESC, w.id DESC",
+                        params).fetchall()
+    items = [withdrawal_to_json(r) for r in rows]
+    return jsonify({
+        "items": items,
+        "rules": competition_withdrawal_rules(competition),
+        "kinds": WITHDRAWAL_KINDS,
+        "receivers": WITHDRAWAL_RECEIVERS,
+        "charged": round(sum(i["payable"] for i in items), 2),
+        "waived": round(sum(i["fee"] for i in items if i["waived"]), 2),
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/withdrawals")
+@require_auth
+def declare_withdrawal(competition_id):
+    """Declare a withdrawal, a no-show or a team's withdrawal.
+
+    The fee is worked out from the competition's own rules and the moment it
+    was declared, and the reason is written onto the record so nobody has to
+    reconstruct it at the finance desk a week later.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    kind = (data.get("kind") or "withdrawal").strip()
+    if kind not in WITHDRAWAL_KINDS:
+        raise ApiError("Unknown kind of withdrawal")
+    if kind == "no_show" and not is_staff(g.current_user):
+        raise Forbidden("A no-show is recorded by the organisers")
+
+    entry = event = delegation = person = None
+    if kind == "team":
+        delegation = load_delegation(conn, int(data["delegation_id"]))
+        require_delegation_access(conn, g.current_user, delegation)
+        if delegation["competition_id"] != competition_id:
+            raise ApiError("That team is not at this competition")
+    else:
+        entry = conn.execute("SELECT * FROM athlete_entries WHERE id = ?",
+                             (data.get("athlete_entry_id"),)).fetchone()
+        if not entry:
+            raise ApiError("Pick the entry being withdrawn")
+        delegation = load_delegation(conn, entry["delegation_id"])
+        require_delegation_access(conn, g.current_user, delegation)
+        if delegation["competition_id"] != competition_id:
+            raise ApiError("That entry is not at this competition")
+        if entry["status"] == "withdrawn":
+            raise ApiError("That entry is already withdrawn")
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ?",
+                             (entry["competition_event_id"],)).fetchone()
+        person = conn.execute("SELECT * FROM participants WHERE id = ?",
+                              (entry["participant_id"],)).fetchone()
+
+    certificate_id = data.get("certificate_id")
+    if certificate_id:
+        attachment = conn.execute("SELECT id FROM attachments WHERE id = ?", (certificate_id,)).fetchone()
+        if not attachment:
+            raise ApiError("That medical certificate is not on file")
+    declared_at = datetime.now().isoformat(timespec="seconds")
+    deadline_at = withdrawal_deadline(competition, event)
+    priced = price_withdrawal(competition, kind, declared_at, deadline_at, bool(certificate_id))
+    receiver = competition["withdrawals_to"] or "referee"
+
+    also = same_day_entries(conn, entry, event) if (
+        entry and (competition["withdrawal_scope"] or "event") == "day") else []
+    created = []
+    for target, target_event in [(entry, event)] + [(e, None) for e in also]:
+        if target is not None:
+            conn.execute("UPDATE athlete_entries SET status = 'withdrawn' WHERE id = ?", (target["id"],))
+        cur = conn.execute(
+            """INSERT INTO withdrawals (competition_id, delegation_id, participant_id, athlete_entry_id,
+                                        competition_event_id, kind, reason, session_date, deadline_at,
+                                        declared_at, declared_by, received_by, is_late, fee, currency,
+                                        fee_basis, waived, waiver_reason, certificate_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, delegation["id"] if delegation else None,
+             target["participant_id"] if target is not None else None,
+             target["id"] if target is not None else None,
+             target["competition_event_id"] if target is not None else None,
+             kind, clean_text(data.get("reason"), max_length=300) or None,
+             (target_event or event or {})["session_date"] if (target_event or event) else None,
+             deadline_at if target is entry else None, declared_at, g.current_user["sub"], receiver,
+             1 if priced["late"] else 0,
+             # The fee is charged once, on the entry that was actually declared;
+             # the rest of the day comes with it at no extra cost.
+             priced["fee"] if target is entry else 0.0, priced["currency"],
+             priced["basis"] if target is entry else "Same day as a declared withdrawal",
+             1 if priced["waived"] else 0, priced["waiver_reason"], certificate_id))
+        created.append(cur.lastrowid)
+    if kind == "team":
+        cur = conn.execute(
+            """INSERT INTO withdrawals (competition_id, delegation_id, kind, reason, declared_at,
+                                        declared_by, received_by, is_late, fee, currency, fee_basis,
+                                        waived, waiver_reason, certificate_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, delegation["id"], kind, clean_text(data.get("reason"), max_length=300) or None,
+             declared_at, g.current_user["sub"], receiver, 1 if priced["late"] else 0, priced["fee"],
+             priced["currency"], priced["basis"], 1 if priced["waived"] else 0,
+             priced["waiver_reason"], certificate_id))
+        created.append(cur.lastrowid)
+        # Remember exactly which entries this pulled, so taking the team
+        # withdrawal back puts those — and only those — back on the start list.
+        pulled = [r["id"] for r in conn.execute(
+            "SELECT id FROM athlete_entries WHERE delegation_id = ? AND status != 'withdrawn'",
+            (delegation["id"],))]
+        conn.execute("UPDATE athlete_entries SET status = 'withdrawn' WHERE delegation_id = ?",
+                     (delegation["id"],))
+        conn.execute("UPDATE withdrawals SET reinstate_entries = ? WHERE id = ?",
+                     (json.dumps(pulled), cur.lastrowid))
+    who = person["full_name"] if person else (delegation["name"] if delegation else "")
+    audit(conn, "withdrawal.declare", "competition", competition_id,
+          f"{WITHDRAWAL_KINDS[kind]['label']}: {who}")
+    if is_staff(g.current_user) and delegation and delegation["contact_user_id"]:
+        notify(conn, [delegation["contact_user_id"]], "withdrawal",
+               f"{WITHDRAWAL_KINDS[kind]['label']} recorded for {who} at {competition['name']}.")
+    conn.commit()
+    rows = conn.execute(WITHDRAWAL_SELECT + f"WHERE w.id IN ({','.join('?' * len(created))})",
+                        created).fetchall()
+    return jsonify({"items": [withdrawal_to_json(r) for r in rows],
+                    "also_withdrawn": len(also),
+                    "pricing": priced}), 201
+
+
+@app.patch("/api/withdrawals/<int:withdrawal_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_withdrawal(withdrawal_id):
+    """Accept it, refuse it, or waive the fee on a medical certificate."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (withdrawal_id,)).fetchone()
+    if not row:
+        raise NotFound("Withdrawal not found")
+    status = data.get("status", row["status"])
+    if status not in ("recorded", "accepted", "rejected"):
+        raise ApiError("Unknown status")
+    waived = int(bool(data.get("waived", row["waived"])))
+    reason = clean_text(data.get("waiver_reason", row["waiver_reason"]), max_length=300) or None
+    if waived and not reason:
+        reason = "Waived by the organisers"
+    certificate_id = data.get("certificate_id", row["certificate_id"])
+    fee = float(data.get("fee", row["fee"]) or 0)
+    conn.execute(
+        """UPDATE withdrawals SET status = ?, waived = ?, waiver_reason = ?, certificate_id = ?,
+                                  fee = ?, decided_by = ?, decided_at = datetime('now'),
+                                  decision_note = ? WHERE id = ?""",
+        (status, waived, reason, certificate_id, round(fee, 2), g.current_user["sub"],
+         clean_text(data.get("decision_note"), max_length=300) or row["decision_note"], withdrawal_id))
+    audit(conn, "withdrawal.update", "withdrawal", withdrawal_id, status)
+    conn.commit()
+    updated = conn.execute(WITHDRAWAL_SELECT + "WHERE w.id = ?", (withdrawal_id,)).fetchone()
+    return jsonify(withdrawal_to_json(updated))
+
+
+@app.delete("/api/withdrawals/<int:withdrawal_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_withdrawal(withdrawal_id):
+    """Taken back — the entry goes back to where it was."""
+    conn = db()
+    row = conn.execute("SELECT * FROM withdrawals WHERE id = ?", (withdrawal_id,)).fetchone()
+    if not row:
+        raise NotFound("Withdrawal not found")
+    restore = [row["athlete_entry_id"]] if row["athlete_entry_id"] else []
+    if row["reinstate_entries"]:
+        try:
+            restore += [int(x) for x in json.loads(row["reinstate_entries"])]
+        except (ValueError, TypeError):
+            pass
+    for entry_id in restore:
+        conn.execute("UPDATE athlete_entries SET status = 'entered' WHERE id = ? AND status = 'withdrawn'",
+                     (entry_id,))
+    conn.execute("DELETE FROM withdrawals WHERE id = ?", (withdrawal_id,))
+    audit(conn, "withdrawal.delete", "withdrawal", withdrawal_id, row["kind"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+# ---- events that did not draw enough entries --------------------------------
+
+def event_minimum(competition, event):
+    value = event["min_entries"]
+    if value is None:
+        value = competition["min_entries_per_event"]
+    return int(value) if value else 0
+
+
+def review_event_minimums(conn, competition):
+    """Which events are below the minimum, and who is in them.
+
+    Counted on live entries only: an entry already withdrawn is not one that
+    turned up on the closing date.
+    """
+    counts = {r["competition_event_id"]: r["n"] for r in conn.execute(
+        """SELECT competition_event_id, COUNT(*) AS n FROM athlete_entries
+           WHERE status != 'withdrawn' GROUP BY competition_event_id""")}
+    rows = conn.execute(
+        "SELECT * FROM competition_events WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition["id"],)).fetchall()
+    below, safe = [], 0
+    for event in rows:
+        minimum = event_minimum(competition, event)
+        entered = counts.get(event["id"], 0)
+        if not minimum or entered >= minimum:
+            safe += 1
+            continue
+        teams = conn.execute(
+            """SELECT DISTINCT d.id, d.name, d.contact_user_id FROM athlete_entries a
+               JOIN delegations d ON d.id = a.delegation_id
+               WHERE a.competition_event_id = ? AND a.status != 'withdrawn'""",
+            (event["id"],)).fetchall()
+        below.append({
+            "event_id": event["id"], "event_no": event["event_no"], "name": event["name"],
+            "discipline": event["discipline"], "age_group": event["age_group"],
+            "entries": entered, "minimum": minimum,
+            "already_cancelled": bool(event["cancelled"]),
+            "teams": [{"id": t["id"], "name": t["name"]} for t in teams],
+        })
+    return {"below": below, "meeting_the_minimum": safe, "total": len(rows)}
+
+
+@app.get("/api/competitions/<int:competition_id>/events/review")
+@require_auth
+@require_role(*STAFF_ROLES)
+def preview_event_minimums(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    review = review_event_minimums(conn, competition)
+    review["rules"] = competition_withdrawal_rules(competition)
+    return jsonify(review)
+
+
+@app.post("/api/competitions/<int:competition_id>/events/review")
+@require_auth
+@require_role(*STAFF_ROLES)
+def cancel_events_below_minimum(competition_id):
+    """Cancel what did not fill, tell the teams, and give them the grace period.
+
+    "Participating teams that are affected by the cancellation shall be
+    informed and given 3 days to resubmit alternate entries" — so the entry
+    phase is reopened for exactly those teams, for exactly that long, and they
+    are notified. Every one of those steps is otherwise done by hand.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    review = review_event_minimums(conn, competition)
+    only = set(data.get("event_ids") or [])
+    grace_days = int(data.get("grace_days", competition["cancellation_grace_days"] or 0))
+    until = (date.today() + timedelta(days=grace_days)).isoformat() if grace_days else None
+    phase = conn.execute(
+        "SELECT * FROM competition_phases WHERE competition_id = ? AND phase = 'final_entry'",
+        (competition_id,)).fetchone()
+
+    cancelled, reopened, affected = [], 0, {}
+    for item in review["below"]:
+        if only and item["event_id"] not in only:
+            continue
+        if item["already_cancelled"]:
+            continue
+        reason = (f"{item['entries']} entr{'y' if item['entries'] == 1 else 'ies'} at closing; "
+                  f"the minimum is {item['minimum']}")
+        conn.execute(
+            """UPDATE competition_events SET cancelled = 1, is_active = 0,
+                      cancelled_at = datetime('now'), cancelled_reason = ? WHERE id = ?""",
+            (reason, item["event_id"]))
+        cancelled.append(dict(item, reason=reason))
+        for team in item["teams"]:
+            affected.setdefault(team["id"], {"name": team["name"], "events": []})
+            affected[team["id"]]["events"].append(item["name"])
+    for delegation_id, info in affected.items():
+        if phase and grace_days:
+            existing = conn.execute(
+                """SELECT id FROM phase_reopenings WHERE competition_phase_id = ? AND delegation_id = ?
+                   AND status = 'granted' AND (until IS NULL OR until >= ?)""",
+                (phase["id"], delegation_id, date.today().isoformat())).fetchone()
+            if not existing:
+                conn.execute(
+                    """INSERT INTO phase_reopenings (competition_phase_id, delegation_id, reason, status,
+                                                     until, decided_by, decided_at, decision_note)
+                       VALUES (?,?,?,'granted',?,?,datetime('now'),?)""",
+                    (phase["id"], delegation_id, "Event cancelled below the minimum entries", until,
+                     g.current_user["sub"], f"{grace_days} days to resubmit alternate entries"))
+                reopened += 1
+        team = conn.execute("SELECT contact_user_id FROM delegations WHERE id = ?",
+                            (delegation_id,)).fetchone()
+        if team and team["contact_user_id"]:
+            events = ", ".join(info["events"][:4]) + (" and others" if len(info["events"]) > 4 else "")
+            deadline = f" You have until {until} to resubmit alternate entries." if until else ""
+            notify(conn, [team["contact_user_id"]], "event_cancelled",
+                   f"{competition['name']}: {events} did not reach the minimum number of entries and "
+                   f"{'has' if len(info['events']) == 1 else 'have'} been cancelled.{deadline}")
+    audit(conn, "competition.cancel_events", "competition", competition_id,
+          f"{len(cancelled)} event(s) below the minimum")
+    conn.commit()
+    return jsonify({"cancelled": cancelled, "teams_notified": len(affected),
+                    "reopened_for": reopened, "until": until})
+
+
+@app.post("/api/competitions/<int:competition_id>/events/<int:event_id>/restore")
+@require_auth
+@require_role(*STAFF_ROLES)
+def restore_cancelled_event(event_id, competition_id):
+    """The OC and the technical delegate have the final word on a cancellation."""
+    conn = db()
+    load_competition(conn, competition_id)
+    row = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                       (event_id, competition_id)).fetchone()
+    if not row:
+        raise NotFound("Event not found")
+    conn.execute(
+        """UPDATE competition_events SET cancelled = 0, is_active = 1, cancelled_at = NULL,
+                  cancelled_reason = NULL WHERE id = ?""", (event_id,))
+    audit(conn, "competition.restore_event", "event", event_id, row["name"])
+    conn.commit()
+    return jsonify({"restored": True, "id": event_id})
+
+
 # ---- prices that come from the regulation -----------------------------------
 
 @app.get("/api/competitions/<int:competition_id>/rates")
@@ -8506,6 +9136,7 @@ def delegation_to_json(conn, row, detail=False):
                            "end_date": competition["end_date"], "entry_deadline": competition["entry_deadline"],
                            "currency": competition["currency"],
                            "rules_edition": competition["rules_edition"],
+                           "withdrawal_rules": competition_withdrawal_rules(competition),
                            "results_published": bool(competition["results_published"])} if competition else None
     counts = conn.execute(
         """SELECT COUNT(*) AS people,
@@ -10615,9 +11246,25 @@ def fill_missing_places(conn, competition_id, import_id):
             conn.execute("UPDATE competition_results SET place = ? WHERE id = ?", (place, member["id"]))
 
 
+def medals_available(starters, minus_one):
+    """How many medals this event pays out.
+
+    "For event with 3 entries, the event will proceed with a minus one rule for
+    the award of medals" — 46th SEA Age Group 2024. Read the usual way: one
+    fewer medal than there were starters, never more than three. Off by
+    default, because most championships award all three regardless.
+    """
+    if not minus_one:
+        return 3
+    return max(0, min(3, starters - 1))
+
+
 def recompute_medals(conn, competition_id):
     """Medals come from the deciding round of each event — the final if there
     was one, otherwise whatever round decided it."""
+    competition = conn.execute("SELECT minus_one_rule FROM competitions WHERE id = ?",
+                               (competition_id,)).fetchone()
+    minus_one = bool(competition and competition["minus_one_rule"])
     rows = conn.execute(
         "SELECT * FROM competition_results WHERE competition_id = ?", (competition_id,)).fetchall()
     conn.execute("UPDATE competition_results SET medal = NULL WHERE competition_id = ? AND place IS NOT NULL",
@@ -10631,11 +11278,12 @@ def recompute_medals(conn, competition_id):
         deciding = next((r for r in DECIDING_ROUNDS if r in rounds), None)
         if not deciding:
             continue
-        for member in members:
-            if member["round"] != deciding or member["status"] not in RANKED_STATUSES \
-                    or member["component"]:
-                continue                      # a routine is part of an event, not the event
-            medal = MEDAL_BY_PLACE.get(member["place"] or 0)
+        contenders = [m for m in members if m["round"] == deciding
+                      and m["status"] in RANKED_STATUSES and not m["component"]]
+        available = medals_available(len(contenders), minus_one)
+        for member in contenders:            # a routine is part of an event, not the event
+            place = member["place"] or 0
+            medal = MEDAL_BY_PLACE.get(place) if place <= available else None
             if medal:
                 conn.execute("UPDATE competition_results SET medal = ? WHERE id = ?", (medal, member["id"]))
 
@@ -11223,6 +11871,8 @@ REPORT_KINDS = {
                   "about": "What was invoiced, what has been received, and what is outstanding."},
     "accommodation": {"label": "Accommodation & rooming", "scope": "own",
                       "about": "Rooms booked and who is in each of them."},
+    "withdrawals": {"label": "Withdrawals & fees", "scope": "own",
+                    "about": "Every withdrawal and no-show, what it cost, and what was waived."},
 }
 REPORT_FORMATS = ["csv", "xlsx", "pdf"]
 
@@ -11290,7 +11940,8 @@ def competition_report(competition_id, kind):
     slug = re.sub(r"[^a-z0-9]+", "-", f"{competition['short_name'] or competition['name']}-{kind}".lower()).strip("-")
 
     builder = {"athletes": _athlete_report, "results": _results_report,
-               "financial": _financial_report, "accommodation": _accommodation_report}[kind]
+               "financial": _financial_report, "accommodation": _accommodation_report,
+               "withdrawals": _withdrawal_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -11329,6 +11980,58 @@ def _athlete_report(conn, competition, delegation_ids):
                [[e["team"], e["full_name"], e["code"], e["event"], e["entry_time"] or "", e["status"]]
                 for e in entries])]
     return "Athletes & officials", headers, table, sheets
+
+
+def _withdrawal_report(conn, competition, delegation_ids):
+    """What the finance desk bills after the meet.
+
+    The administrative fees and no-show penalties are real money owed by real
+    teams, and they are settled at the desk on the last day. A team pulls its
+    own; the organisers pull everybody's.
+    """
+    clause, params = _team_clause(delegation_ids, column="w.delegation_id")
+    rows = conn.execute(
+        f"""SELECT w.*, p.full_name AS athlete_name, d.name AS team, d.noc_code,
+                   e.name AS event_name, e.event_no
+            FROM withdrawals w
+            LEFT JOIN participants p ON p.id = w.participant_id
+            LEFT JOIN delegations d ON d.id = w.delegation_id
+            LEFT JOIN competition_events e ON e.id = w.competition_event_id
+            WHERE w.competition_id = ?{clause}
+            ORDER BY d.name, w.declared_at, w.id""",
+        [competition["id"], *params]).fetchall()
+    currency = competition["currency"]
+    headers = ["Team", "NOC", "Athlete", "Event", "Kind", "Declared", "Deadline", "Late",
+               "Reason", "Basis", "Fee", "Waived", "Waived because", "Payable", "Status"]
+    table = []
+    charged = waived_total = 0.0
+    for r in rows:
+        payable = 0.0 if r["waived"] else float(r["fee"] or 0)
+        charged += payable
+        if r["waived"]:
+            waived_total += float(r["fee"] or 0)
+        table.append([
+            r["team"] or "", r["noc_code"] or "", r["athlete_name"] or "",
+            (f"{r['event_no']} " if r["event_no"] else "") + (r["event_name"] or ""),
+            WITHDRAWAL_KINDS.get(r["kind"], {}).get("label", r["kind"]),
+            (r["declared_at"] or "").replace("T", " ")[:16],
+            (r["deadline_at"] or "").replace("T", " ")[:16],
+            "yes" if r["is_late"] else "", r["reason"] or "", r["fee_basis"] or "",
+            f"{float(r['fee'] or 0):.2f}", "yes" if r["waived"] else "",
+            r["waiver_reason"] or "", f"{payable:.2f}", r["status"]])
+    summary = [["Withdrawals and no-shows", len(rows)],
+               ["Charged", f"{charged:.2f} {currency}"],
+               ["Waived on a medical certificate", f"{waived_total:.2f} {currency}"]]
+    cancelled = conn.execute(
+        """SELECT event_no, name, cancelled_reason, cancelled_at FROM competition_events
+           WHERE competition_id = ? AND cancelled = 1 ORDER BY sort_order, id""",
+        (competition["id"],)).fetchall()
+    sheets = [("Withdrawals", headers, table),
+              ("Summary", ["", ""], summary),
+              ("Cancelled events", ["No.", "Event", "Why", "When"],
+               [[c["event_no"] or "", c["name"], c["cancelled_reason"] or "",
+                 (c["cancelled_at"] or "")[:16]] for c in cancelled])]
+    return "Withdrawals & fees", headers, table, sheets
 
 
 def _results_report(conn, competition, _delegation_ids):
@@ -14975,6 +15678,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
+      <button data-pane="withdrawals">Withdrawals</button>
       <button data-pane="reports">Reports</button>
     </div>
 
@@ -15158,6 +15862,66 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="invite-ok" class="field-ok" style="display:none"></div>
       </div>
       <div class="card section-title"><div id="invitations-list"></div></div>
+    </div>
+
+    <div id="pane-withdrawals" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Withdrawal rules</h2><span class="muted">Straight out of the regulation</span></div>
+        <p class="muted" style="margin-top:-6px;">"Team Managers must present withdrawals to the Championship
+          Referee no less than one (1) hour prior to the start of the championship start time of the day. An
+          administrative fee shall be imposed for each withdrawal after the Team Managers' Meeting. A penalty
+          fee shall be imposed for no shows." Every meet writes those numbers differently, so set them here.</p>
+        <div class="grid-2">
+          <div><label for="wd-free-until">Withdrawals are free until</label>
+            <input id="wd-free-until" type="datetime-local" />
+            <div class="muted" style="font-size:12.5px;">Usually the team managers' meeting. Leave blank to
+              charge from the start.</div></div>
+          <div><label for="wd-notice">Notice required, in hours</label>
+            <input id="wd-notice" type="number" min="0" step="0.5" />
+            <div class="muted" style="font-size:12.5px;">Before the session starts. Swimming asks 1, artistic 2.</div></div>
+          <div><label for="wd-to">Presented to</label><select id="wd-to"></select></div>
+          <div><label for="wd-scope">A withdrawal covers</label><select id="wd-scope"></select></div>
+          <div><label for="wd-fee">Administrative fee</label><input id="wd-fee" type="number" min="0" step="0.01" /></div>
+          <div><label for="wd-noshow">No-show penalty</label><input id="wd-noshow" type="number" min="0" step="0.01" /></div>
+          <div><label for="wd-team-fee">Team withdrawal, after entries close</label>
+            <input id="wd-team-fee" type="number" min="0" step="0.01" /></div>
+          <div><label for="wd-team-fee-late">Team withdrawal, after the draw</label>
+            <input id="wd-team-fee-late" type="number" min="0" step="0.01" /></div>
+          <div><label for="wd-draw">Drawing ceremony</label><input id="wd-draw" type="datetime-local" /></div>
+          <div><label for="wd-min">Minimum entries per event</label>
+            <input id="wd-min" type="number" min="0" step="1" placeholder="no minimum" /></div>
+          <div><label for="wd-grace">Grace period to resubmit, in days</label>
+            <input id="wd-grace" type="number" min="0" step="1" /></div>
+        </div>
+        <div class="actions">
+          <label class="check"><input type="checkbox" id="wd-medical" /> A medical certificate waives the fee</label>
+          <label class="check"><input type="checkbox" id="wd-minus-one" /> Minus-one rule for medals</label>
+          <button class="small primary" id="wd-save-btn">Save rules</button>
+        </div>
+        <div class="muted" style="font-size:12.5px;">The minus-one rule awards one fewer medal than there were
+          starters — three swimmers, two medals — which is what the SEA Age Group regulations do.</div>
+        <div id="wd-settings-error" class="field-error" style="display:none"></div>
+        <div id="wd-settings-ok" class="field-ok" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Events short of the minimum</h2>
+          <button class="small" id="wd-review-btn">Check entries</button></div>
+        <p class="muted" style="margin-top:-6px;">"The events shall be cancelled if entries received on the
+          closing date are below the minimum number. Participating teams that are affected shall be informed
+          and given 3 days to resubmit alternate entries." Cancelling here does all three.</p>
+        <div id="wd-review"></div>
+        <div class="actions" id="wd-cancel-actions" style="display:none;">
+          <button class="small danger" id="wd-cancel-btn">Cancel these events and tell the teams</button>
+        </div>
+        <div id="wd-review-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Declared withdrawals</h2><span class="muted" id="wd-totals"></span></div>
+        <div id="wd-list"></div>
+        <div id="wd-error" class="field-error" style="display:none"></div>
+      </div>
     </div>
 
     <div id="pane-reports" style="display:none;">
@@ -15670,12 +16434,129 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       catch (e) { showError("error", e.message); }
     }
 
+    /* ---------- withdrawals ---------- */
+    let review = null;
+    const WD_RECEIVERS = { referee: "Championship Referee", technical_delegate: "Technical Delegate",
+                           competition_manager: "Competition Manager",
+                           organising_committee: "Organising Committee" };
+    const WD_SCOPES = { event: "One event only", day: "Every event that athlete has on the day" };
+    const money = (value, cur) => `${Number(value || 0).toFixed(2)} ${cur || ""}`.trim();
+
+    function fillWithdrawalSettings() {
+      const r = competition.withdrawal_rules || {};
+      $("wd-to").innerHTML = Object.entries(WD_RECEIVERS)
+        .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+      $("wd-scope").innerHTML = Object.entries(WD_SCOPES)
+        .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+      $("wd-to").value = r.receiver || "referee";
+      $("wd-scope").value = r.scope || "event";
+      $("wd-notice").value = r.notice_hours ?? 1;
+      $("wd-free-until").value = (r.free_until || "").slice(0, 16);
+      $("wd-draw").value = (r.draw_at || "").slice(0, 16);
+      $("wd-fee").value = r.withdrawal_fee ?? 0;
+      $("wd-noshow").value = r.no_show_fee ?? 0;
+      $("wd-team-fee").value = r.team_fee ?? 0;
+      $("wd-team-fee-late").value = r.team_fee_late ?? 0;
+      $("wd-min").value = r.min_entries_per_event ?? "";
+      $("wd-grace").value = r.cancellation_grace_days ?? 3;
+      $("wd-medical").checked = !!r.medical_waiver;
+      $("wd-minus-one").checked = !!r.minus_one_rule;
+    }
+
+    async function loadWithdrawals() {
+      fillWithdrawalSettings();
+      try {
+        const data = await api(`/api/competitions/${competitionId}/withdrawals`);
+        const cur = data.rules.currency || "";
+        $("wd-totals").textContent = data.items.length
+          ? `${data.items.length} declared · ${money(data.charged, cur)} charged`
+            + (data.waived ? ` · ${money(data.waived, cur)} waived` : "")
+          : "";
+        $("wd-list").innerHTML = data.items.length ? `<table class="data"><thead><tr>
+            <th>Declared</th><th>Who</th><th>Event</th><th>Kind</th><th>Reason given</th>
+            <th>Fee</th><th>Status</th><th></th>
+          </tr></thead><tbody>` + data.items.map((w) => `<tr>
+            <td>${esc((w.declared_at || "").replace("T", " ").slice(0, 16))}
+              ${w.is_late ? `<span class="badge" style="background:var(--st-blocked-bg);color:var(--st-blocked-ink)">late</span>` : ""}</td>
+            <td>${esc(w.athlete_name || w.delegation_name || "")}
+              <div class="muted">${esc(w.delegation_name || "")}</div></td>
+            <td>${esc(w.event_name || "&mdash;")}</td>
+            <td>${esc(w.kind_label)}<div class="muted">${esc(w.fee_basis || "")}</div></td>
+            <td class="muted">${esc(w.reason || "&mdash;")}</td>
+            <td>${w.waived
+              ? `<span class="muted"><s>${esc(money(w.fee, w.currency))}</s></span>
+                 <div class="muted">${esc(w.waiver_reason || "waived")}</div>`
+              : esc(money(w.fee, w.currency))}</td>
+            <td>${esc(w.status)}</td>
+            <td class="right">
+              ${w.waived ? "" : `<button class="small" data-waive="${w.id}">Waive</button>`}
+              <button class="small danger" data-undo="${w.id}">Undo</button></td>
+          </tr>`).join("") + `</tbody></table>`
+          : `<p class="muted">Nothing withdrawn yet.</p>`;
+        $("wd-list").querySelectorAll("[data-waive]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("wd-error", async () => {
+            await api(`/api/withdrawals/${btn.dataset.waive}`, { method: "PATCH",
+              body: JSON.stringify({ waived: true, waiver_reason: "Valid medical certificate produced" }) });
+            await loadWithdrawals();
+          }));
+        });
+        $("wd-list").querySelectorAll("[data-undo]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("wd-error", async () => {
+            if (!confirm("Take this withdrawal back? The entry goes back on the start list.")) return;
+            await api(`/api/withdrawals/${btn.dataset.undo}`, { method: "DELETE" });
+            await loadWithdrawals();
+          }));
+        });
+      } catch (e) { showError("wd-error", e.message); }
+    }
+
+    function renderReview() {
+      if (!review) { $("wd-review").innerHTML = ""; show("wd-cancel-actions", false); return; }
+      if (!review.below.length) {
+        $("wd-review").innerHTML = review.rules.min_entries_per_event
+          ? `<p class="field-ok">All ${review.total} events have at least
+             ${review.rules.min_entries_per_event} entr${review.rules.min_entries_per_event === 1 ? "y" : "ies"}.</p>`
+          : `<p class="muted">No minimum is set, so nothing is cancelled automatically.
+             Set one above, or put a minimum on individual events.</p>`;
+        show("wd-cancel-actions", false);
+        return;
+      }
+      // Two very different cases. An event nobody entered is a line in the
+      // programme that never happened; an event with one or two swimmers in it
+      // means somebody's team has to be told and given time to re-enter. The
+      // second is the one that needs reading, so it goes first and in full.
+      const withTeams = review.below.filter((e) => e.teams.length);
+      const empty = review.below.filter((e) => !e.teams.length);
+      const row = (e) => `<tr>
+          <td style="width:28px;"><input type="checkbox" class="wd-pick" value="${e.event_id}"
+            ${e.already_cancelled ? "disabled" : "checked"} /></td>
+          <td>${e.event_no ? `<span class="muted">${e.event_no}</span> ` : ""}${esc(e.name)}
+            ${e.already_cancelled ? `<span class="badge">cancelled</span>` : ""}</td>
+          <td>${e.entries}</td><td>${e.minimum}</td>
+          <td class="muted">${esc(e.teams.map((t) => t.name).join(", ")) || "none"}</td>
+        </tr>`;
+      const table = (rows) => `<table class="data"><thead><tr>
+          <th></th><th>Event</th><th>Entries</th><th>Minimum</th><th>Teams affected</th>
+        </tr></thead><tbody>` + rows.map(row).join("") + `</tbody></table>`;
+      $("wd-review").innerHTML =
+        `<p class="muted">${review.meeting_the_minimum} of ${review.total} events have enough entries.
+          ${withTeams.length} ${withTeams.length === 1 ? "is" : "are"} short with teams already in
+          ${withTeams.length ? "— those teams get told and given the grace period" : ""}.
+          ${empty.length ? `${empty.length} had no entries at all.` : ""}</p>`
+        + (withTeams.length ? table(withTeams) : "")
+        + (empty.length ? `<details style="margin-top:10px;"><summary class="muted">
+             ${empty.length} event(s) with no entries at all</summary>
+             <div style="margin-top:8px;">${table(empty)}</div></details>` : "");
+      show("wd-cancel-actions", review.below.some((e) => !e.already_cancelled));
+    }
+
     /* ---------- wiring ---------- */
     document.querySelectorAll("#tabs button").forEach((btn) => {
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams", "reports"]
+        ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
+         "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") await loadReports();
         if (btn.dataset.pane === "schedule") await loadPhases();
@@ -15686,8 +16567,49 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         }
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
+        if (btn.dataset.pane === "withdrawals") await loadWithdrawals();
       });
     });
+
+    $("wd-save-btn").addEventListener("click", () => guard("wd-settings-error", async () => {
+      const number = (id) => ($(id).value === "" ? null : Number($(id).value));
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        withdrawal_free_until: $("wd-free-until").value || null,
+        withdrawal_notice_hours: number("wd-notice") ?? 0,
+        withdrawals_to: $("wd-to").value, withdrawal_scope: $("wd-scope").value,
+        withdrawal_fee: number("wd-fee") ?? 0, no_show_fee: number("wd-noshow") ?? 0,
+        team_withdrawal_fee: number("wd-team-fee") ?? 0,
+        team_withdrawal_fee_late: number("wd-team-fee-late") ?? 0,
+        draw_at: $("wd-draw").value || null,
+        min_entries_per_event: number("wd-min"), cancellation_grace_days: number("wd-grace") ?? 0,
+        medical_waiver: $("wd-medical").checked, minus_one_rule: $("wd-minus-one").checked,
+      }) });
+      await loadCompetition();
+      fillWithdrawalSettings();
+      $("wd-settings-ok").textContent = "Saved.";
+      show("wd-settings-ok", true);
+      setTimeout(() => show("wd-settings-ok", false), 2500);
+    }));
+
+    $("wd-review-btn").addEventListener("click", () => guard("wd-review-error", async () => {
+      review = await api(`/api/competitions/${competitionId}/events/review`);
+      renderReview();
+    }));
+
+    $("wd-cancel-btn").addEventListener("click", () => guard("wd-review-error", async () => {
+      const picked = [...document.querySelectorAll(".wd-pick:checked")].map((el) => Number(el.value));
+      if (!picked.length) { showError("wd-review-error", "Nothing ticked."); return; }
+      if (!confirm(`Cancel ${picked.length} event(s)? Every team entered in them is told, and the entry `
+        + `phase is reopened for them.`)) return;
+      const result = await api(`/api/competitions/${competitionId}/events/review`,
+        { method: "POST", body: JSON.stringify({ event_ids: picked }) });
+      review = await api(`/api/competitions/${competitionId}/events/review`);
+      renderReview();
+      await loadEvents();
+      showError("wd-review-error", `${result.cancelled.length} event(s) cancelled, `
+        + `${result.teams_notified} team(s) told`
+        + (result.until ? `, entries reopened for them until ${result.until}.` : "."));
+    }));
 
     $("save-rules-btn").addEventListener("click", () => guard("reg-error", async () => {
       await api(`/api/competitions/${competitionId}`, { method: "PATCH",
@@ -15813,7 +16735,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) {
         showError("error", `${e.message}. It may have been removed — go back to all competitions.`);
         document.querySelectorAll(".tabs, #pane-overview, #pane-programme, #pane-schedule, #pane-prices, "
-          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-reports")
+          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-withdrawals, #pane-reports")
           .forEach((el) => { el.style.display = "none"; });
         $("title").textContent = "Competition not found";
         return;
@@ -15966,7 +16888,8 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         <div id="entry-error" class="field-error" style="display:none"></div>
       </div>
       <div class="card section-title"><div class="card-head"><h2>Entries</h2><span class="muted" id="entry-count"></span></div>
-        <div id="entries-list"></div></div>
+        <div id="entries-list"></div>
+        <div id="entries-note" class="muted" style="font-size:12.5px;margin-top:10px;"></div></div>
     </div>
 
     <div id="pane-travel" style="display:none;">
@@ -16179,8 +17102,38 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
             <td><strong>${esc(e.code)}</strong><div class="muted">${esc(e.name)}</div></td>
             <td class="muted">${esc(e.entry_time || "—")}${e.entry_course ? ` ${esc(e.entry_course)}` : ""}</td>
             <td>${esc(fieldLabel(e.status))}</td>
-            <td class="num"><button class="small danger" onclick="removeEntry(${e.id})">Remove</button></td>
+            <td class="num">${e.status === "withdrawn"
+              ? `<span class="muted">withdrawn</span>`
+              : `<button class="small" onclick="withdrawEntry(${e.id})">Withdraw</button>
+                 <button class="small danger" onclick="removeEntry(${e.id})">Remove</button>`}</td>
           </tr>`).join("") + `</tbody></table>`;
+      const rules = delegation.competition.withdrawal_rules;
+      $("entries-note").innerHTML = rules && (rules.withdrawal_fee || rules.no_show_fee)
+        ? `Withdrawals go to the ${esc(rules.receiver_label)}
+           ${rules.notice_hours ? `no less than ${rules.notice_hours} hour(s) before the session starts` : ""}.
+           After that ${rules.withdrawal_fee
+             ? `an administrative fee of ${rules.withdrawal_fee} ${esc(rules.currency)} applies` : "a fee applies"}${rules.no_show_fee
+             ? `, and a no-show costs ${rules.no_show_fee} ${esc(rules.currency)}` : ""}.
+           ${rules.medical_waiver ? "A valid medical certificate waives it." : ""}
+           ${rules.scope === "day" ? "<strong>Withdrawing from one event withdraws that athlete from every "
+             + "event on the same day.</strong>" : ""}`
+        : "";
+    }
+
+    async function withdrawEntry(id) {
+      const reason = prompt("Withdrawing. Why? (the organisers see this)");
+      if (reason === null) return;
+      await guard("entry-error", async () => {
+        const result = await api(`/api/competitions/${delegation.competition.id}/withdrawals`,
+          { method: "POST", body: JSON.stringify({ athlete_entry_id: id, reason }) });
+        await load();
+        const fee = result.pricing.waived ? 0 : result.pricing.fee;
+        const extra = result.also_withdrawn
+          ? ` ${result.also_withdrawn} other entr${result.also_withdrawn === 1 ? "y" : "ies"} on the same day `
+            + `came with it.` : "";
+        alert(`${result.pricing.basis}.` + (fee
+          ? ` A fee of ${fee} ${result.pricing.currency} applies.` : " No fee.") + extra);
+      });
     }
 
     function renderTravel() {
@@ -16245,6 +17198,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       await api(`/api/entries/${id}`, { method: "DELETE" });
       await load();
     }
+    window.withdrawEntry = withdrawEntry;
 
     /* ---------- wiring ---------- */
     document.querySelectorAll("#tabs button").forEach((btn) => {
@@ -19709,6 +20663,202 @@ def run_selftest():
               and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
               [(o["function"], o["designation_code"]) for o in after["items"][:4]])
 
+        # --- withdrawals, no-shows and events that did not fill --------------------------
+        # The numbers are the 46th SEA Age Group's own: 15 USD after the team
+        # managers' meeting, 30 USD for a no-show, an hour's notice to the
+        # referee, waived on a medical certificate.
+        yesterday = (date.today() - timedelta(days=1)).isoformat() + "T11:00:00"
+        status, wd_rules = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                                {"withdrawal_free_until": yesterday, "withdrawal_notice_hours": 1,
+                                 "withdrawal_fee": 15, "no_show_fee": 30, "withdrawals_to": "referee",
+                                 "withdrawal_scope": "event", "medical_waiver": True,
+                                 "team_withdrawal_fee": 300, "team_withdrawal_fee_late": 700,
+                                 "min_entries_per_event": 2, "cancellation_grace_days": 3})
+        check("the withdrawal rules are set from the regulation, not hard-coded",
+              status == 200 and wd_rules["withdrawal_rules"]["withdrawal_fee"] == 15
+              and wd_rules["withdrawal_rules"]["receiver_label"] == "Championship Referee"
+              and wd_rules["withdrawal_rules"]["no_show_fee"] == 30,
+              wd_rules.get("withdrawal_rules"))
+        status, data = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                            {"withdrawals_to": "the tea lady"})
+        check("and only somebody the regulation names can receive them", status == 400, data)
+
+        # Two events on the same day, so the "whole day" rule has something to bite on.
+        for code in ("SW-200FR-M", "SW-400FR-M"):
+            call("PATCH", f"/api/competition-events/{codes[code]['id']}", admin_token,
+                 {"session_date": "2026-07-04", "session_start": "09:00"})
+        status, wd_entry_a = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                  {"participant_id": swimmer["id"],
+                                   "competition_event_id": codes["SW-200FR-M"]["id"], "entry_time": "2:05.11"})
+        status, wd_entry_b = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                  {"participant_id": swimmer["id"],
+                                   "competition_event_id": codes["SW-400FR-M"]["id"], "entry_time": "4:30.00"})
+        entry_a = wd_entry_a["id"]
+        entry_b = wd_entry_b["id"]
+
+        status, pulled = call("POST", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token,
+                              {"athlete_entry_id": entry_a, "reason": "Shoulder"})
+        check("a team withdraws its own swimmer, and is told what it costs",
+              status == 201 and pulled["pricing"]["fee"] == 15
+              and pulled["pricing"]["basis"] == "Withdrawal after the deadline", pulled.get("pricing"))
+        check("the deadline is an hour before the session, not before the race",
+              pulled["items"][0]["deadline_at"].startswith("2026-07-04T08:00"),
+              pulled["items"][0]["deadline_at"])
+        check("and declaring it after that is marked late",
+              pulled["items"][0]["is_late"] is True, pulled["items"][0])
+        status, team_now = call("GET", f"/api/delegations/{delegation_id}", biz_admin_token)
+        swum = [p for p in team_now["roster"] if p["id"] == swimmer["id"]][0]
+        check("the entry comes off the start list", 
+              [e["status"] for e in swum["entries"] if e["id"] == entry_a] == ["withdrawn"],
+              [(e["id"], e["status"]) for e in swum["entries"]])
+        check("but the other event on the day is untouched while the rule says one event",
+              [e["status"] for e in swum["entries"] if e["id"] == entry_b] == ["entered"],
+              [(e["id"], e["status"]) for e in swum["entries"]])
+        status, data = call("POST", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token,
+                            {"athlete_entry_id": entry_a})
+        check("and withdrawing twice is refused", status == 400, data)
+
+        # Masters: "If an athlete withdraws from any event on a given day, it
+        # will be considered a withdrawal from all events on that day."
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"withdrawal_scope": "day"})
+        status, wd_entry_c = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                  {"participant_id": swimmer["id"],
+                                   "competition_event_id": codes["SW-800FR-M"]["id"]})
+        call("PATCH", f"/api/competition-events/{codes['SW-800FR-M']['id']}", admin_token,
+             {"session_date": "2026-07-04", "session_start": "09:00"})
+        status, whole_day = call("POST", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token,
+                                 {"athlete_entry_id": entry_b, "reason": "Unwell"})
+        check("where the rules say so, one withdrawal takes the whole day with it",
+              status == 201 and whole_day["also_withdrawn"] == 1, whole_day)
+        check("and the fee is charged once, not per event",
+              [w["fee"] for w in whole_day["items"]] == [15, 0],
+              [(w["event_name"], w["fee"]) for w in whole_day["items"]])
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"withdrawal_scope": "event"})
+
+        # A fresh entry to be called to the blocks and not appear.
+        status, wd_entry_d = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                  {"participant_id": swimmer["id"],
+                                   "competition_event_id": codes["SW-1500FR-M"]["id"]})
+        status, no_show = call("POST", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token,
+                               {"athlete_entry_id": wd_entry_d["id"], "kind": "no_show"})
+        check("a team can't record its own no-show", status == 403, no_show)
+        status, data = call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+                            {"athlete_entry_id": wd_entry_d["id"], "kind": "no_show",
+                             "reason": "Not on the blocks"})
+        check("the referee records a no-show, at the higher rate",
+              status == 201 and data["pricing"]["fee"] == 30, data.get("pricing"))
+        no_show_id = data["items"][0]["id"]
+        status, waived = call("PATCH", f"/api/withdrawals/{no_show_id}", staff_token,
+                              {"waived": True, "waiver_reason": "Medical certificate produced"})
+        check("a medical certificate waives it, and says so on the record",
+              status == 200 and waived["waived"] is True and waived["payable"] == 0
+              and waived["fee"] == 30, waived)
+        status, wd_list = call("GET", f"/api/competitions/{comp_id}/withdrawals", staff_token)
+        check("the organisers see every withdrawal with what is actually owed",
+              wd_list["charged"] == 30 and wd_list["waived"] == 30,
+              {"charged": wd_list["charged"], "waived": wd_list["waived"]})
+        check("a team sees its own and no one else's",
+              call("GET", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token)[0] == 200
+              and call("GET", f"/api/competitions/{comp_id}/withdrawals", customer_token)[0] == 403)
+
+        status, undone = call("DELETE", f"/api/withdrawals/{no_show_id}", staff_token)
+        check("a withdrawal taken back puts the entry on the start list again",
+              status == 200 and call("GET", f"/api/delegations/{delegation_id}", staff_token)[1]
+              and [e["status"] for p in call("GET", f"/api/delegations/{delegation_id}", staff_token)[1]["roster"]
+                   for e in p.get("entries", []) if e["id"] == wd_entry_d["id"]] == ["entered"], undone)
+        status, _ = call("DELETE", f"/api/withdrawals/{no_show_id}", biz_admin_token)
+        check("only the organisers undo one", status == 403, status)
+
+        # "Withdrawals may be done during the Team Managers' Meeting" — free,
+        # in every regulation here, and only charged after it.
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+             {"withdrawal_free_until": (date.today() + timedelta(days=2)).isoformat() + "T11:00:00"})
+        status, wd_entry_e = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                  {"participant_id": swimmer["id"],
+                                   "competition_event_id": codes["SW-100BA-M"]["id"]})
+        status, free = call("POST", f"/api/competitions/{comp_id}/withdrawals", biz_admin_token,
+                            {"athlete_entry_id": wd_entry_e["id"], "reason": "Swapping events"})
+        check("nothing is charged while withdrawals are still free",
+              status == 201 and free["pricing"]["fee"] == 0
+              and "still free" in free["pricing"]["basis"], free.get("pricing"))
+        call("DELETE", f"/api/withdrawals/{free['items'][0]['id']}", staff_token)
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+             {"withdrawal_free_until": yesterday})
+
+        # Water polo: a federation that pulls its whole team pays, and pays
+        # more once the draw has been made.
+        status, team_out = call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+                                {"kind": "team", "delegation_id": delegation_id, "reason": "Visas refused"})
+        check("a whole team can withdraw, charged to the federation",
+              status == 201 and team_out["pricing"]["fee"] == 300
+              and "closing date" in team_out["pricing"]["basis"], team_out.get("pricing"))
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+             {"draw_at": (date.today() - timedelta(days=2)).isoformat() + "T10:00:00"})
+        status, late_out = call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+                                {"kind": "team", "delegation_id": delegation_id, "reason": "Visas refused"})
+        check("and more once the draw has been made",
+              late_out["pricing"]["fee"] == 700 and "drawing ceremony" in late_out["pricing"]["basis"],
+              late_out.get("pricing"))
+        status, emptied = call("GET", f"/api/delegations/{delegation_id}", staff_token)
+        check("a team withdrawal takes every one of that team's entries with it",
+              all(e["status"] == "withdrawn" for p in emptied["roster"] for e in p.get("entries", [])),
+              [(e["id"], e["status"]) for p in emptied["roster"] for e in p.get("entries", [])])
+        for item in late_out["items"] + team_out["items"]:
+            call("DELETE", f"/api/withdrawals/{item['id']}", staff_token)
+        status, back = call("GET", f"/api/delegations/{delegation_id}", staff_token)
+        check("and taking it back puts exactly those entries on the start list again",
+              any(e["status"] == "entered" for p in back["roster"] for e in p.get("entries", [])),
+              [(e["id"], e["status"]) for p in back["roster"] for e in p.get("entries", [])])
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"draw_at": None})
+
+        # --- events that did not draw the minimum ----------------------------------------
+        status, short = call("GET", f"/api/competitions/{comp_id}/events/review", staff_token)
+        check("the organisers can see which events did not fill",
+              status == 200 and short["below"] and all(e["entries"] < 2 for e in short["below"]),
+              {"below": len(short["below"]), "ok": short["meeting_the_minimum"]})
+        thin = [e for e in short["below"] if e["teams"]][0]
+        check("and who is entered in them", thin["teams"][0]["id"] == delegation_id, thin)
+        status, _ = call("GET", f"/api/competitions/{comp_id}/events/review", biz_admin_token)
+        check("a team can't see the cancellation working", status == 403, status)
+
+        status, cancelled = call("POST", f"/api/competitions/{comp_id}/events/review", staff_token,
+                                 {"event_ids": [thin["event_id"]]})
+        check("cancelling an event tells the teams that were in it and reopens their entries",
+              status == 200 and len(cancelled["cancelled"]) == 1
+              and cancelled["teams_notified"] == 1 and cancelled["until"], cancelled)
+        check("with the shortfall written down, not just a flag",
+              "the minimum is 2" in cancelled["cancelled"][0]["reason"], cancelled["cancelled"][0])
+        status, evs = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        gone = [e for e in evs["items"] if e["id"] == thin["event_id"]][0]
+        check("and the event closes to entries", gone["cancelled"] is True and not gone["is_active"], gone)
+        status, restored = call("POST",
+                                f"/api/competitions/{comp_id}/events/{thin['event_id']}/restore",
+                                staff_token, {})
+        check("the technical delegate has the last word and can put it back",
+              status == 200 and [e for e in call("GET", f"/api/competitions/{comp_id}/events",
+                                                 staff_token)[1]["items"]
+                                 if e["id"] == thin["event_id"]][0]["cancelled"] is False, restored)
+
+        # --- the minus-one rule ----------------------------------------------------------
+        check("three starters and the minus-one rule means two medals",
+              medals_available(3, True) == 2 and medals_available(2, True) == 1
+              and medals_available(1, True) == 0 and medals_available(9, True) == 3)
+        check("and with the rule off every event pays all three",
+              medals_available(3, False) == 3 and medals_available(1, False) == 3)
+
+        # --- the fee list finance bills at the end of the meet ----------------------------
+        response = client.get(f"/api/competitions/{comp_id}/reports/withdrawals?format=csv",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        body_text = response.get_data(as_text=True)
+        check("the withdrawals report lists what each team owes",
+              response.status_code == 200 and "Waived because" in body_text
+              and "Withdrawal after the deadline" in body_text and "Shoulder" in body_text,
+              body_text.splitlines()[:2])
+        response = client.get(f"/api/competitions/{comp_id}/reports/withdrawals?format=xlsx",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("and comes as a workbook with the cancelled events beside it",
+              response.status_code == 200 and response.data[:2] == b"PK", response.status_code)
+
         # --- card artwork and print-ready output -----------------------------------------
         svg_art = io.BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
                              b'<rect width="100" height="100" fill="#2F5D50"/></svg>')
@@ -19792,9 +20942,9 @@ def run_selftest():
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
-        check("four reports are offered",
+        check("five reports are offered",
               status == 200 and {k["kind"] for k in kinds["items"]}
-              == {"athletes", "results", "financial", "accommodation"}
+              == {"athletes", "results", "financial", "accommodation", "withdrawals"}
               and kinds["scope"] == "own", kinds)
         status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
         check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)

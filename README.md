@@ -154,6 +154,35 @@ separately and carries what a sanctioned event needs:
   media or hospitality areas. Every zone and entitlement travels with its full
   wording, on the staff side and the team side alike, so nobody has to know
   what FOP or DC stands for to read a card.
+- **Withdrawals cost what the regulation says they cost.** "Withdrawals may be
+  done during the Team Managers' Meeting. An administrative fee of 15 USD shall
+  be imposed for each withdrawal after the Team Managers' Meeting. Team
+  Managers must present withdrawals to the Championship Referee no less than
+  one (1) hour prior to the start of the championship start time of the day. A
+  penalty fee of 30 USD shall be imposed for no shows. The administrative fee
+  and penalty fee shall be waived if the swimmer produces a valid medical
+  certificate." Every number in that paragraph is a setting: when withdrawals
+  stop being free, how much notice the referee needs, the administrative fee,
+  the no-show penalty, whether a medical certificate waives them, and whether
+  the withdrawal is sent to the referee or the technical delegate (diving) or
+  the competition manager. Artistic swimming wants two hours instead of one,
+  and the masters rules treat a withdrawal from one event as a withdrawal from
+  every event that athlete has that day — both are the same settings turned
+  differently. A team withdraws its own swimmer and is told the cost before it
+  confirms; only the organisers record a no-show. Pulling a whole team is
+  charged to the federation, at one rate after entries close and a higher one
+  after the draw, and taking it back puts exactly the entries it pulled back on
+  the start list. The fee list comes out as a report for the finance desk.
+- **An event that did not fill is cancelled properly.** Set a minimum — for the
+  meet, or on one event — and the organisers can see at a glance what is short
+  and who is entered in it. Cancelling does the three things the regulation
+  asks for at once: the event closes, every affected team is told which of
+  their events went, and the entry phase reopens for exactly those teams for
+  exactly the grace period ("given 3 days to resubmit alternate entries"). The
+  shortfall is written onto the event, not just a flag, and the technical
+  delegate can put it back. Where a championship runs the **minus-one rule**,
+  an event pays one fewer medal than it had starters — three swimmers, two
+  medals.
 - **The technical panel is a roster of its own.** Every regulation prints the
   same table before the programme — technical delegate, chairperson and
   vice-chairperson of the panel, referees, starters, chief finish judge, chief
@@ -376,7 +405,7 @@ books.
   and the financial report. Because the payment ledger is hash-chained, a
   correction **re-seals the chain** and writes who changed what, from what, to
   what, into the audit trail: a correction is an event, not an erasure.
-- **Reports in CSV, Excel and PDF.** Four of them — athletes and officials
+- **Reports in CSV, Excel and PDF.** Five of them — athletes and officials
   (with their entries on a second sheet), results and medal tally (with the
   records), financial (invoiced against received, with every payment), and
   accommodation with the rooming list. A federation pulls its own team and
