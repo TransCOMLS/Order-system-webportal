@@ -528,6 +528,40 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS competition_meetings (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    kind           TEXT NOT NULL DEFAULT 'team_managers',
+    name           TEXT,
+    discipline     TEXT,
+    meets_at       TEXT,
+    venue          TEXT,
+    joining_link   TEXT,
+    language       TEXT,
+    agenda         TEXT,
+    minutes        TEXT,
+    minutes_published_at TEXT,
+    absent_are_bound INTEGER NOT NULL DEFAULT 1,
+    sets_withdrawal_deadline INTEGER NOT NULL DEFAULT 0,
+    holds_the_draw INTEGER NOT NULL DEFAULT 0,
+    notes          TEXT,
+    created_by     INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS meeting_attendance (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    meeting_id     INTEGER NOT NULL REFERENCES competition_meetings(id),
+    delegation_id  INTEGER NOT NULL REFERENCES delegations(id),
+    attended       INTEGER NOT NULL DEFAULT 0,
+    represented_by TEXT,
+    participant_id INTEGER REFERENCES participants(id),
+    note           TEXT,
+    recorded_by    INTEGER REFERENCES users(id),
+    recorded_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (meeting_id, delegation_id)
+);
+
 CREATE TABLE IF NOT EXISTS competition_sessions (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -954,6 +988,8 @@ CREATE INDEX IF NOT EXISTS idx_protests_delegation ON protests(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_heats_event ON heat_assignments(competition_event_id, round);
 CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(competition_id);
+CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
+CREATE INDEX IF NOT EXISTS idx_attendance_meeting ON meeting_attendance(meeting_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -6933,6 +6969,287 @@ def set_competition_discipline(competition_id, discipline):
     conn.commit()
     row = conn.execute("SELECT * FROM competition_disciplines WHERE id = ?", (row_id,)).fetchone()
     return jsonify(discipline_limit_to_json(row))
+
+
+# ---- the meetings a championship runs on ------------------------------------
+#
+#   "Team Managers meeting will be held at 2:00 P.M. (Local Time), 2nd April
+#    2026. Location: Meeting Room, Sports Authority of Thailand, Aquatics
+#    Center, and via Zoom Meeting. (Thai language format). The clubs must send
+#    a team manager or representative. If a club fails to send a
+#    representative, they are considered to have accepted all agreements and
+#    practices made at the meeting."
+#                                  — Thailand Age Group 2026
+#
+# That last sentence is the reason attendance has to be recorded rather than
+# remembered: it decides whether a team can argue afterwards. And the same
+# meeting is the occasion for two things the portal already knows about —
+# withdrawals stop being free at it, and the draw is made at it.
+
+MEETING_KINDS = {
+    "team_managers": {
+        "label": "Team managers' meeting",
+        "about": "Every team sends its manager or a representative. Withdrawals are usually free "
+                 "up to it, and eligibility protests are heard at it.",
+    },
+    "technical": {
+        "label": "Technical & judges' meeting",
+        "about": "The appointed panel, usually straight after the team managers' meeting.",
+    },
+    "jury": {"label": "Jury of Appeal", "about": "Convened to hear an appeal."},
+    "draw": {"label": "Drawing ceremony", "about": "Where the draw is made for the team sports."},
+    "other": {"label": "Other meeting", "about": "Anything else that has to be minuted."},
+}
+
+
+def meeting_to_json(row, attendance=None):
+    data = {
+        "id": row["id"], "competition_id": row["competition_id"], "kind": row["kind"],
+        "kind_label": MEETING_KINDS.get(row["kind"], {}).get("label", row["kind"]),
+        "name": row["name"] or MEETING_KINDS.get(row["kind"], {}).get("label", row["kind"]),
+        "discipline": row["discipline"], "meets_at": row["meets_at"], "venue": row["venue"],
+        "joining_link": row["joining_link"], "language": row["language"],
+        "agenda": row["agenda"], "minutes": row["minutes"],
+        "minutes_published_at": row["minutes_published_at"],
+        "absent_are_bound": bool(row["absent_are_bound"]),
+        "sets_withdrawal_deadline": bool(row["sets_withdrawal_deadline"]),
+        "holds_the_draw": bool(row["holds_the_draw"]),
+        "notes": row["notes"],
+    }
+    if attendance is not None:
+        data["attendance"] = attendance
+        data["present"] = sum(1 for a in attendance if a["attended"])
+        data["absent"] = [a["team"] for a in attendance if not a["attended"]]
+    return data
+
+
+def meeting_attendance(conn, meeting):
+    """Every team at the competition, and whether they came.
+
+    Listed whole rather than only the ones ticked, because the point of the
+    record is the teams that did not come.
+    """
+    marks = {r["delegation_id"]: r for r in conn.execute(
+        "SELECT * FROM meeting_attendance WHERE meeting_id = ?", (meeting["id"],))}
+    rows = []
+    for team in conn.execute(
+            "SELECT * FROM delegations WHERE competition_id = ? ORDER BY name",
+            (meeting["competition_id"],)):
+        mark = marks.get(team["id"])
+        rows.append({
+            "delegation_id": team["id"], "team": team["name"], "noc_code": team["noc_code"],
+            "attended": bool(mark and mark["attended"]),
+            "represented_by": mark["represented_by"] if mark else None,
+            "participant_id": mark["participant_id"] if mark else None,
+            "note": mark["note"] if mark else None,
+            "recorded_at": mark["recorded_at"] if mark else None,
+            # "If a club fails to send a representative, they are considered to
+            # have accepted all agreements and practices made at the meeting."
+            "bound_in_absence": bool(meeting["absent_are_bound"] and not (mark and mark["attended"])),
+        })
+    return rows
+
+
+@app.get("/api/competitions/<int:competition_id>/meetings")
+@require_auth
+def list_meetings(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT * FROM competition_meetings WHERE competition_id = ?
+           ORDER BY meets_at IS NULL, meets_at, id""", (competition_id,)).fetchall()
+    staff = is_staff(g.current_user)
+    mine = None
+    if not staff:
+        mine = [t["id"] for t in user_delegations(conn, g.current_user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+    items = []
+    for row in rows:
+        attendance = meeting_attendance(conn, row)
+        if not staff:
+            # A team sees the meeting and its own attendance, not everyone's.
+            attendance = [a for a in attendance if a["delegation_id"] in mine]
+        entry = meeting_to_json(row, attendance)
+        if not staff and not row["minutes_published_at"]:
+            entry["minutes"] = None      # minutes are the OC's until they circulate them
+        items.append(entry)
+    return jsonify({"items": items, "kinds": MEETING_KINDS})
+
+
+@app.post("/api/competitions/<int:competition_id>/meetings")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_meeting(competition_id):
+    """Put the meeting on the calendar.
+
+    A team managers' meeting can carry the two things that hang off it: the
+    moment withdrawals stop being free, and the draw.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    kind = (data.get("kind") or "team_managers").strip()
+    if kind not in MEETING_KINDS:
+        raise ApiError(f"Meeting must be one of {', '.join(MEETING_KINDS)}")
+    meets_at = clean_text(data.get("meets_at"), max_length=25) or None
+    sets_deadline = 1 if data.get("sets_withdrawal_deadline") else 0
+    holds_draw = 1 if data.get("holds_the_draw") else 0
+    cur = conn.execute(
+        """INSERT INTO competition_meetings (competition_id, kind, name, discipline, meets_at, venue,
+               joining_link, language, agenda, notes, absent_are_bound, sets_withdrawal_deadline,
+               holds_the_draw, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, kind, clean_text(data.get("name"), max_length=140) or None,
+         clean_text(data.get("discipline"), max_length=30) or None, meets_at,
+         clean_text(data.get("venue"), max_length=200) or competition["venue"],
+         clean_text(data.get("joining_link"), max_length=300) or None,
+         clean_text(data.get("language"), max_length=60) or None,
+         clean_text(data.get("agenda"), max_length=8000) or None,
+         clean_text(data.get("notes"), max_length=1000) or None,
+         0 if data.get("absent_are_bound") is False else 1, sets_deadline, holds_draw,
+         g.current_user["sub"]))
+    # The two things this meeting is the occasion for, kept in one place rather
+    # than typed into the withdrawal settings a second time.
+    if meets_at and sets_deadline:
+        conn.execute("UPDATE competitions SET withdrawal_free_until = ? WHERE id = ?",
+                     (meets_at, competition_id))
+    if meets_at and holds_draw:
+        conn.execute("UPDATE competitions SET draw_at = ? WHERE id = ?", (meets_at, competition_id))
+    audit(conn, "meeting.add", "competition", competition_id, f"{kind} {meets_at or ''}".strip())
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(meeting_to_json(row, meeting_attendance(conn, row))), 201
+
+
+@app.patch("/api/meetings/<int:meeting_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_meeting(meeting_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    if not row:
+        raise NotFound("Meeting not found")
+    fields = {}
+    for key, length in (("name", 140), ("venue", 200), ("joining_link", 300), ("language", 60),
+                        ("meets_at", 25), ("discipline", 30), ("agenda", 8000),
+                        ("minutes", 20000), ("notes", 1000)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=length) or None
+    for key in ("absent_are_bound", "sets_withdrawal_deadline", "holds_the_draw"):
+        if key in data:
+            fields[key] = 1 if data[key] else 0
+    if "kind" in data:
+        if data["kind"] not in MEETING_KINDS:
+            raise ApiError(f"Meeting must be one of {', '.join(MEETING_KINDS)}")
+        fields["kind"] = data["kind"]
+    if fields:
+        conn.execute(
+            f"UPDATE competition_meetings SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+            list(fields.values()) + [meeting_id])
+    updated = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    if updated["meets_at"] and updated["sets_withdrawal_deadline"]:
+        conn.execute("UPDATE competitions SET withdrawal_free_until = ? WHERE id = ?",
+                     (updated["meets_at"], updated["competition_id"]))
+    if updated["meets_at"] and updated["holds_the_draw"]:
+        conn.execute("UPDATE competitions SET draw_at = ? WHERE id = ?",
+                     (updated["meets_at"], updated["competition_id"]))
+    audit(conn, "meeting.update", "meeting", meeting_id, ", ".join(fields) or "no change")
+    conn.commit()
+    return jsonify(meeting_to_json(updated, meeting_attendance(conn, updated)))
+
+
+@app.put("/api/meetings/<int:meeting_id>/attendance")
+@require_auth
+@require_role(*STAFF_ROLES)
+def record_attendance(meeting_id):
+    """Who came, and who is therefore bound by what was agreed without them."""
+    data = body()
+    conn = db()
+    meeting = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    if not meeting:
+        raise NotFound("Meeting not found")
+    marks = data.get("attendance")
+    if not isinstance(marks, list):
+        raise ApiError("Send the attendance as a list, one entry per team")
+    saved = 0
+    for mark in marks:
+        team = conn.execute("SELECT id FROM delegations WHERE id = ? AND competition_id = ?",
+                            (mark.get("delegation_id"), meeting["competition_id"])).fetchone()
+        if not team:
+            continue
+        conn.execute(
+            """INSERT INTO meeting_attendance (meeting_id, delegation_id, attended, represented_by,
+                   participant_id, note, recorded_by)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT (meeting_id, delegation_id) DO UPDATE SET
+                   attended = excluded.attended, represented_by = excluded.represented_by,
+                   participant_id = excluded.participant_id, note = excluded.note,
+                   recorded_by = excluded.recorded_by, recorded_at = datetime('now')""",
+            (meeting_id, team["id"], 1 if mark.get("attended") else 0,
+             clean_text(mark.get("represented_by"), max_length=140) or None,
+             mark.get("participant_id"), clean_text(mark.get("note"), max_length=300) or None,
+             g.current_user["sub"]))
+        saved += 1
+    audit(conn, "meeting.attendance", "meeting", meeting_id, f"{saved} team(s)")
+    conn.commit()
+    updated = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    return jsonify(meeting_to_json(updated, meeting_attendance(conn, updated)))
+
+
+@app.post("/api/meetings/<int:meeting_id>/publish")
+@require_auth
+@require_role(*STAFF_ROLES)
+def publish_minutes(meeting_id):
+    """Circulate the minutes.
+
+    Every team is told, including the ones that did not come — especially those,
+    because what was agreed binds them.
+    """
+    conn = db()
+    meeting = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    if not meeting:
+        raise NotFound("Meeting not found")
+    if not meeting["minutes"]:
+        raise ApiError("Write the minutes before circulating them")
+    competition = load_competition(conn, meeting["competition_id"])
+    conn.execute("UPDATE competition_meetings SET minutes_published_at = datetime('now') WHERE id = ?",
+                 (meeting_id,))
+    rows = meeting_attendance(conn, meeting)
+    told = 0
+    for row in rows:
+        contact = conn.execute("SELECT contact_user_id FROM delegations WHERE id = ?",
+                               (row["delegation_id"],)).fetchone()
+        if not contact or not contact["contact_user_id"]:
+            continue
+        bound = (" Your team was not represented, so what was agreed there stands for you too."
+                 if row["bound_in_absence"] else "")
+        notify(conn, [contact["contact_user_id"]], "competition",
+               f"Minutes of the {meeting_to_json(meeting)['name'].lower()} for "
+               f"{competition['name']} are now available.{bound}")
+        told += 1
+    audit(conn, "meeting.publish", "meeting", meeting_id, f"{told} team(s) told")
+    conn.commit()
+    updated = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    return jsonify(dict(meeting_to_json(updated, meeting_attendance(conn, updated)),
+                        teams_told=told))
+
+
+@app.delete("/api/meetings/<int:meeting_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_meeting(meeting_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_meetings WHERE id = ?", (meeting_id,)).fetchone()
+    if not row:
+        raise NotFound("Meeting not found")
+    conn.execute("DELETE FROM meeting_attendance WHERE meeting_id = ?", (meeting_id,))
+    conn.execute("DELETE FROM competition_meetings WHERE id = ?", (meeting_id,))
+    audit(conn, "meeting.delete", "meeting", meeting_id, row["kind"])
+    conn.commit()
+    return jsonify({"deleted": True})
 
 
 # ---- sessions: the timetable the whole day hangs off -------------------------
@@ -18197,6 +18514,36 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="phases-list">Loading&hellip;</div>
         <div id="phase-error" class="field-error" style="display:none"></div>
       </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Meetings</h2>
+          <span class="muted">Who came, and what was agreed</span></div>
+        <p class="muted" style="margin-top:-6px;">"The clubs must send a team manager or
+          representative. If a club fails to send a representative, they are considered to have
+          accepted all agreements and practices made at the meeting." That sentence is why attendance
+          is recorded rather than remembered — it decides whether a team can argue afterwards.</p>
+        <div class="grid-3">
+          <div><label for="mt-kind">Meeting</label><select id="mt-kind"></select></div>
+          <div><label for="mt-when">When</label><input id="mt-when" type="datetime-local" /></div>
+          <div><label for="mt-venue">Where</label><input id="mt-venue" type="text" /></div>
+          <div><label for="mt-link">Joining link <span class="muted">(optional)</span></label>
+            <input id="mt-link" type="text" placeholder="Zoom, Teams…" /></div>
+          <div><label for="mt-language">Language</label><input id="mt-language" type="text" placeholder="English" /></div>
+          <div style="display:flex;align-items:flex-end;gap:8px;">
+            <button class="small primary" id="mt-add-btn">Add the meeting</button></div>
+        </div>
+        <div class="actions">
+          <label class="check"><input type="checkbox" id="mt-deadline" checked />
+            Withdrawals are free until this meeting</label>
+          <label class="check"><input type="checkbox" id="mt-draw" /> The draw is made at it</label>
+          <label class="check"><input type="checkbox" id="mt-bound" checked />
+            A team that doesn't come is bound by what is agreed</label>
+        </div>
+        <div id="mt-error" class="field-error" style="display:none"></div>
+        <div id="mt-list" style="margin-top:14px;"></div>
+        <div id="mt-list-error" class="field-error" style="display:none"></div>
+      </div>
+
       <div class="card section-title">
         <div class="card-head"><h2>Requests to reopen</h2><span class="muted">Injury replacements, changed flights</span></div>
         <p class="muted" style="margin-top:-6px;">Granting one puts that team — and only that team — back into a
@@ -19044,6 +19391,92 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("cert-error", e.message); }
     }
 
+    /* ---------- meetings ---------- */
+    let meetings = null;
+
+    async function loadMeetings() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/meetings`);
+        meetings = data.items;
+        if (!$("mt-kind").options.length) {
+          $("mt-kind").innerHTML = Object.entries(data.kinds)
+            .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+          $("mt-kind").value = "team_managers";
+        }
+        $("mt-list").innerHTML = meetings.length === 0
+          ? `<p class="muted">No meetings on the calendar yet.</p>`
+          : meetings.map((m) => `<div class="card section-title" style="margin-bottom:12px;">
+              <div class="card-head"><h3 style="margin:0;">${esc(m.name)}</h3>
+                <span class="muted">${esc((m.meets_at || "").replace("T", " ").slice(0, 16))}</span></div>
+              <div class="muted" style="font-size:12.5px;">
+                ${esc(m.venue || "")}${m.language ? ` · ${esc(m.language)}` : ""}
+                ${m.joining_link ? ` · ${esc(m.joining_link)}` : ""}
+                ${m.sets_withdrawal_deadline ? " · withdrawals are free until it" : ""}
+                ${m.holds_the_draw ? " · the draw is made at it" : ""}</div>
+              <label for="mt-min-${m.id}" style="margin-top:10px;">Minutes</label>
+              <textarea id="mt-min-${m.id}" rows="4"
+                placeholder="What was agreed.">${esc(m.minutes || "")}</textarea>
+              <div class="actions">
+                <button class="small" data-save-min="${m.id}">Save the minutes</button>
+                <button class="small primary" data-publish="${m.id}">Circulate them</button>
+                <button class="small danger" data-drop-meeting="${m.id}">Remove</button>
+                <span class="muted">${m.minutes_published_at
+                  ? `Circulated ${esc(m.minutes_published_at.slice(0, 16))}` : "Not circulated yet"}</span>
+              </div>
+              <h4 style="margin:14px 0 4px;">Attendance
+                <span class="muted">${m.present} of ${m.attendance.length} present</span></h4>
+              ${m.attendance.length ? `<table class="data"><thead><tr><th style="width:40px;"></th>
+                  <th>Team</th><th>Represented by</th><th>Standing</th></tr></thead><tbody>`
+                + m.attendance.map((a) => `<tr>
+                  <td><input type="checkbox" data-att="${m.id}:${a.delegation_id}"
+                       ${a.attended ? "checked" : ""} /></td>
+                  <td>${esc(a.team)}${a.noc_code ? ` <span class="muted">${esc(a.noc_code)}</span>` : ""}</td>
+                  <td><input type="text" data-rep="${m.id}:${a.delegation_id}"
+                       value="${esc(a.represented_by || "")}" placeholder="name" style="width:100%;" /></td>
+                  <td class="muted">${a.attended ? "present"
+                    : (a.bound_in_absence
+                       ? `<span class="badge" style="background:var(--st-blocked-bg);color:var(--st-blocked-ink)">bound in absence</span>`
+                       : "absent")}</td></tr>`).join("") + `</tbody></table>
+                <div class="actions"><button class="small" data-save-att="${m.id}">Save the attendance</button></div>`
+                : `<p class="muted">No teams registered yet.</p>`}
+            </div>`).join("");
+
+        $("mt-list").querySelectorAll("[data-save-min]").forEach((b) =>
+          b.addEventListener("click", () => guard("mt-list-error", async () => {
+            await api(`/api/meetings/${b.dataset.saveMin}`, { method: "PATCH",
+              body: JSON.stringify({ minutes: $(`mt-min-${b.dataset.saveMin}`).value }) });
+            await loadMeetings();
+          })));
+        $("mt-list").querySelectorAll("[data-publish]").forEach((b) =>
+          b.addEventListener("click", () => guard("mt-list-error", async () => {
+            const result = await api(`/api/meetings/${b.dataset.publish}/publish`, { method: "POST" });
+            await loadMeetings();
+            showError("mt-list-error", `Circulated to ${result.teams_told} team(s).`
+              + (result.absent.length ? ` ${result.absent.join(", ")} were not there and are bound `
+                + `by it.` : ""));
+          })));
+        $("mt-list").querySelectorAll("[data-drop-meeting]").forEach((b) =>
+          b.addEventListener("click", () => guard("mt-list-error", async () => {
+            if (!confirm("Remove this meeting and its attendance record?")) return;
+            await api(`/api/meetings/${b.dataset.dropMeeting}`, { method: "DELETE" });
+            await loadMeetings();
+          })));
+        $("mt-list").querySelectorAll("[data-save-att]").forEach((b) =>
+          b.addEventListener("click", () => guard("mt-list-error", async () => {
+            const id = b.dataset.saveAtt;
+            const attendance = [...document.querySelectorAll(`[data-att^="${id}:"]`)].map((box) => {
+              const teamId = Number(box.dataset.att.split(":")[1]);
+              const rep = document.querySelector(`[data-rep="${id}:${teamId}"]`);
+              return { delegation_id: teamId, attended: box.checked,
+                       represented_by: rep ? rep.value : null };
+            });
+            await api(`/api/meetings/${id}/attendance`, { method: "PUT",
+              body: JSON.stringify({ attendance }) });
+            await loadMeetings();
+          })));
+      } catch (e) { showError("mt-list-error", e.message); }
+    }
+
     /* ---------- the timetable ---------- */
     let timetable = null;
 
@@ -19354,7 +19787,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
          "timetable", "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
-        if (btn.dataset.pane === "schedule") await loadPhases();
+        if (btn.dataset.pane === "schedule") { await loadPhases(); await loadMeetings(); }
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
           await loadDesignations();
@@ -19414,6 +19847,19 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         : (result.cleared.length
            ? `Nothing to charge — ${result.cleared.length} earlier charge(s) taken back off.`
            : "Nobody is short."));
+    }));
+
+    $("mt-add-btn").addEventListener("click", () => guard("mt-error", async () => {
+      await api(`/api/competitions/${competitionId}/meetings`, { method: "POST", body: JSON.stringify({
+        kind: $("mt-kind").value, meets_at: $("mt-when").value || null,
+        venue: $("mt-venue").value || null, joining_link: $("mt-link").value || null,
+        language: $("mt-language").value || null,
+        sets_withdrawal_deadline: $("mt-deadline").checked,
+        holds_the_draw: $("mt-draw").checked, absent_are_bound: $("mt-bound").checked,
+      }) });
+      ["mt-venue", "mt-link", "mt-language"].forEach((id) => { $(id).value = ""; });
+      await loadMeetings();
+      await loadCompetition();
     }));
 
     $("tt-add-btn").addEventListener("click", () => guard("tt-error", async () => {
@@ -24459,6 +24905,81 @@ def run_selftest():
               status == 200 and [e for e in call("GET", f"/api/competitions/{comp_id}/events",
                                                  staff_token)[1]["items"]
                                  if e["id"] == thin["event_id"]][0]["cancelled"] is False, restored)
+
+        # --- the meetings a championship runs on -----------------------------------------
+        # "The clubs must send a team manager or representative. If a club
+        # fails to send a representative, they are considered to have accepted
+        # all agreements and practices made at the meeting."
+        status, tmm = call("POST", f"/api/competitions/{comp_id}/meetings", admin_token,
+                           {"kind": "team_managers", "meets_at": "2026-07-01T14:00:00",
+                            "venue": "Meeting Room, Sports Authority of Thailand",
+                            "language": "English", "joining_link": "https://example.invalid/zoom",
+                            "sets_withdrawal_deadline": True, "holds_the_draw": True,
+                            "agenda": "1. Welcome 2. Withdrawals 3. The draw"})
+        check("a team managers' meeting goes on the calendar",
+              status == 201 and tmm["kind_label"] == "Team managers' meeting"
+              and tmm["language"] == "English", tmm)
+        status, comp_now = call("GET", f"/api/competitions/{comp_id}", admin_token)
+        check("and the two things it is the occasion for follow from it, not typed twice",
+              comp_now["withdrawal_rules"]["free_until"] == "2026-07-01T14:00:00"
+              and comp_now["withdrawal_rules"]["draw_at"] == "2026-07-01T14:00:00",
+              comp_now["withdrawal_rules"])
+        status, bad = call("POST", f"/api/competitions/{comp_id}/meetings", admin_token,
+                           {"kind": "coffee morning"})
+        check("an invented kind of meeting is refused", status == 400, bad)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/meetings", biz_admin_token,
+                         {"kind": "technical"})
+        check("and a team does not call meetings", status == 403, status)
+
+        check("every registered team is listed, present or not — the absentees are the point",
+              [a["team"] for a in tmm["attendance"]] and all("attended" in a for a in tmm["attendance"]),
+              [(a["team"], a["attended"]) for a in tmm["attendance"]])
+        check("and a team that has not been marked is bound in its absence",
+              all(a["bound_in_absence"] for a in tmm["attendance"]),
+              [a["bound_in_absence"] for a in tmm["attendance"]])
+
+        status, marked = call("PUT", f"/api/meetings/{tmm['id']}/attendance", staff_token,
+                              {"attendance": [{"delegation_id": delegation_id, "attended": True,
+                                               "represented_by": "Lim Wei Sheng"}]})
+        ours = [a for a in marked["attendance"] if a["delegation_id"] == delegation_id][0]
+        check("marking a team present records who represented it",
+              status == 200 and ours["attended"] is True
+              and ours["represented_by"] == "Lim Wei Sheng", ours)
+        check("and it is no longer bound in absence", ours["bound_in_absence"] is False, ours)
+        status, again = call("PUT", f"/api/meetings/{tmm['id']}/attendance", staff_token,
+                             {"attendance": [{"delegation_id": delegation_id, "attended": False}]})
+        ours = [a for a in again["attendance"] if a["delegation_id"] == delegation_id][0]
+        check("attendance can be corrected rather than duplicated",
+              ours["attended"] is False and again["present"] == 0, again["present"])
+        call("PUT", f"/api/meetings/{tmm['id']}/attendance", staff_token,
+             {"attendance": [{"delegation_id": delegation_id, "attended": True,
+                              "represented_by": "Lim Wei Sheng"}]})
+
+        status, unwritten = call("POST", f"/api/meetings/{tmm['id']}/publish", staff_token, {})
+        check("minutes can't be circulated before they are written", status == 400, unwritten)
+        call("PATCH", f"/api/meetings/{tmm['id']}", staff_token,
+             {"minutes": "Withdrawals close at the end of this meeting. The draw was made."})
+        status, circulated = call("POST", f"/api/meetings/{tmm['id']}/publish", staff_token, {})
+        check("circulating them tells every team, including the ones that were not there",
+              status == 200 and circulated["minutes_published_at"]
+              and circulated["teams_told"] >= 1, circulated["teams_told"])
+
+        status, team_view = call("GET", f"/api/competitions/{comp_id}/meetings", biz_admin_token)
+        seen = [m for m in team_view["items"] if m["id"] == tmm["id"]][0]
+        check("a team reads the minutes once they are circulated",
+              seen["minutes"] and "draw was made" in seen["minutes"], seen["minutes"])
+        check("and sees its own attendance, not everybody else's",
+              [a["delegation_id"] for a in seen["attendance"]] == [delegation_id],
+              [a["team"] for a in seen["attendance"]])
+
+        status, quiet = call("POST", f"/api/competitions/{comp_id}/meetings", admin_token,
+                             {"kind": "technical", "meets_at": "2026-07-01T15:30:00",
+                              "minutes": "Panel briefed."})
+        status, team_view = call("GET", f"/api/competitions/{comp_id}/meetings", biz_admin_token)
+        hidden = [m for m in team_view["items"] if m["id"] == quiet["id"]][0]
+        check("minutes nobody has circulated stay with the organisers",
+              hidden["minutes"] is None, hidden["minutes"])
+        call("DELETE", f"/api/meetings/{quiet['id']}", staff_token)
 
         # --- the timetable ---------------------------------------------------------------
         # "The Competition and Warm-Up Pools will be available for warm-ups one

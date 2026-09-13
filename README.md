@@ -298,6 +298,30 @@ background, embedded exactly as supplied rather than re-encoded; with no design
 the certificate still prints, plainly, inside a ruled border. Signature lines
 are whatever is typed into them.
 
+### Meetings
+
+"Team Managers meeting will be held at 2:00 P.M. (Local Time), 2nd April 2026.
+Location: Meeting Room, Sports Authority of Thailand, Aquatics Center, and via
+Zoom Meeting. (Thai language format). The clubs must send a team manager or
+representative. **If a club fails to send a representative, they are considered
+to have accepted all agreements and practices made at the meeting.**"
+
+That last sentence is why attendance has to be recorded rather than remembered:
+it decides whether a team can argue afterwards. So a meeting carries when and
+where it is, the joining link and the language, its agenda, and a roll of
+**every registered team** — not just the ones who came, because the absentees
+are the point. A team that was not represented is marked as bound by what was
+agreed without it.
+
+Minutes are the organisers' until they circulate them, and circulating them
+tells every team — the absent ones being told, in as many words, that what was
+agreed stands for them too.
+
+The team managers' meeting is also the occasion for two things the portal
+already knew about: **withdrawals stop being free at it** and **the draw is
+made at it**. Tick those on the meeting and the withdrawal settings follow,
+rather than the same date being typed in twice.
+
 ### The timetable
 
 Events carried a date and a number but no clock, so a withdrawal deadline had
@@ -693,7 +717,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 698 checks: signup for both account types (and that signup
+database and runs 712 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

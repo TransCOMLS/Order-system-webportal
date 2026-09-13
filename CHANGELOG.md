@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **25,007**. The dependency list
+The file started at **1,230 lines** and is now **25,528**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,18 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Minute the meetings, and record who was not at them — 712 checks
+"The clubs must send a team manager or representative. If a club fails to send
+a representative, they are considered to have accepted all agreements and
+practices made at the meeting." That sentence decides whether a team can argue
+afterwards, so attendance is now a record rather than a memory: every
+registered team is on the roll, and one that was not represented is marked as
+bound by what was agreed without it. Minutes stay with the organisers until
+they circulate them, and circulating them tells every team — the absentees in
+as many words. The team managers' meeting also carries the two things it is the
+occasion for: withdrawals stop being free at it, and the draw is made at it,
+both of which now follow from the meeting rather than being typed in twice.
 
 ### Give the meet a timetable — 698 checks
 Events had a date and a number but no clock, so the withdrawal deadline assumed
