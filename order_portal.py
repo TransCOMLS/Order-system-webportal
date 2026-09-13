@@ -330,6 +330,12 @@ CREATE TABLE IF NOT EXISTS competition_disciplines (
     end_date       TEXT,
     venue          TEXT,
     notes          TEXT,
+    judges_min     INTEGER,
+    judges_max     INTEGER,
+    judges_per_gender INTEGER NOT NULL DEFAULT 0,
+    judge_shortfall_fee REAL NOT NULL DEFAULT 0,
+    judge_designations TEXT,
+    judge_note     TEXT,
     is_active      INTEGER NOT NULL DEFAULT 1,
     UNIQUE (competition_id, discipline)
 );
@@ -1057,6 +1063,14 @@ COLUMN_ADDITIONS = {
         ("artwork_x", "REAL NOT NULL DEFAULT 0"),
         ("artwork_y", "REAL NOT NULL DEFAULT 0"),
         ("bleed_mm", "REAL NOT NULL DEFAULT 0"),
+    ],
+    "competition_disciplines": [
+        ("judges_min", "INTEGER"),
+        ("judges_max", "INTEGER"),
+        ("judges_per_gender", "INTEGER NOT NULL DEFAULT 0"),
+        ("judge_shortfall_fee", "REAL NOT NULL DEFAULT 0"),
+        ("judge_designations", "TEXT"),
+        ("judge_note", "TEXT"),
     ],
     "competition_designations": [
         ("assignable_by", "TEXT NOT NULL DEFAULT 'team'"),
@@ -6735,7 +6749,52 @@ def discipline_limit_to_json(row):
         "start_date": row["start_date"], "end_date": row["end_date"],
         "venue": row["venue"], "notes": row["notes"], "is_active": bool(row["is_active"]),
         "summary": describe_limit(row),
+        "judges_min": row["judges_min"], "judges_max": row["judges_max"],
+        "judges_per_gender": bool(row["judges_per_gender"]),
+        "judge_shortfall_fee": row["judge_shortfall_fee"],
+        "judge_designations": row["judge_designations"] or DEFAULT_JUDGE_DESIGNATIONS,
+        "judge_note": row["judge_note"],
+        "judge_summary": describe_judge_quota(row),
     }
+
+
+# Which of a team's own people count towards its judging obligation. An
+# accompanying judge or referee by default; artistic swimming also counts the
+# technical controller a federation nominates.
+DEFAULT_JUDGE_DESIGNATIONS = "AJ"
+
+
+def judge_designation_codes(row):
+    raw = (row["judge_designations"] if "judge_designations" in row.keys() else None) \
+        or DEFAULT_JUDGE_DESIGNATIONS
+    return [code.strip().upper() for code in str(raw).split(",") if code.strip()]
+
+
+def describe_judge_quota(row):
+    """The sentence the regulation would have used.
+
+    "Each team must send a minimum of one and a maximum of two judges to
+    participate. If a team fails to send judges, the organizing committee will
+    arrange for judges them and charge 500 USD."
+    """
+    low = row["judges_min"] if "judges_min" in row.keys() else None
+    high = row["judges_max"] if "judges_max" in row.keys() else None
+    if not low and not high:
+        return "No judging obligation set"
+    per = " per gender" if ("judges_per_gender" in row.keys() and row["judges_per_gender"]) else ""
+    if low and high and low != high:
+        text = f"Each team sends a minimum of {low} and a maximum of {high} judges{per}"
+    elif low and high:
+        text = f"Each team sends {low} judge{'s' if low != 1 else ''}{per}"
+    elif low:
+        text = f"Each team sends at least {low} judge{'s' if low != 1 else ''}{per}"
+    else:
+        text = f"Each team sends no more than {high} judge{'s' if high != 1 else ''}{per}"
+    fee = row["judge_shortfall_fee"] if "judge_shortfall_fee" in row.keys() else 0
+    if fee:
+        text += (f". A team that does not is charged {float(fee):.0f} for the organisers to "
+                 "arrange one")
+    return text + "."
 
 
 def describe_limit(row):
@@ -6791,29 +6850,220 @@ def set_competition_discipline(competition_id, discipline):
     existing = conn.execute(
         "SELECT * FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
         (competition_id, discipline)).fetchone()
+    # What each team owes in judges, and what it costs them not to send one.
+    codes = clean_text(data.get("judge_designations"), max_length=60) or None
+    if codes:
+        codes = ",".join(part.strip().upper() for part in codes.split(",") if part.strip())
     values = (number("max_total"), number("max_athletes"), number("max_officials"), shared,
               clean_text(data.get("arrival_date"), max_length=10) or None,
               clean_text(data.get("departure_date"), max_length=10) or None,
               clean_text(data.get("start_date"), max_length=10) or None,
               clean_text(data.get("end_date"), max_length=10) or None,
               clean_text(data.get("venue"), max_length=160) or None,
-              clean_text(data.get("notes"), max_length=400) or None)
+              clean_text(data.get("notes"), max_length=400) or None,
+              number("judges_min"), number("judges_max"),
+              1 if data.get("judges_per_gender") else 0,
+              round(float(parse_number(data.get("judge_shortfall_fee")) or 0), 2),
+              codes, clean_text(data.get("judge_note"), max_length=400) or None)
     if existing:
         conn.execute(
             """UPDATE competition_disciplines SET max_total = ?, max_athletes = ?, max_officials = ?,
                    officials_count_in_total = ?, arrival_date = ?, departure_date = ?, start_date = ?,
-                   end_date = ?, venue = ?, notes = ? WHERE id = ?""", (*values, existing["id"]))
+                   end_date = ?, venue = ?, notes = ?, judges_min = ?, judges_max = ?,
+                   judges_per_gender = ?, judge_shortfall_fee = ?, judge_designations = ?,
+                   judge_note = ? WHERE id = ?""", (*values, existing["id"]))
         row_id = existing["id"]
     else:
         row_id = conn.execute(
             """INSERT INTO competition_disciplines (competition_id, discipline, max_total, max_athletes,
                    max_officials, officials_count_in_total, arrival_date, departure_date, start_date,
-                   end_date, venue, notes)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (competition_id, discipline, *values)).lastrowid
+                   end_date, venue, notes, judges_min, judges_max, judges_per_gender,
+                   judge_shortfall_fee, judge_designations, judge_note)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, discipline, *values)).lastrowid
     audit(conn, "competition.discipline", "competition", competition_id, discipline)
     conn.commit()
     row = conn.execute("SELECT * FROM competition_disciplines WHERE id = ?", (row_id,)).fetchone()
     return jsonify(discipline_limit_to_json(row))
+
+
+# ---- the judges each team owes ----------------------------------------------
+#
+#   "Judge assignments are managed by the organizing committee. Each team must
+#    send a minimum of one and a maximum of two judges to participate (expenses
+#    should be covered by each NF team). If a team fails to send judges, the
+#    organizing committee will arrange for judges them and charge 500 USD."
+#                                        — 46th SEA Age Group 2024, swimming
+#
+#   "Every participating team must bring accompanying referees (1 per team per
+#    gender)."                           — the same document, water polo
+#
+#   "Every NF must bring minimum of two judges."          — artistic swimming
+#
+#   "Every participating National Federation provides minimum of ONE
+#    accompanying judge OR Technical Controller."    — 12th Asian Age Group
+#
+# Four different shapes of the same obligation, and one of them ends in a real
+# invoice line. The organisers were tracking it on a whiteboard.
+
+
+def judge_obligation(conn, competition, discipline_row, delegations=None):
+    """Who owes judges, who has named them, and what the shortfall costs.
+
+    A team's judges are the people on its own list carrying a judging
+    accreditation — an accompanying judge or referee, and in artistic swimming
+    the technical controller a federation nominates as well.
+    """
+    codes = judge_designation_codes(discipline_row)
+    required = int(discipline_row["judges_min"] or 0)
+    ceiling = discipline_row["judges_max"]
+    per_gender = bool(discipline_row["judges_per_gender"])
+    fee = float(discipline_row["judge_shortfall_fee"] or 0)
+    teams = delegations if delegations is not None else conn.execute(
+        "SELECT * FROM delegations WHERE competition_id = ? ORDER BY name",
+        (competition["id"],)).fetchall()
+    rows = []
+    for team in teams:
+        named = conn.execute(
+            f"""SELECT id, full_name, gender, designation_code FROM participants
+                WHERE delegation_id = ? AND designation_code IN ({','.join('?' * len(codes))})
+                ORDER BY full_name""", (team["id"], *codes)).fetchall() if codes else []
+        # "1 per team per gender" is two obligations, not one, so a team that
+        # brought two judges of the same gender has still only met half of it.
+        if per_gender:
+            genders = {p["gender"] for p in named if p["gender"] in ("M", "F")}
+            competing = {r["gender"] for r in conn.execute(
+                """SELECT DISTINCT e.gender FROM athlete_entries a
+                   JOIN competition_events e ON e.id = a.competition_event_id
+                   WHERE a.delegation_id = ? AND a.status != 'withdrawn'
+                     AND e.discipline = ? AND e.gender IN ('M','F')""",
+                (team["id"], discipline_row["discipline"]))} or {"M", "F"}
+            missing = sorted(competing - genders)
+            owed = len(competing) * max(1, required)
+            short = len(missing) * max(1, required)
+            why = (f"no judge for the {', '.join(GENDER_LABELS[g].lower() for g in missing)}'s "
+                   f"competition" if missing else None)
+        else:
+            owed = required
+            short = max(0, required - len(named))
+            why = (f"{short} short of the {required} required" if short else None)
+        over = bool(ceiling and len(named) > int(ceiling))
+        rows.append({
+            "delegation_id": team["id"], "team": team["name"], "noc_code": team["noc_code"],
+            "named": [{"id": p["id"], "full_name": p["full_name"], "gender": p["gender"],
+                       "designation_code": p["designation_code"]} for p in named],
+            "count": len(named), "required": owed, "short": short, "over_the_maximum": over,
+            "reason": why,
+            "charge": round(fee * short, 2) if fee else 0,
+            "currency": competition["currency"],
+        })
+    return {
+        "discipline": discipline_row["discipline"],
+        "discipline_label": DISCIPLINES.get(discipline_row["discipline"], {}).get(
+            "label", discipline_row["discipline"]),
+        "summary": describe_judge_quota(discipline_row),
+        "required": required, "maximum": ceiling, "per_gender": per_gender,
+        "shortfall_fee": fee, "designations": codes, "note": discipline_row["judge_note"],
+        "teams": rows,
+        "short_teams": sum(1 for r in rows if r["short"]),
+        "total_charge": round(sum(r["charge"] for r in rows), 2),
+        "currency": competition["currency"],
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/judges")
+@require_auth
+def list_judge_obligations(competition_id):
+    """What each team owes in judges, discipline by discipline."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    user = g.current_user
+    teams = None
+    if not is_staff(user):
+        mine = [t["id"] for t in user_delegations(conn, user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        teams = conn.execute(
+            f"SELECT * FROM delegations WHERE id IN ({','.join('?' * len(mine))})", mine).fetchall()
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if request.args.get("discipline"):
+        clauses.append("discipline = ?"); params.append(request.args["discipline"])
+    rows = conn.execute(
+        f"SELECT * FROM competition_disciplines WHERE {' AND '.join(clauses)} ORDER BY discipline",
+        params).fetchall()
+    items = [judge_obligation(conn, competition, row, teams) for row in rows
+             if row["judges_min"] or row["judges_max"]]
+    return jsonify({"items": items,
+                    "designations": DEFAULT_JUDGE_DESIGNATIONS,
+                    "disciplines_without_a_quota": [r["discipline"] for r in rows
+                                                    if not (r["judges_min"] or r["judges_max"])]})
+
+
+@app.post("/api/competitions/<int:competition_id>/judges/charge")
+@require_auth
+@require_role(*STAFF_ROLES)
+def charge_judge_shortfall(competition_id):
+    """Raise the shortfall charge onto the teams that are short.
+
+    "If a team fails to send judges, the organizing committee will arrange for
+    judges them and charge 500 USD." The line goes on the team's own booking
+    order, replacing any earlier one for the same discipline, so re-running it
+    after a team names its judge takes the charge back off.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    wanted = data.get("discipline")
+    rows = conn.execute(
+        "SELECT * FROM competition_disciplines WHERE competition_id = ? ORDER BY discipline",
+        (competition_id,)).fetchall()
+    charged, cleared = [], []
+    for spec in rows:
+        if wanted and spec["discipline"] != wanted:
+            continue
+        if not spec["judge_shortfall_fee"]:
+            continue
+        report = judge_obligation(conn, competition, spec)
+        code = f"JUDGE-SHORT-{spec['discipline'].upper()[:12]}"
+        for team in report["teams"]:
+            delegation = conn.execute("SELECT * FROM delegations WHERE id = ?",
+                                      (team["delegation_id"],)).fetchone()
+            if not delegation or not delegation["order_id"]:
+                continue
+            order = load_order(conn, delegation["order_id"])
+            existing = conn.execute(
+                "SELECT COUNT(*) AS n FROM order_items WHERE order_id = ? AND code = ?",
+                (order["id"], code)).fetchone()["n"]
+            conn.execute("DELETE FROM order_items WHERE order_id = ? AND code = ?",
+                         (order["id"], code))
+            if not team["short"]:
+                if existing:
+                    refresh_order_from_items(conn, order["id"])
+                    cleared.append({"team": team["team"], "discipline": spec["discipline"]})
+                continue
+            insert_line(conn, order["id"], {
+                "catalogue_item_id": None, "code": code,
+                "description": f"Judges arranged by the organisers — {report['discipline_label']}",
+                "pricing_unit": "per_unit", "unit_price": float(spec["judge_shortfall_fee"]),
+                "currency": order["currency"], "quantities": {"quantity": team["short"]},
+                "details": {"notes": team["reason"] or "short of the required judges"},
+                "line_total": team["charge"], "vendor_id": None, "vendor_cost": 0})
+            refresh_order_from_items(conn, order["id"])
+            charged.append({"team": team["team"], "discipline": spec["discipline"],
+                            "short": team["short"], "amount": team["charge"]})
+            if delegation["contact_user_id"]:
+                notify(conn, [delegation["contact_user_id"]], "competition",
+                       f"{competition['name']}: {team['reason']} for "
+                       f"{report['discipline_label'].lower()}. The organisers will arrange one and "
+                       f"{team['charge']:.2f} {order['currency']} has been added to your invoice.",
+                       order["id"])
+    audit(conn, "competition.judge_charge", "competition", competition_id,
+          f"{len(charged)} charged, {len(cleared)} cleared")
+    conn.commit()
+    return jsonify({"charged": charged, "cleared": cleared,
+                    "total": round(sum(c["amount"] for c in charged), 2),
+                    "currency": competition["currency"]})
 
 
 # ---- the event programme ----------------------------------------------------
@@ -16956,6 +17206,22 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Judges each team owes</h2>
+          <button class="small" id="judges-check-btn">Check who is short</button></div>
+        <p class="muted" style="margin-top:-6px;">"Each team must send a minimum of one and a maximum of
+          two judges to participate. If a team fails to send judges, the organizing committee will arrange
+          for judges them and charge 500 USD." Water polo asks for one per team per gender; artistic
+          swimming for two; the Asian Age Group for one judge <em>or</em> technical controller. Set it per
+          discipline, leave it blank where there is no obligation.</p>
+        <div id="judges-quota"></div>
+        <div id="judges-report"></div>
+        <div class="actions" id="judges-charge-actions" style="display:none;">
+          <button class="small danger" id="judges-charge-btn">Raise the shortfall charges</button>
+        </div>
+        <div id="judges-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card section-title">
         <div class="card-head"><h2>The programme</h2><span class="muted" id="matrix-note"></span></div>
         <p class="muted" style="margin-top:-6px;">Tick the cells that run, the way the regulation's table prints
           them. Click an event name or a column heading to take the whole row or column. Then add or remove the
@@ -17404,11 +17670,17 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <td><input type="number" min="1" id="lim-athletes-${key}" value="${l.max_athletes || ""}" placeholder="—" style="width:90px;" /></td>
           <td><input type="number" min="1" id="lim-officials-${key}" value="${l.max_officials || ""}" placeholder="—" style="width:90px;" /></td>
           <td><label class="inline"><input type="checkbox" id="lim-shared-${key}" ${l.officials_count_in_total === false ? "" : "checked"} /> shares the total</label></td>
+          <td><input type="number" min="0" id="lim-jmin-${key}" value="${l.judges_min || ""}" placeholder="—" style="width:70px;" /></td>
+          <td><input type="number" min="0" id="lim-jmax-${key}" value="${l.judges_max || ""}" placeholder="—" style="width:70px;" /></td>
+          <td><label class="inline"><input type="checkbox" id="lim-jgender-${key}" ${l.judges_per_gender ? "checked" : ""} /> per gender</label></td>
+          <td><input type="number" min="0" step="0.01" id="lim-jfee-${key}" value="${l.judge_shortfall_fee || ""}" placeholder="—" style="width:90px;" /></td>
           <td class="num"><button class="small" onclick="saveLimit('${key}')">Save</button></td>
         </tr>`;
       }).join("");
       $("limits-list").innerHTML = `<table class="data"><thead><tr><th>Discipline</th><th>Total</th>
-        <th>Athletes</th><th>Officials</th><th>Officials</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+        <th>Athletes</th><th>Officials</th><th>Officials</th>
+        <th>Judges min</th><th>max</th><th></th><th>If short</th><th></th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
     }
 
     async function saveLimit(discipline) {
@@ -17418,7 +17690,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           method: "PUT", body: JSON.stringify({
             max_total: value(`lim-total-${discipline}`), max_athletes: value(`lim-athletes-${discipline}`),
             max_officials: value(`lim-officials-${discipline}`),
-            officials_count_in_total: $(`lim-shared-${discipline}`).checked }) });
+            officials_count_in_total: $(`lim-shared-${discipline}`).checked,
+            judges_min: value(`lim-jmin-${discipline}`), judges_max: value(`lim-jmax-${discipline}`),
+            judges_per_gender: $(`lim-jgender-${discipline}`).checked,
+            judge_shortfall_fee: value(`lim-jfee-${discipline}`) || 0 }) });
         $(`limit-summary-${discipline}`).textContent = saved.summary;
         await loadLimits(false);
       });
@@ -17713,6 +17988,36 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       catch (e) { showError("error", e.message); }
     }
 
+    async function loadJudges() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/judges`);
+        $("judges-quota").innerHTML = data.items.length === 0
+          ? `<p class="muted">No judging obligation set. Put the minimum and the shortfall charge
+             beside a discipline above, then check again.</p>`
+          : data.items.map((d) => `<p class="muted"><strong>${esc(d.discipline_label)}</strong> —
+             ${esc(d.summary)}</p>`).join("");
+        const short = data.items.filter((d) => d.short_teams);
+        $("judges-report").innerHTML = data.items.length === 0 ? "" : data.items.map((d) => `
+          <table class="data" style="margin-bottom:12px;"><thead>
+            <tr><th colspan="4">${esc(d.discipline_label)}</th></tr>
+            <tr><th>Team</th><th>Judges named</th><th>Standing</th><th class="num">Charge</th></tr>
+          </thead><tbody>${d.teams.map((t) => `<tr>
+            <td>${esc(t.team)}${t.noc_code ? ` <span class="muted">${esc(t.noc_code)}</span>` : ""}</td>
+            <td>${t.named.length
+              ? t.named.map((p) => `${esc(p.full_name)}<span class="muted">${p.gender
+                  ? ` (${esc(p.gender)})` : ""}</span>`).join(", ")
+              : `<span class="muted">nobody named</span>`}</td>
+            <td>${t.short
+              ? `<span class="badge" style="background:var(--st-blocked-bg);color:var(--st-blocked-ink)">${esc(t.reason)}</span>`
+              : (t.over_the_maximum
+                 ? `<span class="muted">over the maximum</span>`
+                 : `<span class="muted">met</span>`)}</td>
+            <td class="num">${t.charge ? esc(money(t.charge, t.currency)) : ""}</td>
+          </tr>`).join("")}</tbody></table>`).join("");
+        show("judges-charge-actions", short.some((d) => d.total_charge));
+      } catch (e) { showError("judges-error", e.message); }
+    }
+
     /* ---------- start lists ---------- */
     function fillSeedingSettings() {
       const sd = competition.seeding || {};
@@ -17975,6 +18280,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "teams") await loadTeams();
         if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
         if (btn.dataset.pane === "startlists") await loadStartLists();
+        if (btn.dataset.pane === "programme") await loadJudges();
       });
     });
 
@@ -17996,6 +18302,22 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("wd-settings-ok").textContent = "Saved.";
       show("wd-settings-ok", true);
       setTimeout(() => show("wd-settings-ok", false), 2500);
+    }));
+
+    $("judges-check-btn").addEventListener("click", () => guard("judges-error", loadJudges));
+
+    $("judges-charge-btn").addEventListener("click", () => guard("judges-error", async () => {
+      if (!confirm("Raise the shortfall charge on every team that is short? It goes onto their "
+        + "invoice, and comes back off if they name a judge later.")) return;
+      const result = await api(`/api/competitions/${competitionId}/judges/charge`,
+        { method: "POST", body: JSON.stringify({}) });
+      await loadJudges();
+      showError("judges-error", result.charged.length
+        ? `${result.charged.length} team(s) charged, ${money(result.total, result.currency)} in total`
+          + (result.cleared.length ? `; ${result.cleared.length} charge(s) taken back off.` : ".")
+        : (result.cleared.length
+           ? `Nothing to charge — ${result.cleared.length} earlier charge(s) taken back off.`
+           : "Nobody is short."));
     }));
 
     $("sl-save-btn").addEventListener("click", () => guard("sl-settings-error", async () => {
@@ -22352,6 +22674,82 @@ def run_selftest():
               delegate["designation_code"] == "TD"
               and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
               [(o["function"], o["designation_code"]) for o in after["items"][:4]])
+
+        # --- judges each team owes -------------------------------------------------------
+        # "Each team must send a minimum of one and a maximum of two judges to
+        # participate. If a team fails to send judges, the organizing committee
+        # will arrange for judges them and charge 500 USD."
+        status, quota = call("PUT", f"/api/competitions/{comp_id}/disciplines/swimming", admin_token,
+                             {"max_total": None, "max_officials": None, "max_athletes": None,
+                              "judges_min": 1, "judges_max": 2, "judge_shortfall_fee": 500})
+        check("the judging obligation is set beside the squad limits",
+              status == 200 and quota["judges_min"] == 1 and quota["judge_shortfall_fee"] == 500,
+              {k: quota.get(k) for k in ("judges_min", "judges_max", "judge_shortfall_fee")})
+        check("and written out the way the regulation words it",
+              quota["judge_summary"] == ("Each team sends a minimum of 1 and a maximum of 2 judges. "
+                                         "A team that does not is charged 500 for the organisers to "
+                                         "arrange one."), quota["judge_summary"])
+
+        status, owed = call("GET", f"/api/competitions/{comp_id}/judges", staff_token)
+        swimming = [d for d in owed["items"] if d["discipline"] == "swimming"][0]
+        ours = [t for t in swimming["teams"] if t["delegation_id"] == delegation_id][0]
+        check("a team that has named nobody is one short, and told why",
+              ours["short"] == 1 and ours["charge"] == 500
+              and "short of the 1 required" in ours["reason"], ours)
+
+        status, judge = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AJ", "full_name": "Referee Ong",
+                              "federation_role": "Accompanying referee"})
+        check("naming an accompanying judge is just a line on the team list", status == 201, judge)
+        status, owed = call("GET", f"/api/competitions/{comp_id}/judges", staff_token)
+        ours = [t for t in [d for d in owed["items"] if d["discipline"] == "swimming"][0]["teams"]
+                if t["delegation_id"] == delegation_id][0]
+        check("and the obligation is met the moment they do",
+              ours["short"] == 0 and ours["charge"] == 0 and ours["count"] == 1, ours)
+
+        # Water polo: "Every participating team must bring accompanying
+        # referees (1 per team per gender)" — two obligations, not one.
+        call("PUT", f"/api/competitions/{comp_id}/disciplines/water_polo", admin_token,
+             {"judges_min": 1, "judges_per_gender": True, "judge_shortfall_fee": 300})
+        status, owed = call("GET", f"/api/competitions/{comp_id}/judges", staff_token)
+        polo = [d for d in owed["items"] if d["discipline"] == "water_polo"][0]
+        check("water polo counts one per gender, so one referee is still half the job",
+              polo["per_gender"] is True and polo["summary"].endswith(
+                  "A team that does not is charged 300 for the organisers to arrange one."),
+              polo["summary"])
+        call("PUT", f"/api/competitions/{comp_id}/disciplines/water_polo", admin_token,
+             {"judges_min": None, "judges_per_gender": False, "judge_shortfall_fee": 0})
+
+        # Now take the judge back off and raise the charge for real.
+        judged = [p for p in judge["roster"] if p["full_name"] == "Referee Ong"][0]
+        status, _ = call("DELETE", f"/api/participants/{judged['id']}", staff_token)
+        check("and taking them off the team list makes the team short again", status == 200, status)
+        status, raised = call("POST", f"/api/competitions/{comp_id}/judges/charge", staff_token, {})
+        check("the shortfall goes onto the team's own invoice, not a spreadsheet",
+              status == 200 and raised["total"] == 500
+              and raised["charged"][0]["short"] == 1, raised)
+        status, order = call("GET", f"/api/delegations/{delegation_id}", staff_token)
+        status, lines = call("GET", f"/api/orders/{order['billing']['order_id']}", staff_token)
+        charged_line = [i for i in lines["items"] if i["code"].startswith("JUDGE-SHORT")]
+        check("as a priced line anybody can read",
+              len(charged_line) == 1 and charged_line[0]["line_total"] == 500
+              and "arranged by the organisers" in charged_line[0]["description"], charged_line)
+
+        status, _ = call("POST", f"/api/competitions/{comp_id}/judges/charge", biz_admin_token, {})
+        check("and a team cannot charge itself", status == 403, status)
+
+        # Name one after all, and the charge comes back off.
+        call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+             {"designation_code": "AJ", "full_name": "Referee Ong"})
+        status, again = call("POST", f"/api/competitions/{comp_id}/judges/charge", staff_token, {})
+        check("naming a judge later takes the charge back off",
+              again["charged"] == [] and len(again["cleared"]) == 1, again)
+        status, lines = call("GET", f"/api/orders/{order['billing']['order_id']}", staff_token)
+        check("and the invoice line goes with it",
+              not [i for i in lines["items"] if i["code"].startswith("JUDGE-SHORT")],
+              [i["code"] for i in lines["items"]])
+        call("PUT", f"/api/competitions/{comp_id}/disciplines/swimming", admin_token,
+             {"judges_min": None, "judges_max": None, "judge_shortfall_fee": 0})
 
         # --- heats and lanes -------------------------------------------------------------
         # The arithmetic first, because it is the part nobody wants to re-do by

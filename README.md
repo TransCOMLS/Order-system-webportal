@@ -224,6 +224,18 @@ separately and carries what a sanctioned event needs:
   card, a neutral official on an ITO card, an official from the host
   federation on an NTO card — and from there they are participants like
   anyone else: zones, entitlements, a photo and a printed card.
+- **The judges a team owes are tracked, and not sending one costs money.**
+  "Each team must send a minimum of one and a maximum of two judges to
+  participate. If a team fails to send judges, the organizing committee will
+  arrange for judges them and charge 500 USD." Water polo asks for one per team
+  per gender — two obligations, not one, so a team that brought two referees of
+  the same gender has still met only half of it. Artistic swimming asks for
+  two; the Asian Age Group for one judge *or* a technical controller. Set the
+  minimum, the maximum and the charge beside each discipline's squad limits,
+  and the portal says which teams are short and why. Raising the charge puts a
+  priced line on that team's own invoice, and naming a judge later takes it
+  straight back off — a team's judges are simply the people on its own list
+  carrying a judging accreditation, so nothing is entered twice.
 - **Squad limits are optional, and count the way regulations write them.**
   Leave a limit blank and nothing is enforced. Where a regulation sets one —
   "Swimming: maximum of 50 participants, including 6 officials" — athletes and

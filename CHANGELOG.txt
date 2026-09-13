@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 23,143. The dependency list has not
+The file started at 1,230 lines and is now 23,541. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,20 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Track the judges each team owes, and charge for the ones they don't send — 653 checks
+-------------------------------------------------------------------------------------
+
+"Each team must send a minimum of one and a maximum of two judges to
+participate. If a team fails to send judges, the organizing committee will
+arrange for judges them and charge 500 USD." The same obligation is written
+four different ways across these regulations — water polo wants one per team
+per gender, artistic swimming two, the Asian Age Group one judge or a
+technical controller — so it is a per-discipline setting rather than a rule. A
+team's judges are the people already on its own list carrying a judging
+accreditation, so nothing is entered twice. Who is short, and why, is one
+screen; raising the charge puts a priced line on that team's invoice, and
+naming a judge later takes it off again.
 
 Work out the heats and lanes — 641 checks
 -----------------------------------------
