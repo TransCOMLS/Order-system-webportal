@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (895 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (909 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -323,6 +323,36 @@ clipboard on a beach.
   the classification rather than being overwritten by it.
 - **It all prints**: the races with their courses and cover, every water reading
   with what it meant, and the classification beside the finish order.
+
+### The record book
+
+Records used to be held per competition, so a federation running the same
+championship every year retyped its record book each time, and a record set at
+one meet was invisible at the next.
+
+- **A record with no competition against it is a standing one.** It applies
+  everywhere, and a new competition measures against it without anyone typing
+  anything: the national book, the continental book, whatever the organisers
+  keep.
+- **Nothing rewrites the book on its own.** A swim that beat a mark is flagged
+  the moment it is filed, because that is what the scoreboard needs. The book
+  changes only when somebody signs it off — the commonest reason a record falls
+  is a mistyped time, and a book that rewrites itself from one is harder to
+  repair than one that waited.
+- **What this meet did to the book is a list you tick through**: the record, the
+  swim that beat it, the mark it beat and who held it, and by how much. A record
+  falls once even if three swimmers went under the old mark in the same race —
+  the best of them takes it.
+- **Eligibility is worked out per record, not per type.** A Singapore national
+  record and a Thai one are both "NR", and a swim eligible for one is not
+  eligible for the other, so a swimmer never takes a book they are not in.
+- **Ratifying supersedes rather than overwrites.** The old mark stays, linked to
+  the one that took it off, so a line of the book reads as a progression: who
+  held it, what they did, where and when, and what beat it years later.
+- **The book outlives the results it was read off.** Results are re-imported,
+  corrected and undone all the time; a record survives all of that.
+- **It prints** as three sheets: the book as it stands, whatever is waiting to be
+  ratified, and every mark that has ever been superseded.
 
 ### Medal ceremonies
 
@@ -1000,13 +1030,11 @@ current one.
   charge rather than redirecting and waiting on a webhook.
 - Emailing a customer their temporary password: an administrator reads it off
   the screen once and passes it on.
-- A standing records database across meets: records are held per competition
-  (plus any marked as applying everywhere), not accumulated from past results.
 
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 895 checks: signup for both account types (and that signup
+database and runs 909 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1027,8 +1055,8 @@ that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
 deadlines that hang off it, relay squads and the legs they swim, dive sheets
 and the judges' panels that score them, medal ceremonies and the podium the
-minus one rule leaves, open water from the course to the classification, and
-the certificates. It makes no network calls.
+minus one rule leaves, open water from the course to the classification, the
+record book and what a meet does to it, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

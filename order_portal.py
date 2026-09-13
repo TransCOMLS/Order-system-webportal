@@ -907,6 +907,18 @@ CREATE TABLE IF NOT EXISTS competition_records (
     note           TEXT,
     eligibility    TEXT NOT NULL DEFAULT 'open',
     eligible_countries TEXT,
+    status         TEXT NOT NULL DEFAULT 'standing'
+                   CHECK (status IN ('standing','superseded')),
+    superseded_at  TEXT,
+    superseded_by  INTEGER REFERENCES competition_records(id),
+    supersedes     INTEGER REFERENCES competition_records(id),
+    -- Where the mark came from, as a plain reference rather than a foreign key:
+    -- results are re-imported, corrected and undone all the time, and a record
+    -- in the book must outlive the row it was read off rather than pinning it.
+    set_by_result_id INTEGER,
+    set_at_competition_id INTEGER REFERENCES competitions(id),
+    ratified_at    TEXT,
+    ratified_by    INTEGER REFERENCES users(id),
     created_by     INTEGER REFERENCES users(id),
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -1381,6 +1393,14 @@ COLUMN_ADDITIONS = {
     "competition_records": [
         ("eligibility", "TEXT NOT NULL DEFAULT 'open'"),
         ("eligible_countries", "TEXT"),
+        ("status", "TEXT NOT NULL DEFAULT 'standing'"),
+        ("superseded_at", "TEXT"),
+        ("superseded_by", "INTEGER REFERENCES competition_records(id)"),
+        ("supersedes", "INTEGER REFERENCES competition_records(id)"),
+        ("set_by_result_id", "INTEGER"),
+        ("set_at_competition_id", "INTEGER REFERENCES competitions(id)"),
+        ("ratified_at", "TEXT"),
+        ("ratified_by", "INTEGER REFERENCES users(id)"),
     ],
     "competition_events": [
         ("event_no", "INTEGER"),
@@ -17334,7 +17354,8 @@ def flag_records(conn, competition_id):
     """Mark every swim that went under a record we hold on file."""
     competition = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
     records = conn.execute(
-        "SELECT * FROM competition_records WHERE competition_id IS NULL OR competition_id = ?",
+        """SELECT * FROM competition_records
+           WHERE (competition_id IS NULL OR competition_id = ?) AND status = 'standing'""",
         (competition_id,)).fetchall()
     results = conn.execute(
         """SELECT r.*, e.distance AS e_distance, e.stroke AS e_stroke, e.gender AS e_gender,
@@ -17352,14 +17373,7 @@ def flag_records(conn, competition_id):
             for record in records:
                 if not record_matches(record, result, event, competition["course"]):
                     continue
-                beaten = False
-                if (record["record_seconds"] and result["result_seconds"]
-                        and result["result_seconds"] < record["record_seconds"] - 1e-9):
-                    beaten = True
-                elif (record["record_score"] and result["score"]
-                        and result["score"] > record["record_score"] + 1e-9):
-                    beaten = True
-                if not beaten:
+                if not beats_record(record, result):
                     continue
                 # The swim stands; whether it counts as *this* record is the
                 # question the regulation actually answers.
@@ -17817,6 +17831,16 @@ def record_to_json(row):
         "eligibility_label": RECORD_ELIGIBILITY.get(row["eligibility"] or "open", {}).get(
             "label", row["eligibility"]),
         "eligible_countries": row["eligible_countries"],
+        "status": row["status"] or "standing",
+        "standing": (row["status"] or "standing") == "standing",
+        # Where the mark came from and what it replaced, so a book that has run
+        # for years reads as a progression rather than a list.
+        "superseded_at": row["superseded_at"], "superseded_by": row["superseded_by"],
+        "supersedes": row["supersedes"],
+        "set_by_result_id": row["set_by_result_id"],
+        "set_at_competition_id": row["set_at_competition_id"],
+        "ratified_at": row["ratified_at"],
+        "book": "standing" if row["competition_id"] is None else "this competition",
     }
 
 
@@ -17826,32 +17850,28 @@ def list_records(competition_id):
     conn = db()
     competition = load_competition(conn, competition_id)
     require_results_access(conn, competition, g.current_user)
+    include_history = request.args.get("history") == "1"
+    clause = "" if include_history else " AND status = 'standing'"
     rows = conn.execute(
-        """SELECT * FROM competition_records WHERE competition_id IS NULL OR competition_id = ?
-           ORDER BY discipline, gender, distance, stroke""", (competition_id,)).fetchall()
+        f"""SELECT * FROM competition_records
+            WHERE (competition_id IS NULL OR competition_id = ?){clause}
+            ORDER BY discipline, gender, distance, stroke, status, superseded_at DESC""",
+        (competition_id,)).fetchall()
     return jsonify({"items": [record_to_json(r) for r in rows],
                     "types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER],
-                    "eligibility": RECORD_ELIGIBILITY})
+                    "eligibility": RECORD_ELIGIBILITY,
+                    "standing": sum(1 for r in rows if r["status"] == "standing")})
 
 
-@app.post("/api/competitions/<int:competition_id>/records")
-@require_auth
-@require_role(*STAFF_ROLES)
-def add_record(competition_id):
-    """The mark a swim has to beat. Meet records, national records, whatever
-    the organisers publish — a result faster than one of these gets flagged."""
-    conn = db()
-    load_competition(conn, competition_id)
-    data = body()
+def insert_record(conn, data, competition_id=None, event=None, user_id=None):
+    """Put a mark on the book — this competition's, or the standing one.
+
+    The same validation either way: a record that applies everywhere is a
+    record with no competition against it, and nothing else about it differs.
+    """
     record_type = (clean_text(data.get("record_type"), max_length=8) or "MR").upper()
     if record_type not in RECORD_TYPES:
         raise ApiError(f"Record type must be one of {', '.join(RECORD_ORDER)}")
-    event = None
-    if data.get("competition_event_id"):
-        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
-                             (data["competition_event_id"], competition_id)).fetchone()
-        if not event:
-            raise NotFound("That event isn't on this competition's programme")
     time_text, seconds = parse_result_time(data.get("record_time"))
     score = parse_number(data.get("record_score"))
     if seconds is None and score is None:
@@ -17888,12 +17908,271 @@ def add_record(competition_id):
          clean_text(data.get("holder"), "Holder", max_length=120),
          clean_text(data.get("country"), max_length=60), time_text, seconds, score,
          clean_text(data.get("set_on"), max_length=10), clean_text(data.get("set_at"), max_length=120),
-         clean_text(data.get("note"), max_length=300), eligibility, countries, g.current_user["sub"]))
+         clean_text(data.get("note"), max_length=300), eligibility, countries, user_id))
+    return cur.lastrowid, record_type, time_text or score
+
+
+@app.post("/api/competitions/<int:competition_id>/records")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_record(competition_id):
+    """The mark a swim has to beat at this meet. Meet records, national records,
+    whatever the organisers publish — a result faster than one gets flagged."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    event = None
+    if data.get("competition_event_id"):
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (data["competition_event_id"], competition_id)).fetchone()
+        if not event:
+            raise NotFound("That event isn't on this competition's programme")
+    record_id, record_type, mark = insert_record(conn, data, competition_id, event,
+                                                 g.current_user["sub"])
     flag_records(conn, competition_id)
-    audit(conn, "record.add", "competition", competition_id, f"{record_type} {time_text or score}")
+    audit(conn, "record.add", "competition", competition_id, f"{record_type} {mark}")
     conn.commit()
-    row = conn.execute("SELECT * FROM competition_records WHERE id = ?", (cur.lastrowid,)).fetchone()
+    row = conn.execute("SELECT * FROM competition_records WHERE id = ?", (record_id,)).fetchone()
     return jsonify(record_to_json(row)), 201
+
+
+@app.post("/api/records")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_standing_record():
+    """Put a mark on the standing book, where it applies to every meet.
+
+    This is the national record book, or the continental one: it belongs to
+    nobody's championship and outlives all of them.
+    """
+    conn = db()
+    data = body()
+    record_id, record_type, mark = insert_record(conn, data, None, None, g.current_user["sub"])
+    audit(conn, "record.standing", "record", record_id, f"{record_type} {mark}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_records WHERE id = ?", (record_id,)).fetchone()
+    return jsonify(record_to_json(row)), 201
+
+
+# ---- the standing record book -------------------------------------------------
+#
+# Records were held per competition, so a federation running the same
+# championship every year retyped its record book each time, and a record set
+# at one meet was invisible at the next. A record with no competition against
+# it is a standing one: it applies everywhere, it is what a new competition
+# measures against without anybody typing it, and a swim that beats it
+# supersedes it rather than being flagged and forgotten.
+#
+# Nothing here rewrites the book on its own. A swim that beat a record is
+# flagged the moment it is filed, which is what the scoreboard needs, but the
+# book changes only when somebody ratifies it — because the commonest reason a
+# record falls is a mistyped time, and a book that rewrites itself from one is
+# harder to repair than one that waited.
+
+
+def record_candidates(conn, competition_id):
+    """Swims at this competition that beat a standing record and would take it.
+
+    Only a record the swimmer was actually eligible for: a swim flagged as
+    *recorded* rather than recognised — an international athlete under a
+    national record — never takes the book.
+    """
+    competition = conn.execute("SELECT * FROM competitions WHERE id = ?",
+                               (competition_id,)).fetchone()
+    records = {r["id"]: r for r in conn.execute(
+        """SELECT * FROM competition_records
+           WHERE (competition_id IS NULL OR competition_id = ?) AND status = 'standing'""",
+        (competition_id,))}
+    results = conn.execute(
+        """SELECT r.*, e.distance AS e_distance, e.stroke AS e_stroke, e.gender AS e_gender,
+                  e.relay_count AS e_relay
+           FROM competition_results r LEFT JOIN competition_events e ON e.id = r.competition_event_id
+           WHERE r.competition_id = ? AND r.record_flag IS NOT NULL AND r.record_flag <> ''""",
+        (competition_id,)).fetchall()
+    # The best swim per record, because a record falls once even if three
+    # swimmers went under the old mark in the same race.
+    #
+    # Eligibility is worked out per record rather than read off the flag: two
+    # records can share a type — a Singapore national record and a Thai one are
+    # both "NR" — and a swim eligible for one is not eligible for the other.
+    best = {}
+    for result in results:
+        event = ({"distance": result["e_distance"], "stroke": result["e_stroke"],
+                  "gender": result["e_gender"], "relay_count": result["e_relay"]}
+                 if result["competition_event_id"] else None)
+        countries = None
+        for record in records.values():
+            if not record_matches(record, result, event, competition["course"]):
+                continue
+            if not beats_record(record, result):
+                continue
+            if countries is None:
+                countries = swim_nationalities(conn, result)
+            if not record_is_open_to(record, countries)[0]:
+                continue
+            current = best.get(record["id"])
+            if current is None or better_mark(result, current["result"]):
+                best[record["id"]] = {"record": record, "result": result}
+    out = []
+    for item in best.values():
+        record, result = item["record"], item["result"]
+        out.append({
+            "record_id": record["id"], "record_type": record["record_type"],
+            "record_label": RECORD_TYPES.get(record["record_type"], record["record_type"]),
+            "event_name": result["event_name"], "age_group": result["age_group"],
+            "book": "standing" if record["competition_id"] is None else "this competition",
+            "standing_mark": record["record_time"] or record["record_score"],
+            "standing_holder": record["holder"], "standing_set_on": record["set_on"],
+            "result_id": result["id"], "athlete_name": result["athlete_name"] or result["team_name"],
+            "team_name": result["team_name"], "country": result["country"],
+            "new_mark": result["result_time"] or result["score"],
+            "improvement": (round(record["record_seconds"] - result["result_seconds"], 2)
+                            if record["record_seconds"] and result["result_seconds"] else None),
+        })
+    out.sort(key=lambda c: (RECORD_ORDER.index(c["record_type"])
+                            if c["record_type"] in RECORD_ORDER else 99, c["event_name"] or ""))
+    return out
+
+
+def beats_record(record, result):
+    """Did this swim go under the mark — faster on the clock, higher on points?"""
+    if (record["record_seconds"] and result["result_seconds"]
+            and result["result_seconds"] < record["record_seconds"] - 1e-9):
+        return True
+    return bool(record["record_score"] and result["score"]
+                and result["score"] > record["record_score"] + 1e-9)
+
+
+def better_mark(candidate, incumbent):
+    """Lower time wins; where there is no time, higher score wins."""
+    if candidate["result_seconds"] is not None and incumbent["result_seconds"] is not None:
+        return candidate["result_seconds"] < incumbent["result_seconds"]
+    if candidate["score"] is not None and incumbent["score"] is not None:
+        return candidate["score"] > incumbent["score"]
+    return False
+
+
+@app.get("/api/competitions/<int:competition_id>/records/candidates")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_record_candidates(competition_id):
+    """What this meet has done to the book, before anybody signs it off."""
+    conn = db()
+    load_competition(conn, competition_id)
+    candidates = record_candidates(conn, competition_id)
+    return jsonify({"items": candidates, "count": len(candidates)})
+
+
+@app.post("/api/competitions/<int:competition_id>/records/ratify")
+@require_auth
+@require_role(*STAFF_ROLES)
+def ratify_records(competition_id):
+    """Put the meet's records into the book.
+
+    Each one supersedes the mark it beat rather than overwriting it, so the
+    progression of a record is readable years later: who held it, what they
+    did, where, and what took it off them.
+    """
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    candidates = record_candidates(conn, competition_id)
+    wanted = data.get("record_ids")
+    if wanted is not None:
+        if not isinstance(wanted, list):
+            raise ApiError("Send record_ids as a list, or leave it out to ratify all of them")
+        keep = {int(r) for r in wanted}
+        candidates = [c for c in candidates if c["record_id"] in keep]
+    if not candidates:
+        raise ApiError("Nothing to ratify — no swim here has beaten a record on the book")
+
+    ratified = []
+    for candidate in candidates:
+        old = conn.execute("SELECT * FROM competition_records WHERE id = ?",
+                           (candidate["record_id"],)).fetchone()
+        if not old or old["status"] != "standing":
+            continue                    # somebody ratified it while this was being read
+        result = conn.execute("SELECT * FROM competition_results WHERE id = ?",
+                              (candidate["result_id"],)).fetchone()
+        cursor = conn.execute(
+            """INSERT INTO competition_records
+               (competition_id, record_type, discipline, gender, distance, stroke, relay_count,
+                course, age_group, event_code, holder, country, record_time, record_seconds,
+                record_score, set_on, set_at, note, eligibility, eligible_countries,
+                status, supersedes, set_by_result_id, set_at_competition_id,
+                ratified_at, ratified_by, created_by)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'standing',?,?,?,?,?,?)""",
+            (old["competition_id"], old["record_type"], old["discipline"], old["gender"],
+             old["distance"], old["stroke"], old["relay_count"], old["course"], old["age_group"],
+             old["event_code"],
+             result["athlete_name"] or result["team_name"],
+             result["country"] or old["country"],
+             result["result_time"], result["result_seconds"], result["score"],
+             competition_record_date(conn, competition_id), meet_name(conn, competition_id),
+             old["note"], old["eligibility"], old["eligible_countries"],
+             old["id"], result["id"], competition_id,
+             utc_now().strftime("%Y-%m-%dT%H:%M:%S"), g.current_user["sub"],
+             g.current_user["sub"]))
+        conn.execute(
+            """UPDATE competition_records SET status = 'superseded', superseded_at = ?,
+                   superseded_by = ? WHERE id = ?""",
+            (utc_now().strftime("%Y-%m-%dT%H:%M:%S"), cursor.lastrowid, old["id"]))
+        ratified.append({**candidate, "new_record_id": cursor.lastrowid})
+    # The book moved, so what this meet's swims are measured against moved too.
+    flag_records(conn, competition_id)
+    audit(conn, "record.ratify", "competition", competition_id, f"{len(ratified)} record(s)")
+    conn.commit()
+    return jsonify({"ratified": len(ratified), "items": ratified}), 201
+
+
+def meet_name(conn, competition_id):
+    row = conn.execute("SELECT name, city FROM competitions WHERE id = ?",
+                       (competition_id,)).fetchone()
+    if not row:
+        return None
+    return ", ".join(x for x in (row["name"], row["city"]) if x)
+
+
+def competition_record_date(conn, competition_id):
+    """The day a record was set: the meet's start date, unless it has ended."""
+    row = conn.execute("SELECT start_date, end_date FROM competitions WHERE id = ?",
+                       (competition_id,)).fetchone()
+    return (row["start_date"] or row["end_date"]) if row else None
+
+
+@app.get("/api/records")
+@require_auth
+def standing_record_book():
+    """The book itself, across every meet — and the progression of any line in it."""
+    conn = db()
+    clauses, params = ["competition_id IS NULL"], []
+    for key, column in (("discipline", "discipline"), ("gender", "gender"),
+                        ("record_type", "record_type"), ("course", "course")):
+        value = request.args.get(key)
+        if value:
+            clauses.append(f"{column} = ?")
+            params.append(value)
+    if request.args.get("history") != "1":
+        clauses.append("status = 'standing'")
+    rows = conn.execute(
+        f"""SELECT * FROM competition_records WHERE {' AND '.join(clauses)}
+            ORDER BY discipline, record_type, gender, distance, stroke, course,
+                     status, superseded_at DESC""", params).fetchall()
+    items = [record_to_json(r) for r in rows]
+    by_line = {}
+    for row, item in zip(rows, items):
+        key = (row["record_type"], row["discipline"], row["gender"], row["distance"],
+               row["stroke"], row["relay_count"], row["course"], row["age_group"])
+        by_line.setdefault(key, []).append(item)
+    return jsonify({
+        "items": items,
+        "lines": [{"key": " · ".join(str(p) for p in key if p is not None),
+                   "standing": next((i for i in group if i["standing"]), None),
+                   "history": [i for i in group if not i["standing"]]}
+                  for key, group in by_line.items()],
+        "types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER],
+        "count": len(items),
+    })
 
 
 @app.delete("/api/records/<int:record_id>")
@@ -17954,6 +18233,9 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "records": {"label": "Record book", "scope": "all",
+                "about": "The standing book this meet measured against, what this meet did to it, "
+                         "and the progression of every line that has ever changed."},
     "open_water": {"label": "Open water", "scope": "all",
                    "about": "The course, every water-temperature reading with what it meant, the "
                             "safety cover on the water, and the official classification."},
@@ -18046,7 +18328,7 @@ def competition_report(competition_id, kind):
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
                "timetable": _timetable_report, "doping": _doping_report,
                "dives": _dives_report, "ceremonies": _ceremony_report,
-               "open_water": _open_water_report}[kind]
+               "open_water": _open_water_report, "records": _record_book_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -18121,6 +18403,51 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _record_book_report(conn, competition, _delegation_ids):
+    """The book as it stands, what this meet did to it, and every progression."""
+    rows = conn.execute(
+        """SELECT * FROM competition_records
+           WHERE competition_id IS NULL OR competition_id = ?
+           ORDER BY discipline, record_type, gender, distance, stroke, course,
+                    status, superseded_at DESC""", (competition["id"],)).fetchall()
+    headers = ["Book", "Record", "Event", "Age group", "Course", "Mark", "Holder", "Country",
+               "Set on", "Set at", "Open to", "Standing"]
+
+    def event_label(row):
+        if row["event_code"]:
+            return row["event_code"]
+        relay = f"{row['relay_count']} × " if (row["relay_count"] or 1) > 1 else ""
+        return (f"{GENDER_LABELS.get(row['gender'], row['gender'])} {relay}"
+                f"{row['distance'] or ''} {STROKES.get(row['stroke'] or '', row['stroke'] or '')}").strip()
+
+    def line(row):
+        return [("Standing" if row["competition_id"] is None else competition["name"]),
+                RECORD_TYPES.get(row["record_type"], row["record_type"]),
+                event_label(row), row["age_group"] or "", row["course"] or "",
+                short_time(row["record_time"], "")
+                or (f"{row['record_score']:g}" if row["record_score"] is not None else ""),
+                row["holder"] or "", row["country"] or "", row["set_on"] or "", row["set_at"] or "",
+                RECORD_ELIGIBILITY.get(row["eligibility"] or "open", {}).get("label", ""),
+                "yes" if (row["status"] or "standing") == "standing" else
+                f"superseded {(row['superseded_at'] or '')[:10]}"]
+
+    standing = [line(r) for r in rows if (r["status"] or "standing") == "standing"]
+    history = [line(r) for r in rows if (r["status"] or "standing") != "standing"]
+    waiting = [[c["record_label"], c["event_name"], c["athlete_name"] or "", c["team_name"] or "",
+                short_time(c["new_mark"], "") if isinstance(c["new_mark"], str) else c["new_mark"],
+                short_time(c["standing_mark"], "") if isinstance(c["standing_mark"], str)
+                else c["standing_mark"],
+                c["standing_holder"] or "", c["book"],
+                f"{c['improvement']:.2f} s" if c["improvement"] else ""]
+               for c in record_candidates(conn, competition["id"])]
+    sheets = [("The book", headers, standing),
+              ("Waiting to be ratified",
+               ["Record", "Event", "Swimmer", "Team", "New mark", "Mark it beat", "Held by",
+                "Book", "By"], waiting),
+              ("Superseded", headers, history)]
+    return "Record book", headers, standing, sheets
 
 
 def _open_water_report(conn, competition, _delegation_ids):
@@ -26035,12 +26362,31 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <div id="rec-countries-field" style="display:none;">
               <label for="rec-countries">Countries it is open to</label>
               <input id="rec-countries" type="text" placeholder="Thailand, Singapore, Malaysia" /></div>
-            <div style="display:flex;align-items:flex-end;"><button class="small primary" id="add-record-btn">Add record</button></div>
+            <div style="display:flex;align-items:flex-end;gap:8px;">
+              <button class="small primary" id="add-record-btn">Add record</button></div>
           </div>
           <div id="rec-eligibility-note" class="muted" style="font-size:12.5px;"></div>
+          <label class="check" style="margin-top:6px;"><input type="checkbox" id="rec-standing" />
+            Put it on the <strong>standing book</strong> instead, where it applies to every meet
+            &mdash; a national or continental record, not this championship's</label>
           <div id="record-error" class="field-error" style="display:none"></div>
         </div>
-        <div class="card section-title"><h2>On file</h2><div id="records-list">Loading&hellip;</div></div>
+        <div class="card section-title" id="ratify-card" style="display:none;">
+          <div class="card-head"><h2>Records this meet has set</h2>
+            <span class="muted" id="ratify-note"></span></div>
+          <p class="muted" style="margin-top:-6px;">A swim that beat a mark on the book is flagged the
+            moment it is filed, which is what the scoreboard needs. The book itself changes only when
+            somebody signs it off &mdash; the commonest reason a record falls is a mistyped time, and a
+            book that rewrites itself from one is harder to repair than one that waited.</p>
+          <div id="ratify-list"></div>
+          <div class="actions"><button class="small primary" id="ratify-btn">Put them in the book</button></div>
+          <div id="ratify-error" class="field-error" style="display:none"></div>
+        </div>
+        <div class="card section-title">
+          <div class="card-head"><h2>On file</h2>
+            <label class="check"><input type="checkbox" id="rec-history" />
+              Show the marks these replaced</label></div>
+          <div id="records-list">Loading&hellip;</div></div>
       </div>
 
       <div id="pane-imports" style="display:none;">
@@ -26305,7 +26651,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     async function loadRecords() {
-      try { records = await api(`/api/competitions/${competitionId}/records`); }
+      const history = $("rec-history") && $("rec-history").checked ? "?history=1" : "";
+      try { records = await api(`/api/competitions/${competitionId}/records${history}`); }
       catch (e) { $("records-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
       if (!records) return;
       if (records.eligibility && !$("rec-eligibility").options.length) {
@@ -26330,8 +26677,11 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         ? `<div class="empty-state">No records on file. Results are still ranked and given medals without them.</div>`
         : `<table class="data"><thead><tr><th>Record</th><th>Event</th><th class="num">Mark</th><th>Held by</th>
              <th>When</th>${isStaff(user) ? "<th></th>" : ""}</tr></thead><tbody>` +
-          records.items.map((r) => `<tr>
+          records.items.map((r) => `<tr${r.standing ? "" : ' class="muted"'}>
             <td><span class="badge">${esc(r.record_type)}</span> <span class="muted">${esc(r.record_label)}</span>
+              <div class="muted">${r.book === "standing"
+                ? "on the standing book" : "this championship only"}${r.standing
+                ? "" : ` · superseded ${r.superseded_at ? formatDate(r.superseded_at) : ""}`}</div>
               ${r.eligibility && r.eligibility !== "open"
                 ? `<div class="muted">${esc(r.eligibility === "national"
                     ? `${r.country || "National"} athletes only`
@@ -26339,8 +26689,9 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <td>${esc(r.event_code || "")}<div class="muted">${[r.distance ? `${r.distance}m` : "",
                  r.stroke_label || "", r.gender === "X" ? "" : (r.gender === "M" ? "Men" : "Women")]
                  .filter(Boolean).join(" · ")}</div></td>
-            <td class="num nowrap">${esc(r.record_time || (r.record_score !== null && r.record_score !== undefined
-                 ? Number(r.record_score).toFixed(2) : ""))}</td>
+            <td class="num nowrap">${esc(r.record_time ? shortTime(r.record_time)
+                 : (r.record_score !== null && r.record_score !== undefined
+                    ? Number(r.record_score).toFixed(2) : ""))}</td>
             <td>${esc(r.holder || "")}<div class="muted">${esc(r.country || "")}</div></td>
             <td class="muted nowrap">${r.set_on ? formatDate(r.set_on) : ""}<div>${esc(r.set_at || "")}</div></td>
             ${isStaff(user) ? `<td class="num"><button class="link" data-rec="${r.id}">Remove</button></td>` : ""}
@@ -26354,8 +26705,20 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     $("add-record-btn").addEventListener("click", () => guard("record-error", async () => {
-      await api(`/api/competitions/${competitionId}/records`, { method: "POST", body: JSON.stringify({
-        record_type: $("rec-type").value, competition_event_id: $("rec-event").value || null,
+      // A record with no competition against it is a standing one: it applies
+      // to every meet, which is what a national record book is.
+      const standing = $("rec-standing").checked;
+      const chosen = standing ? null : ($("rec-event").value || null);
+      const event = (events || []).find((e) => String(e.id) === $("rec-event").value);
+      await api(standing ? "/api/records" : `/api/competitions/${competitionId}/records`,
+        { method: "POST", body: JSON.stringify({
+        record_type: $("rec-type").value, competition_event_id: chosen,
+        discipline: standing && event ? event.discipline : undefined,
+        gender: standing && event ? event.gender : undefined,
+        distance: standing && event ? event.distance : undefined,
+        stroke: standing && event ? event.stroke : undefined,
+        relay_count: standing && event ? event.relay_count : undefined,
+        age_group: standing && event ? event.age_group : undefined,
         holder: $("rec-holder").value, country: $("rec-country").value,
         record_time: $("rec-time").value || null, record_score: $("rec-score").value || null,
         set_on: $("rec-date").value || null, set_at: $("rec-at").value || null,
@@ -26363,7 +26726,37 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         eligible_countries: $("rec-countries").value || null }) });
       ["rec-holder", "rec-country", "rec-time", "rec-score", "rec-at", "rec-countries"]
         .forEach((id) => { $(id).value = ""; });
-      await loadRecords(); await loadResults();
+      await loadRecords(); await loadResults(); await loadRatify();
+    }));
+    if ($("rec-history")) {
+      $("rec-history").addEventListener("change", () => guard("error", loadRecords));
+    }
+
+    /* ---------- what this meet did to the book ---------- */
+    async function loadRatify() {
+      if (!isStaff(user)) return;
+      try {
+        const data = await api(`/api/competitions/${competitionId}/records/candidates`);
+        show("ratify-card", data.count > 0);
+        $("ratify-note").textContent = data.count
+          ? `${data.count} record(s) waiting to be signed off` : "";
+        $("ratify-list").innerHTML = data.items.map((c) => `<div style="margin-bottom:6px;">
+            <label class="check"><input type="checkbox" data-ratify="${c.record_id}" checked />
+              <strong>${esc(c.record_label)}</strong> &mdash; ${esc(c.event_name || "")}:
+              ${esc(c.athlete_name || "")} ${esc(shortTime(c.new_mark))}, beating
+              ${esc(shortTime(c.standing_mark))} held by ${esc(c.standing_holder || "—")}
+              ${c.improvement ? `<span class="muted">by ${c.improvement.toFixed(2)} s</span>` : ""}
+              <span class="muted">(${esc(c.book)})</span></label></div>`).join("");
+      } catch (e) { show("ratify-card", false); }
+    }
+    $("ratify-btn").addEventListener("click", () => guard("ratify-error", async () => {
+      const ids = [...document.querySelectorAll("[data-ratify]:checked")]
+        .map((el) => Number(el.dataset.ratify));
+      if (!ids.length) { showError("ratify-error", "Tick the ones to put in the book."); return; }
+      const done = await api(`/api/competitions/${competitionId}/records/ratify`,
+        { method: "POST", body: JSON.stringify({ record_ids: ids }) });
+      await loadRatify(); await loadRecords(); await loadResults();
+      showError("ratify-error", `${done.ratified} record(s) are now on the book.`);
     }));
 
     async function loadImports() {
@@ -26430,7 +26823,10 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         ["results", "medals", "card", "dives", "records", "imports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "medals") await loadMedals();
-        if (btn.dataset.pane === "records" && !records) await loadRecords();
+        if (btn.dataset.pane === "records") {
+          if (!records) await loadRecords();
+          await loadRatify();
+        }
         if (btn.dataset.pane === "imports") await loadImports();
         if (btn.dataset.pane === "dives") await guard("dive-pick-error", loadDiveSheets);
       });
@@ -28916,6 +29312,78 @@ def run_selftest():
         check("and a meet record is open to whoever swims fastest",
               record_is_open_to(open_record, ["Japan"])[0] is True)
 
+        # --- the standing record book ----------------------------------------------------
+        # A record with no competition against it applies everywhere, so the
+        # next meet measures against it without anybody retyping the book.
+        status, standing = call("POST", "/api/records", admin_token,
+                                {"record_type": "NR", "discipline": "swimming", "gender": "M",
+                                 "distance": 50, "stroke": "FREE", "course": "LCM",
+                                 "record_time": "23.10", "holder": "P. Wattana",
+                                 "country": "Singapore", "eligibility": "national",
+                                 "set_on": "2023-06-01", "set_at": "National Championships 2023"})
+        check("a record can be put on the standing book rather than on one meet",
+              status == 201 and standing["book"] == "standing" and standing["standing"],
+              {"book": standing.get("book"), "id": standing.get("id")})
+        status, book = call("GET", "/api/records", staff_token)
+        check("and the book reads back on its own, across every meet",
+              status == 200 and any(r["id"] == standing["id"] for r in book["items"]), book["count"])
+        status, here = call("GET", f"/api/competitions/{comp_id}/records", staff_token)
+        check("a competition measures against the standing book without being told to",
+              any(r["id"] == standing["id"] and r["book"] == "standing" for r in here["items"]),
+              [r["book"] for r in here["items"]])
+
+        status, candidates = call("GET", f"/api/competitions/{comp_id}/records/candidates",
+                                  staff_token)
+        taking = [c for c in candidates["items"] if c["record_id"] == standing["id"]]
+        check("a swim that beat it is offered to the book, with what it would replace",
+              len(taking) == 1 and taking[0]["standing_holder"] == "P. Wattana"
+              and taking[0]["improvement"] > 0,
+              [(c["record_label"], c["athlete_name"], c["new_mark"]) for c in candidates["items"]])
+        check("but the book has not moved, because nobody has signed it off",
+              call("GET", "/api/records", staff_token)[1]["items"][0]["holder"] == "P. Wattana",
+              call("GET", "/api/records", staff_token)[1]["items"][0])
+
+        status, ratified = call("POST", f"/api/competitions/{comp_id}/records/ratify", staff_token,
+                                {"record_ids": [standing["id"]]})
+        check("ratifying it puts the new mark in the book",
+              status == 201 and ratified["ratified"] == 1, ratified)
+        status, book = call("GET", "/api/records", staff_token)
+        now_standing = [r for r in book["items"] if r["record_type"] == "NR"][0]
+        check("with the swimmer, the meet and the day it was set on it",
+              now_standing["holder"] != "P. Wattana"
+              and now_standing["set_at"].startswith("Thailand Aquatics Open")
+              and now_standing["set_by_result_id"], now_standing)
+        status, history = call("GET", "/api/records?history=1", staff_token)
+        old = [r for r in history["items"] if r["id"] == standing["id"]][0]
+        check("and the mark it beat is kept rather than overwritten",
+              old["standing"] is False and old["superseded_by"] == now_standing["id"]
+              and now_standing["supersedes"] == standing["id"],
+              {"old": old["status"], "links": (old["superseded_by"], now_standing["supersedes"])})
+        line = [l for l in history["lines"] if l["standing"]
+                and l["standing"]["id"] == now_standing["id"]][0]
+        check("so a line of the book reads as a progression",
+              len(line["history"]) == 1 and line["history"][0]["holder"] == "P. Wattana",
+              [h["holder"] for h in line["history"]])
+
+        status, again = call("POST", f"/api/competitions/{comp_id}/records/ratify", staff_token,
+                             {"record_ids": [standing["id"]]})
+        check("and there is nothing left to ratify the second time",
+              status == 400 and "Nothing to ratify" in again.get("error", ""), again)
+        status, nothing = call("GET", f"/api/competitions/{comp_id}/records/candidates", staff_token)
+        check("because the book now holds the mark the meet set",
+              all(c["record_id"] != standing["id"] for c in nothing["items"]), nothing["items"])
+        status, refused = call("POST", "/api/records", biz_admin_token,
+                               {"record_type": "NR", "record_time": "20.00", "holder": "Nobody"})
+        check("a team does not write the record book", status == 403, refused)
+        response = client.get(f"/api/competitions/{comp_id}/reports/records?format=xlsx",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        pages = zipfile.ZipFile(io.BytesIO(response.data))
+        text = "".join(pages.read(n).decode() for n in pages.namelist()
+                       if n.startswith("xl/worksheets/"))
+        check("the book prints with its history and whatever is waiting to be ratified",
+              response.status_code == 200 and "P. Wattana" in text and "Jonas Lee" in text
+              and "superseded" in text, pages.namelist())
+
         # --- who may see them ----------------------------------------------------------
         status, _ = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)
         check("teams can't see results before they're published", status == 403, status)
@@ -28970,6 +29438,13 @@ def run_selftest():
         status, again = call("GET", f"/api/competitions/{comp_id}/results", staff_token)
         check("and re-importing replaces the race instead of doubling it",
               again["count"] == seen["count"], (again["count"], seen["count"]))
+        # The record book is not held hostage by the rows it was read off: a
+        # re-import throws those rows away and the book still stands.
+        status, book_after = call("GET", "/api/records", staff_token)
+        check("a ratified record survives the result it came from being re-imported",
+              any(r["record_type"] == "NR" and r["standing"]
+                  and r["set_at_competition_id"] == comp_id for r in book_after["items"]),
+              [(r["record_type"], r["holder"], r["standing"]) for r in book_after["items"]])
 
         # --- files we can't read ----------------------------------------------------------
         response = client.post(f"/api/competitions/{comp_id}/results/import",

@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **31,524**. The dependency list
+The file started at **1,230 lines** and is now **31,999**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,32 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### A record book that carries across meets — 909 checks
+Records were held per competition, so a federation running the same
+championship every year retyped its record book each time, and a record set at
+one meet was invisible at the next. That was the last line in the README's
+"not yet built" list.
+
+A record with no competition against it is now a standing one: it applies
+everywhere, and a new meet measures against it without anybody typing it. What
+a meet has done to the book is a list staff tick through — the record, the swim
+that beat it, the mark it beat and by how much — and nothing moves until it is
+signed off, because the commonest reason a record falls is a mistyped time.
+Ratifying supersedes rather than overwrites, so a line reads as a progression:
+who held it, what they did, where and when, and what took it off them.
+
+Two things it turned up:
+
+- Eligibility was being read off the record *type*, which is wrong the moment
+  two books share one: a Singapore national record and a Thai one are both
+  "NR". It is now worked out per record, so a swimmer never takes a book they
+  are not in.
+- A ratified record pinned the result row it was read off, which made
+  re-importing that meet's results fail outright. The book has to outlive the
+  rows it was read from — results are re-imported, corrected and undone all the
+  time — so that reference is a plain pointer now, with a test that re-imports
+  and checks the book still stands.
 
 ### Load test and re-audit the whole thing — 895 checks
 No new feature: a pass over everything built so far, at championship scale.
