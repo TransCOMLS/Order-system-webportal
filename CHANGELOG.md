@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **22,311**. The dependency list
+The file started at **1,230 lines** and is now **23,143**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,23 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Work out the heats and lanes — 641 checks
+The job between entries closing and the first race, and the one thing the
+portal could read but never produce. Lanes fill from the middle outwards as
+World Aquatics SW 3.1.2 says; the heats run slowest-first for timed finals
+("from the slowest to fastest"), circle-seeded for preliminaries, or
+fastest-first where a session needs it. Heats are filled evenly with the odd
+swimmers in heat one, and an entry with no time seeds last.
+
+A final is seeded off what actually happened in the heats, including the cap
+some championships put on it — "should there be more than two (2) foreign
+swimmers who finish within the top (8) positions at the Heats, only the top two
+(2) fastest foreign swimmers would compete in the Final" — with the freed
+places going down the list and the swimmers kept out named, with the reason.
+Re-seeding after a withdrawal drops that swimmer; the referee can move anybody
+by hand, and a lane already taken is refused. A whole session seeds in one
+press and prints as a start list in CSV, Excel or PDF.
 
 ### Tell a recognised record from a recorded one — 615 checks
 "If the athlete is an international participant, the time will not be

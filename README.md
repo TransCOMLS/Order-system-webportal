@@ -266,6 +266,41 @@ separately and carries what a sanctioned event needs:
   receipts issued against it and the check code on each; paying the booking
   settles the invoice.
 
+### Start lists
+
+Between entries closing and the first race sits the one job the portal could
+not do: working out who swims in which heat and which lane. It has the seed
+times already — "the individual best timings must be submitted with the
+official entry form for lane allocation purposes" — so it does the arithmetic.
+
+- **Lanes fill from the middle outwards**, the fastest swimmer in each heat
+  taking the centre lane: 4, 5, 3, 6, 2, 7, 1, 8 in an eight-lane pool, 5, 6,
+  4, 7, 3, 8, 2, 9, 1, 10 in a ten. That part is World Aquatics SW 3.1.2 and
+  never varies. What varies is the order the heats run in, and that is a
+  setting:
+  - **Timed finals, slowest heat first** — "competitors shall be placed in
+    graduated time order, from the slowest to fastest", so the fastest heat
+    swims last.
+  - **Circle seeded** — the World Aquatics way of running preliminaries: the
+    three fastest go into the last three heats, one each, then the next three,
+    so no single heat is stacked.
+  - **Fastest heat first**, where a session has to close on the slower events.
+- **Heats are filled evenly** and the odd swimmers go into heat one, so nobody
+  is ever left swimming alone in the last heat. An entry with no time seeds
+  last, behind every time.
+- **A final is seeded off the heats**, with the cap some championships put on
+  it: "should there be more than two (2) foreign swimmers who finish within the
+  top (8) positions at the Heats, only the top two (2) fastest foreign swimmers
+  would compete in the Final." The places a cap frees go to the next swimmers
+  down, and the swimmers it kept out are listed with the reason rather than
+  quietly disappearing.
+- **A withdrawal takes that swimmer off the start list** — seed the event again
+  and they are gone, which is the whole point of recording withdrawals before
+  the session starts. The referee can also move anybody by hand, and a lane
+  that is already taken is refused.
+- **A whole session seeds in one go**, and the result prints as a start list in
+  CSV, Excel or PDF — one sheet per session, the sheet the referee holds.
+
 ### Results, medals and records
 
 `/results.html` is the scoreboard, and the place staff load results from

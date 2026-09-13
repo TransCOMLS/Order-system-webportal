@@ -246,6 +246,11 @@ CREATE TABLE IF NOT EXISTS competitions (
     team_withdrawal_fee_late REAL NOT NULL DEFAULT 0,
     withdrawals_to    TEXT NOT NULL DEFAULT 'referee',
     draw_at           TEXT,
+    lanes             INTEGER NOT NULL DEFAULT 8,
+    seeding_style     TEXT NOT NULL DEFAULT 'slowest_first',
+    final_places      INTEGER NOT NULL DEFAULT 8,
+    foreign_final_cap INTEGER,
+    host_country      TEXT,
     protest_window_minutes INTEGER NOT NULL DEFAULT 30,
     protest_deposit   REAL NOT NULL DEFAULT 0,
     protests_to       TEXT NOT NULL DEFAULT 'referee',
@@ -512,6 +517,28 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     decision_note        TEXT,
     reinstate_entries    TEXT,
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS heat_assignments (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id       INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    athlete_entry_id     INTEGER REFERENCES athlete_entries(id),
+    delegation_id        INTEGER REFERENCES delegations(id),
+    participant_id       INTEGER REFERENCES participants(id),
+    round                TEXT NOT NULL DEFAULT 'TIM',
+    heat                 INTEGER NOT NULL,
+    lane                 INTEGER NOT NULL,
+    seed_rank            INTEGER,
+    athlete_name         TEXT,
+    team_name            TEXT,
+    country              TEXT,
+    seed_time            TEXT,
+    seed_seconds         REAL,
+    seed_source          TEXT,
+    note                 TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_event_id, round, heat, lane)
 );
 
 CREATE TABLE IF NOT EXISTS protests (
@@ -896,6 +923,8 @@ CREATE INDEX IF NOT EXISTS idx_withdrawals_competition ON withdrawals(competitio
 CREATE INDEX IF NOT EXISTS idx_withdrawals_delegation ON withdrawals(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_protests_competition ON protests(competition_id);
 CREATE INDEX IF NOT EXISTS idx_protests_delegation ON protests(delegation_id);
+CREATE INDEX IF NOT EXISTS idx_heats_event ON heat_assignments(competition_event_id, round);
+CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -1005,6 +1034,11 @@ COLUMN_ADDITIONS = {
         ("team_withdrawal_fee_late", "REAL NOT NULL DEFAULT 0"),
         ("withdrawals_to", "TEXT NOT NULL DEFAULT 'referee'"),
         ("draw_at", "TEXT"),
+        ("lanes", "INTEGER NOT NULL DEFAULT 8"),
+        ("seeding_style", "TEXT NOT NULL DEFAULT 'slowest_first'"),
+        ("final_places", "INTEGER NOT NULL DEFAULT 8"),
+        ("foreign_final_cap", "INTEGER"),
+        ("host_country", "TEXT"),
         ("protest_window_minutes", "INTEGER NOT NULL DEFAULT 30"),
         ("protest_deposit", "REAL NOT NULL DEFAULT 0"),
         ("protests_to", "TEXT NOT NULL DEFAULT 'referee'"),
@@ -6270,6 +6304,12 @@ def competition_to_json(conn, row, detail=False):
         data["readiness"] = competition_readiness(conn, row)
         data["withdrawal_rules"] = competition_withdrawal_rules(row)
         data["protest_rules"] = competition_protest_rules(row)
+        data["seeding"] = {"lanes": row["lanes"], "style": row["seeding_style"],
+                           "style_label": SEEDING_STYLES.get(row["seeding_style"] or "", {}).get("label"),
+                           "final_places": row["final_places"],
+                           "foreign_final_cap": row["foreign_final_cap"],
+                           "host_country": row["host_country"] or row["country"],
+                           "styles": SEEDING_STYLES}
     return data
 
 
@@ -6443,6 +6483,22 @@ def update_competition(competition_id):
     for key in ("withdrawal_free_until", "draw_at"):
         if key in data:
             fields[key] = clean_text(data.get(key), key, max_length=25) or None
+    # The pool, and how its start lists are worked out.
+    for key in ("lanes", "final_places"):
+        if key in data:
+            value = int(data[key] or 0)
+            if value < 1:
+                raise ApiError(f"{humanise(key)} has to be at least 1")
+            fields[key] = value
+    if "foreign_final_cap" in data:
+        fields["foreign_final_cap"] = (None if str(data["foreign_final_cap"]).strip() in ("", "None")
+                                       else int(data["foreign_final_cap"]))
+    if "seeding_style" in data:
+        if data["seeding_style"] not in SEEDING_STYLES:
+            raise ApiError(f"Seeding must be one of {', '.join(SEEDING_STYLES)}")
+        fields["seeding_style"] = data["seeding_style"]
+    if "host_country" in data:
+        fields["host_country"] = clean_text(data.get("host_country"), max_length=80) or None
     # Protests: the window, the deposit, and who hears them.
     for key in ("protest_window_minutes", "appeal_window_minutes"):
         if key in data:
@@ -8588,6 +8644,437 @@ def delete_withdrawal(withdrawal_id):
 
 
 # --------------------------------------------------------------------------
+# Start lists: heats and lanes
+#
+# "The Individual best timings must be submitted with the official entry form
+#  for lane allocation purposes."     — Thailand Age Group 2026
+#
+# "All events will be timed finals in the respective age-groups and competitors
+#  shall be placed in graduated time order, from the slowest to fastest."
+#                                      — 46th SEA Age Group 2024
+#
+# "800m and 1500m Freestyle will be Timed Finals events, with the fastest Heat
+#  will be the evening session. […] The top eight (8) finishers of the Heats of
+#  each individual event is eligible to compete; should there be more than two
+#  (2) foreign swimmers who finish within the top (8) positions at the Heats,
+#  only the top two (2) fastest foreign swimmers would compete in the Final."
+#                                      — Thailand Age Group 2025 and 2026
+#
+# The portal could read heats and lanes out of a results file but never work
+# one out, which is the job between entries closing and the first race. All of
+# it is arithmetic on the seed times that are already on file.
+# --------------------------------------------------------------------------
+
+# Lanes fill from the middle outwards — the fastest swimmer takes the centre
+# lane, and each next one alternates to the side. World Aquatics SW 3.1.2.
+def lane_order(lanes):
+    lanes = max(1, int(lanes or 8))
+    middle = (lanes + 1) // 2                 # 8 lanes -> 4; 10 -> 5; 6 -> 3
+    order, step = [middle], 1
+    while len(order) < lanes:
+        for candidate in (middle + step, middle - step):
+            if 1 <= candidate <= lanes and candidate not in order:
+                order.append(candidate)
+        step += 1
+    return order[:lanes]
+
+
+SEEDING_STYLES = {
+    "slowest_first": {
+        "label": "Timed finals, slowest heat first",
+        "about": "\"Competitors shall be placed in graduated time order, from the slowest to "
+                 "fastest\" — so the fastest heat swims last.",
+    },
+    "circle": {
+        "label": "Circle seeded heats",
+        "about": "The World Aquatics way of running preliminaries: the fastest swimmers are "
+                 "spread across the last three heats so no heat is stacked.",
+    },
+    "fastest_first": {
+        "label": "Fastest heat first",
+        "about": "Used where the fastest heat is wanted early — a super final, or a session "
+                 "that has to close on the slower events.",
+    },
+}
+
+NO_TIME = 10 ** 9          # an entry with no time seeds last, behind every time
+
+
+def seed_key(entry):
+    """Fastest first; no time last, and then in the order they were entered."""
+    seconds = entry.get("seed_seconds")
+    return (seconds if seconds is not None else NO_TIME, entry.get("order", 0))
+
+
+def split_heats(count, lanes):
+    """How many swim in each heat, heat 1 first.
+
+    The odd numbers go into heat 1, because that is where every meet puts them:
+    a short heat at the start of the event, never a swimmer left alone in the
+    last one.
+    """
+    lanes = max(1, int(lanes or 8))
+    if count <= 0:
+        return []
+    heats = -(-count // lanes)                 # ceil
+    base, extra = divmod(count, heats)
+    # The last `extra` heats carry the spare swimmer, so heat 1 is the short one.
+    return [base + (1 if index >= heats - extra else 0) for index in range(heats)]
+
+
+def seed_event(entries, lanes=8, style="slowest_first"):
+    """Turn a list of entries into heats and lanes.
+
+    Each entry is a dict carrying at least `seed_seconds` (or None for an
+    entry with no time). The result is the same dicts with heat, lane and
+    seed_rank added, ordered heat by heat and lane by lane so it prints as it
+    stands. Inside every heat the fastest swimmer takes the middle lane,
+    whatever the style — that part is World Aquatics SW 3.1.2 and never varies.
+    """
+    lanes = max(1, int(lanes or 8))
+    ranked = sorted([dict(e, order=index) for index, e in enumerate(entries)], key=seed_key)
+    for rank, entry in enumerate(ranked, start=1):
+        entry["seed_rank"] = rank
+    if not ranked:
+        return []
+    order = lane_order(lanes)
+    sizes = split_heats(len(ranked), lanes)    # heat 1 first, and heat 1 is the short one
+    heats = [[] for _ in sizes]
+
+    if style == "circle" and len(sizes) >= 3:
+        # World Aquatics preliminaries. The three fastest swimmers go into the
+        # last three heats, one each; the next three likewise, and so on, so no
+        # single heat is stacked. Everyone slower fills the earlier heats.
+        circled = list(range(len(sizes) - 3, len(sizes)))
+        top = sum(sizes[index] for index in circled)
+        fastest, rest = ranked[:top], ranked[top:]
+        for index, entry in enumerate(fastest):
+            # 1st to the last heat, 2nd to the one before it, 3rd before that,
+            # then round again.
+            heats[circled[::-1][index % 3]].append(entry)
+        cursor = 0
+        for heat_index in range(len(sizes) - 3):
+            while len(heats[heat_index]) < sizes[heat_index] and cursor < len(rest):
+                heats[heat_index].append(rest[cursor]); cursor += 1
+        while cursor < len(rest):              # anything left over, into the slowest heat
+            heats[0].append(rest[cursor]); cursor += 1
+    else:
+        # Straight seeding. "Competitors shall be placed in graduated time
+        # order, from the slowest to fastest" — so for timed finals heat 1
+        # holds the slowest and the fastest heat swims last.
+        pool = list(reversed(ranked)) if style == "slowest_first" else ranked
+        cursor = 0
+        for heat_index, size in enumerate(sizes):
+            heats[heat_index] = pool[cursor:cursor + size]
+            cursor += size
+
+    placed = []
+    for heat_number, members in enumerate(heats, start=1):
+        for lane_index, entry in enumerate(sorted(members, key=seed_key)):
+            placed.append(dict(entry, heat=heat_number,
+                               lane=order[lane_index] if lane_index < len(order) else lane_index + 1))
+    placed.sort(key=lambda e: (e["heat"], e["lane"]))
+    return placed
+
+
+def seed_final(ranking, lanes=8, places=8, foreign_cap=None, host_country=None):
+    """Who swims the final, and in which lane.
+
+    "The top eight (8) finishers of the Heats of each individual event is
+    eligible to compete; should there be more than two (2) foreign swimmers who
+    finish within the top (8) positions at the Heats, only the top two (2)
+    fastest foreign swimmers would compete in the Final." So the cap is applied
+    first, and the places it frees go to the next swimmers down.
+
+    Returns (qualifiers, displaced) — displaced being the swimmers a cap kept
+    out, so the start list can say why rather than leaving a coach guessing.
+    """
+    lanes = max(1, int(lanes or 8))
+    places = max(1, int(places or lanes))
+    home = normalise_key(host_country or "")
+    qualifiers, displaced, foreign = [], [], 0
+    for entry in sorted(ranking, key=seed_key):
+        if len(qualifiers) >= places:
+            break
+        is_foreign = bool(home) and normalise_key(entry.get("country") or "") != home
+        if is_foreign and foreign_cap is not None and foreign >= int(foreign_cap):
+            displaced.append(dict(entry, reason=(
+                f"Outside the {foreign_cap} foreign swimmers the final allows")))
+            continue
+        if is_foreign:
+            foreign += 1
+        qualifiers.append(entry)
+    order = lane_order(lanes)
+    placed = []
+    for index, entry in enumerate(qualifiers):
+        placed.append(dict(entry, heat=1, lane=order[index] if index < len(order) else index + 1,
+                           seed_rank=index + 1))
+    placed.sort(key=lambda e: e["lane"])
+    return placed, displaced
+
+
+def heat_to_json(row):
+    return {
+        "id": row["id"], "competition_event_id": row["competition_event_id"],
+        "round": row["round"], "round_label": RESULT_ROUNDS.get(row["round"], row["round"]),
+        "heat": row["heat"], "lane": row["lane"], "seed_rank": row["seed_rank"],
+        "delegation_id": row["delegation_id"], "participant_id": row["participant_id"],
+        "athlete_name": row["athlete_name"], "team_name": row["team_name"],
+        "country": row["country"], "seed_time": row["seed_time"],
+        "seed_seconds": row["seed_seconds"], "seed_source": row["seed_source"],
+        "note": row["note"],
+    }
+
+
+def entries_for_seeding(conn, event):
+    """Everyone still entered in this event, with the time they entered on.
+
+    A withdrawn entry is not on the start list, which is the whole point of
+    recording withdrawals before the session starts.
+    """
+    rows = conn.execute(
+        """SELECT a.id AS entry_id, a.entry_time, a.entry_course, a.delegation_id,
+                  p.id AS participant_id, p.full_name, p.nationality,
+                  d.name AS team_name, d.noc_code, d.country AS team_country
+           FROM athlete_entries a
+           JOIN participants p ON p.id = a.participant_id
+           JOIN delegations d ON d.id = a.delegation_id
+           WHERE a.competition_event_id = ? AND a.status != 'withdrawn'
+           ORDER BY a.id""", (event["id"],)).fetchall()
+    relay = (event["relay_count"] or 1) > 1
+    entries, seen = [], set()
+    for row in rows:
+        if relay:
+            # A relay swims one line per team, seeded on the team's entry.
+            if row["delegation_id"] in seen:
+                continue
+            seen.add(row["delegation_id"])
+        seconds = swim_time_to_seconds(row["entry_time"]) if row["entry_time"] else None
+        entries.append({
+            "entry_id": row["entry_id"],
+            "delegation_id": row["delegation_id"],
+            "participant_id": None if relay else row["participant_id"],
+            "athlete_name": row["team_name"] if relay else row["full_name"],
+            "team_name": row["team_name"],
+            "country": row["nationality"] or row["team_country"] or row["noc_code"],
+            "seed_time": row["entry_time"],
+            "seed_seconds": seconds,
+            "seed_source": "entry" if seconds is not None else "no time",
+        })
+    return entries
+
+
+def store_start_list(conn, competition, event, round_code, placed, source="entry"):
+    conn.execute("DELETE FROM heat_assignments WHERE competition_event_id = ? AND round = ?",
+                 (event["id"], round_code))
+    for entry in placed:
+        conn.execute(
+            """INSERT INTO heat_assignments (competition_id, competition_event_id, athlete_entry_id,
+                   delegation_id, participant_id, round, heat, lane, seed_rank, athlete_name,
+                   team_name, country, seed_time, seed_seconds, seed_source, note)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition["id"], event["id"], entry.get("entry_id"), entry.get("delegation_id"),
+             entry.get("participant_id"), round_code, entry["heat"], entry["lane"],
+             entry.get("seed_rank"), entry.get("athlete_name"), entry.get("team_name"),
+             entry.get("country"), entry.get("seed_time"), entry.get("seed_seconds"),
+             entry.get("seed_source") or source, entry.get("note")))
+    return len(placed)
+
+
+@app.get("/api/competitions/<int:competition_id>/start-lists")
+@require_auth
+def list_start_lists(competition_id):
+    """The whole session's start list, event by event."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    clauses, params = ["h.competition_id = ?"], [competition_id]
+    if request.args.get("event_id"):
+        clauses.append("h.competition_event_id = ?"); params.append(int(request.args["event_id"]))
+    if request.args.get("session_date"):
+        clauses.append("e.session_date = ?"); params.append(request.args["session_date"])
+    if request.args.get("round"):
+        clauses.append("h.round = ?"); params.append(request.args["round"])
+    rows = conn.execute(
+        f"""SELECT h.*, e.name AS event_name, e.code AS event_code, e.event_no, e.sort_order,
+                   e.session_date, e.session_no
+            FROM heat_assignments h JOIN competition_events e ON e.id = h.competition_event_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY IFNULL(e.event_no, e.sort_order), e.id, h.round, h.heat, h.lane""",
+        params).fetchall()
+    events = []
+    for row in rows:
+        key = (row["competition_event_id"], row["round"])
+        if not events or events[-1]["key"] != key:
+            events.append({"key": key, "competition_event_id": row["competition_event_id"],
+                           "event_name": row["event_name"], "event_code": row["event_code"],
+                           "event_no": row["event_no"], "session_date": row["session_date"],
+                           "round": row["round"],
+                           "round_label": RESULT_ROUNDS.get(row["round"], row["round"]),
+                           "heats": []})
+        heats = events[-1]["heats"]
+        if not heats or heats[-1]["heat"] != row["heat"]:
+            heats.append({"heat": row["heat"], "lanes": []})
+        heats[-1]["lanes"].append(heat_to_json(row))
+    for event in events:
+        event.pop("key")
+    return jsonify({"items": events, "lanes": competition["lanes"],
+                    "styles": SEEDING_STYLES, "seeding_style": competition["seeding_style"]})
+
+
+@app.post("/api/competitions/<int:competition_id>/events/<int:event_id>/seed")
+@require_auth
+@require_role(*STAFF_ROLES)
+def seed_start_list(competition_id, event_id):
+    """Work out the heats and lanes for one event.
+
+    Seeded off the entry times already on file. Seeding again replaces the
+    previous start list rather than adding to it, so a late withdrawal is
+    handled by re-seeding.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["cancelled"]:
+        raise ApiError(f"{event['name']} has been cancelled — restore it before seeding it")
+    lanes = int(data.get("lanes") or competition["lanes"] or 8)
+    style = data.get("style") or competition["seeding_style"] or "slowest_first"
+    if style not in SEEDING_STYLES:
+        raise ApiError(f"Seeding must be one of {', '.join(SEEDING_STYLES)}")
+    round_code = result_round(data.get("round") or event["round"] or "TIM") or "TIM"
+
+    displaced = []
+    if round_code == "FIN" and data.get("from_heats"):
+        # A final seeded off what actually happened in the heats.
+        ranking = [{
+            "delegation_id": r["delegation_id"], "participant_id": r["participant_id"],
+            "athlete_name": r["athlete_name"], "team_name": r["team_name"],
+            "country": r["country"], "seed_time": r["result_time"],
+            "seed_seconds": r["result_seconds"], "seed_source": "heats",
+        } for r in conn.execute(
+            """SELECT * FROM competition_results
+               WHERE competition_event_id = ? AND round IN ('PRE','TIM','SEM') AND status = 'OK'
+               ORDER BY result_seconds IS NULL, result_seconds""", (event_id,))]
+        if not ranking:
+            raise ApiError("No heat results on file for that event yet")
+        placed, displaced = seed_final(
+            ranking, lanes=lanes,
+            places=int(data.get("places") or competition["final_places"] or lanes),
+            foreign_cap=(data["foreign_cap"] if "foreign_cap" in data
+                         else competition["foreign_final_cap"]),
+            host_country=data.get("host_country") or competition["host_country"]
+                         or competition["country"])
+    else:
+        entries = entries_for_seeding(conn, event)
+        if not entries:
+            raise ApiError(f"Nobody is entered in {event['name']}")
+        placed = seed_event(entries, lanes=lanes, style=style)
+
+    count = store_start_list(conn, competition, event, round_code, placed)
+    audit(conn, "startlist.seed", "event", event_id,
+          f"{count} in {max((p['heat'] for p in placed), default=0)} heat(s), {round_code}")
+    conn.commit()
+    rows = conn.execute(
+        """SELECT * FROM heat_assignments WHERE competition_event_id = ? AND round = ?
+           ORDER BY heat, lane""", (event_id, round_code)).fetchall()
+    return jsonify({
+        "event": {"id": event["id"], "name": event["name"], "code": event["code"],
+                  "event_no": event["event_no"]},
+        "round": round_code, "round_label": RESULT_ROUNDS.get(round_code, round_code),
+        "lanes": lanes, "style": style,
+        "heats": max((r["heat"] for r in rows), default=0),
+        "swimmers": len(rows),
+        "items": [heat_to_json(r) for r in rows],
+        "displaced": displaced,
+    }), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/seed")
+@require_auth
+@require_role(*STAFF_ROLES)
+def seed_whole_session(competition_id):
+    """Seed every event that has entries — a whole session in one go."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    clauses, params = ["competition_id = ?", "cancelled = 0", "is_active = 1"], [competition_id]
+    if data.get("session_date"):
+        clauses.append("session_date = ?"); params.append(data["session_date"])
+    if data.get("discipline"):
+        clauses.append("discipline = ?"); params.append(data["discipline"])
+    events = conn.execute(
+        f"SELECT * FROM competition_events WHERE {' AND '.join(clauses)} "
+        "ORDER BY IFNULL(event_no, sort_order), id", params).fetchall()
+    lanes = int(data.get("lanes") or competition["lanes"] or 8)
+    style = data.get("style") or competition["seeding_style"] or "slowest_first"
+    if style not in SEEDING_STYLES:
+        raise ApiError(f"Seeding must be one of {', '.join(SEEDING_STYLES)}")
+    seeded, empty = [], []
+    for event in events:
+        entries = entries_for_seeding(conn, event)
+        if not entries:
+            empty.append({"id": event["id"], "name": event["name"]})
+            continue
+        round_code = result_round(event["round"] or "TIM") or "TIM"
+        placed = seed_event(entries, lanes=lanes, style=style)
+        store_start_list(conn, competition, event, round_code, placed)
+        seeded.append({"id": event["id"], "event_no": event["event_no"], "name": event["name"],
+                       "round": round_code, "swimmers": len(placed),
+                       "heats": max((p["heat"] for p in placed), default=0)})
+    audit(conn, "startlist.seed_session", "competition", competition_id, f"{len(seeded)} event(s)")
+    conn.commit()
+    return jsonify({"seeded": seeded, "no_entries": empty, "lanes": lanes, "style": style})
+
+
+@app.delete("/api/competitions/<int:competition_id>/events/<int:event_id>/seed")
+@require_auth
+@require_role(*STAFF_ROLES)
+def clear_start_list(competition_id, event_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    round_code = request.args.get("round")
+    if round_code:
+        conn.execute("DELETE FROM heat_assignments WHERE competition_event_id = ? AND round = ?",
+                     (event_id, round_code))
+    else:
+        conn.execute("DELETE FROM heat_assignments WHERE competition_event_id = ?", (event_id,))
+    audit(conn, "startlist.clear", "event", event_id, round_code or "all rounds")
+    conn.commit()
+    return jsonify({"cleared": True})
+
+
+@app.patch("/api/heat-assignments/<int:assignment_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def move_lane(assignment_id):
+    """Move somebody by hand. The referee's word beats the arithmetic."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM heat_assignments WHERE id = ?", (assignment_id,)).fetchone()
+    if not row:
+        raise NotFound("That lane isn't on any start list")
+    heat = int(data.get("heat", row["heat"]))
+    lane = int(data.get("lane", row["lane"]))
+    clash = conn.execute(
+        """SELECT athlete_name FROM heat_assignments WHERE competition_event_id = ? AND round = ?
+           AND heat = ? AND lane = ? AND id != ?""",
+        (row["competition_event_id"], row["round"], heat, lane, assignment_id)).fetchone()
+    if clash:
+        raise ApiError(f"Heat {heat} lane {lane} is already {clash['athlete_name']}")
+    conn.execute("UPDATE heat_assignments SET heat = ?, lane = ?, note = ? WHERE id = ?",
+                 (heat, lane, clean_text(data.get("note", row["note"]), max_length=200) or None,
+                  assignment_id))
+    audit(conn, "startlist.move", "event", row["competition_event_id"],
+          f"{row['athlete_name']} to heat {heat} lane {lane}")
+    conn.commit()
+    return jsonify(heat_to_json(conn.execute(
+        "SELECT * FROM heat_assignments WHERE id = ?", (assignment_id,)).fetchone()))
+
+
+# --------------------------------------------------------------------------
 # Protests, appeals and the deposit that rides on them
 #
 #   "Any written protest, written on the AQUA Form, must first be made and
@@ -9939,6 +10426,21 @@ def normalise_swim_time(value):
     minutes = int(parts[-2]) if len(parts) > 1 else 0
     hours = int(parts[-3]) if len(parts) > 2 else 0
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{(hundredths or '0').ljust(2, '0')[:2]}"
+
+
+def short_time(value, blank="NT"):
+    """00:00:59.29 -> 59.29, 00:01:52.40 -> 1:52.40.
+
+    Times are stored the way Lenex writes them so they sort and compare, but a
+    start list prints them the way a coach reads them.
+    """
+    if not value:
+        return blank
+    text = str(value)
+    for prefix in ("00:00:0", "00:00:", "00:0", "00:"):
+        if text.startswith(prefix):
+            return text[len(prefix):]
+    return text
 
 
 def swim_time_to_seconds(value):
@@ -12489,6 +12991,9 @@ REPORT_KINDS = {
                   "about": "What was invoiced, what has been received, and what is outstanding."},
     "accommodation": {"label": "Accommodation & rooming", "scope": "own",
                       "about": "Rooms booked and who is in each of them."},
+    "start_lists": {"label": "Start lists", "scope": "all",
+                    "about": "Every heat and lane, in event order — the programme handed out on "
+                             "the day."},
     "withdrawals": {"label": "Withdrawals, protests & fees", "scope": "own",
                     "about": "Every withdrawal, no-show and protest — what it cost, what was waived, "
                              "and where each deposit ended up."},
@@ -12551,6 +13056,9 @@ def competition_report(competition_id, kind):
         require_results_access(conn, competition, g.current_user)
         scope_label = "All teams"
         ids = None
+    elif kind == "start_lists":
+        scope_label = "All teams"        # a start list is the whole session, by definition
+        ids = None
     else:
         ids, scope_label = report_scope(conn, competition_id, g.current_user, wanted)
 
@@ -12560,7 +13068,7 @@ def competition_report(competition_id, kind):
 
     builder = {"athletes": _athlete_report, "results": _results_report,
                "financial": _financial_report, "accommodation": _accommodation_report,
-               "withdrawals": _withdrawal_report}[kind]
+               "withdrawals": _withdrawal_report, "start_lists": _start_list_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -12599,6 +13107,32 @@ def _athlete_report(conn, competition, delegation_ids):
                [[e["team"], e["full_name"], e["code"], e["event"], e["entry_time"] or "", e["status"]]
                 for e in entries])]
     return "Athletes & officials", headers, table, sheets
+
+
+def _start_list_report(conn, competition, _delegation_ids):
+    """The programme handed out on the day: every heat and lane, in event order."""
+    rows = conn.execute(
+        """SELECT h.*, e.name AS event_name, e.code AS event_code, e.event_no, e.session_date,
+                  e.session_no, e.sort_order
+           FROM heat_assignments h JOIN competition_events e ON e.id = h.competition_event_id
+           WHERE h.competition_id = ?
+           ORDER BY e.session_date IS NULL, e.session_date, IFNULL(e.event_no, e.sort_order),
+                    e.id, h.round, h.heat, h.lane""",
+        (competition["id"],)).fetchall()
+    headers = ["Session", "No.", "Event", "Round", "Heat", "Lane", "Name", "Team", "Country",
+               "Seed time", "Seed rank"]
+    table = [[r["session_date"] or "", r["event_no"] or "", r["event_name"] or r["event_code"] or "",
+              RESULT_ROUNDS.get(r["round"], r["round"] or ""), r["heat"], r["lane"],
+              r["athlete_name"] or "", r["team_name"] or "", r["country"] or "",
+              short_time(r["seed_time"]),
+              r["seed_rank"] or ""] for r in rows]
+    # A per-session sheet as well, because that is the sheet the referee holds.
+    sheets = [("Start lists", headers, table)]
+    days = sorted({r["session_date"] for r in rows if r["session_date"]})
+    for day in days[:8]:
+        sheets.append((f"Session {day}", headers,
+                       [row for row, r in zip(table, rows) if r["session_date"] == day]))
+    return "Start lists", headers, table, sheets
 
 
 def _withdrawal_report(conn, competition, delegation_ids):
@@ -13562,6 +14096,11 @@ function timeAgo(value) {
   if (suffix === "h" && amount >= 24) { amount /= 24; suffix = "d"; }
   if (suffix === "d" && amount >= 7) { amount /= 7; suffix = "w"; }
   return `${Math.floor(amount)}${suffix} ago`;
+}
+// 00:00:59.29 -> 59.29, 00:01:52.40 -> 1:52.40 — how a coach reads a time.
+function shortTime(value, blank) {
+  if (!value) return blank === undefined ? "NT" : blank;
+  return String(value).replace(/^00:0?/, "").replace(/^0:0?/, "").replace(/^:/, "");
 }
 function esc(value) {
   return String(value === null || value === undefined ? "" : value)
@@ -16337,6 +16876,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
+      <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
     </div>
@@ -16521,6 +17061,51 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="invite-ok" class="field-ok" style="display:none"></div>
       </div>
       <div class="card section-title"><div id="invitations-list"></div></div>
+    </div>
+
+    <div id="pane-startlists" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>The pool, and how it is seeded</h2>
+          <span class="muted">Entry times are what lanes come from</span></div>
+        <p class="muted" style="margin-top:-6px;">"The individual best timings must be submitted with
+          the official entry form for lane allocation purposes." The fastest swimmer in a heat always
+          takes the middle lane; what changes between meets is the order the heats run in.</p>
+        <div class="grid-3">
+          <div><label for="sl-lanes">Lanes in the pool</label>
+            <input id="sl-lanes" type="number" min="1" max="12" /></div>
+          <div><label for="sl-style">Seeding</label><select id="sl-style"></select></div>
+          <div><label for="sl-host">Host country</label><input id="sl-host" type="text" /></div>
+          <div><label for="sl-places">Places in a final</label>
+            <input id="sl-places" type="number" min="1" max="12" /></div>
+          <div><label for="sl-foreign">Foreign swimmers a final allows</label>
+            <input id="sl-foreign" type="number" min="0" placeholder="no limit" />
+            <div class="muted" style="font-size:12.5px;">"Should there be more than two (2) foreign
+              swimmers who finish within the top (8) at the Heats, only the top two (2) fastest would
+              compete in the Final." Leave blank for no limit.</div></div>
+        </div>
+        <div class="actions"><button class="small primary" id="sl-save-btn">Save</button></div>
+        <div id="sl-style-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="sl-settings-error" class="field-error" style="display:none"></div>
+        <div id="sl-settings-ok" class="field-ok" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Seed the start lists</h2>
+          <a class="btn small" id="sl-csv" href="#">Start lists (CSV)</a></div>
+        <div class="toolbar">
+          <select id="sl-day" class="grow"><option value="">Every session</option></select>
+          <button class="small primary" id="sl-seed-btn">Seed</button>
+          <button class="small" id="sl-refresh-btn">Show the start list</button>
+        </div>
+        <div class="muted" style="font-size:12.5px;margin-bottom:10px;">Seeding again replaces what is
+          there, so a late withdrawal is handled by seeding the event once more.</div>
+        <div id="sl-summary"></div>
+        <div id="sl-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card"><div class="card-head"><h2>Start list</h2>
+        <span class="muted" id="sl-count"></span></div>
+        <div id="sl-list"></div></div>
     </div>
 
     <div id="pane-withdrawals" style="display:none;">
@@ -17128,6 +17713,56 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       catch (e) { showError("error", e.message); }
     }
 
+    /* ---------- start lists ---------- */
+    function fillSeedingSettings() {
+      const sd = competition.seeding || {};
+      if (!$("sl-style").options.length) {
+        $("sl-style").innerHTML = Object.entries(sd.styles || {})
+          .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+        $("sl-style").addEventListener("change", () => {
+          $("sl-style-note").textContent = (sd.styles[$("sl-style").value] || {}).about || "";
+        });
+      }
+      $("sl-lanes").value = sd.lanes ?? 8;
+      $("sl-style").value = sd.style || "slowest_first";
+      $("sl-places").value = sd.final_places ?? 8;
+      $("sl-foreign").value = sd.foreign_final_cap ?? "";
+      $("sl-host").value = sd.host_country || "";
+      $("sl-style-note").textContent = ((sd.styles || {})[$("sl-style").value] || {}).about || "";
+      const days = [...new Set(events.map((e) => e.session_date).filter(Boolean))].sort();
+      $("sl-day").innerHTML = `<option value="">Every session</option>`
+        + days.map((d) => `<option value="${d}">${esc(d)}</option>`).join("");
+    }
+
+    async function loadStartLists() {
+      fillSeedingSettings();
+      try {
+        const day = $("sl-day").value;
+        const data = await api(`/api/competitions/${competitionId}/start-lists`
+          + (day ? `?session_date=${encodeURIComponent(day)}` : ""));
+        const swimmers = data.items.reduce((n, e) =>
+          n + e.heats.reduce((m, h) => m + h.lanes.length, 0), 0);
+        $("sl-count").textContent = data.items.length
+          ? `${data.items.length} event(s) · ${swimmers} on the blocks` : "";
+        $("sl-list").innerHTML = data.items.length === 0
+          ? `<p class="muted">Nothing seeded yet. Entry times are already on file — press Seed.</p>`
+          : data.items.map((ev) => `<div style="margin-bottom:18px;">
+              <h3 style="margin-bottom:6px;">${ev.event_no ? `<span class="muted">${ev.event_no}</span> ` : ""}
+                ${esc(ev.event_name)} <span class="muted">${esc(ev.round_label || "")}</span></h3>
+              ${ev.heats.map((h) => `<table class="data" style="margin-bottom:8px;">
+                <thead><tr><th colspan="5">Heat ${h.heat} of ${ev.heats.length}</th></tr>
+                  <tr><th style="width:56px;">Lane</th><th>Name</th><th>Team</th>
+                      <th class="num">Seed</th><th class="num">Rank</th></tr></thead>
+                <tbody>${h.lanes.map((l) => `<tr>
+                  <td><strong>${l.lane}</strong></td>
+                  <td>${esc(l.athlete_name || "")}</td>
+                  <td class="muted">${esc(l.team_name || "")}${l.country ? ` · ${esc(l.country)}` : ""}</td>
+                  <td class="num nowrap">${esc(shortTime(l.seed_time))}</td>
+                  <td class="num muted">${l.seed_rank || ""}</td></tr>`).join("")}</tbody></table>`).join("")}
+            </div>`).join("");
+      } catch (e) { showError("sl-error", e.message); }
+    }
+
     /* ---------- withdrawals ---------- */
     let review = null;
     const WD_RECEIVERS = { referee: "Championship Referee", technical_delegate: "Technical Delegate",
@@ -17327,7 +17962,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "withdrawals", "reports"]
+         "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") await loadReports();
         if (btn.dataset.pane === "schedule") await loadPhases();
@@ -17339,6 +17974,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
         if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
+        if (btn.dataset.pane === "startlists") await loadStartLists();
       });
     });
 
@@ -17361,6 +17997,43 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       show("wd-settings-ok", true);
       setTimeout(() => show("wd-settings-ok", false), 2500);
     }));
+
+    $("sl-save-btn").addEventListener("click", () => guard("sl-settings-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        lanes: Number($("sl-lanes").value || 8), seeding_style: $("sl-style").value,
+        final_places: Number($("sl-places").value || 8),
+        foreign_final_cap: $("sl-foreign").value === "" ? null : Number($("sl-foreign").value),
+        host_country: $("sl-host").value || null,
+      }) });
+      await loadCompetition();
+      fillSeedingSettings();
+      $("sl-settings-ok").textContent = "Saved.";
+      show("sl-settings-ok", true);
+      setTimeout(() => show("sl-settings-ok", false), 2500);
+    }));
+
+    $("sl-seed-btn").addEventListener("click", () => guard("sl-error", async () => {
+      const day = $("sl-day").value;
+      const result = await api(`/api/competitions/${competitionId}/seed`, { method: "POST",
+        body: JSON.stringify(day ? { session_date: day } : {}) });
+      $("sl-summary").innerHTML = result.seeded.length === 0
+        ? `<p class="muted">Nothing to seed — no event in that session has any entries.</p>`
+        : `<p class="field-ok">${result.seeded.length} event(s) seeded across
+             ${result.lanes} lanes.</p>
+           <table class="data"><thead><tr><th>No.</th><th>Event</th><th>Round</th>
+             <th class="num">Swimmers</th><th class="num">Heats</th></tr></thead><tbody>`
+           + result.seeded.map((e) => `<tr><td class="muted">${e.event_no || ""}</td>
+               <td>${esc(e.name)}</td><td class="muted">${esc(e.round)}</td>
+               <td class="num">${e.swimmers}</td><td class="num">${e.heats}</td></tr>`).join("")
+           + `</tbody></table>`
+           + (result.no_entries.length
+              ? `<p class="muted">${result.no_entries.length} event(s) had no entries and were
+                 skipped.</p>` : "");
+      await loadStartLists();
+    }));
+
+    $("sl-refresh-btn").addEventListener("click", () => guard("sl-error", loadStartLists));
+    $("sl-day").addEventListener("change", () => guard("sl-error", loadStartLists));
 
     $("pr-save-btn").addEventListener("click", () => guard("pr-settings-error", async () => {
       await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
@@ -17506,6 +18179,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         .filter(Boolean).join(" · ");
       downloadOnClick("entries-csv", `/api/competitions/${competitionId}/entries.csv`,
                       `competition-${competitionId}-entries.csv`);
+      downloadOnClick("sl-csv", `/api/competitions/${competitionId}/reports/start_lists?format=csv`,
+                      `competition-${competitionId}-start-lists.csv`);
       $("cards-link").href = `/cards.html?competition=${competitionId}`;
       $("results-link").href = `/results.html?id=${competitionId}`;
       renderOverview();
@@ -17521,7 +18196,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) {
         showError("error", `${e.message}. It may have been removed — go back to all competitions.`);
         document.querySelectorAll(".tabs, #pane-overview, #pane-programme, #pane-schedule, #pane-prices, "
-          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-withdrawals, #pane-reports")
+          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-startlists, "
+          + "#pane-withdrawals, #pane-reports")
           .forEach((el) => { el.style.display = "none"; });
         $("title").textContent = "Competition not found";
         return;
@@ -18819,7 +19495,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     function markOf(row) {
-      if (row.result_time) return row.result_time.replace(/^00:0?/, "").replace(/^0:/, "");
+      if (row.result_time) return shortTime(row.result_time, "");
       if (row.score !== null && row.score !== undefined) return Number(row.score).toFixed(2);
       return "";
     }
@@ -21677,6 +22353,162 @@ def run_selftest():
               and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
               [(o["function"], o["designation_code"]) for o in after["items"][:4]])
 
+        # --- heats and lanes -------------------------------------------------------------
+        # The arithmetic first, because it is the part nobody wants to re-do by
+        # hand at eight in the morning.
+        check("lanes fill from the middle outwards, as World Aquatics SW 3.1.2 says",
+              lane_order(8) == [4, 5, 3, 6, 2, 7, 1, 8]
+              and lane_order(10) == [5, 6, 4, 7, 3, 8, 2, 9, 1, 10]
+              and lane_order(6) == [3, 4, 2, 5, 1, 6], lane_order(8))
+        check("a stored time prints the way a coach reads it",
+              short_time("00:00:59.29") == "59.29" and short_time("00:01:52.40") == "1:52.40"
+              and short_time("00:15:30.00") == "15:30.00" and short_time(None) == "NT",
+              [short_time("00:00:59.29"), short_time("00:01:52.40"), short_time("00:15:30.00")])
+        check("heats are evenly filled, with the odd swimmers in the first heat",
+              split_heats(21, 8) == [7, 7, 7] and split_heats(20, 8) == [6, 7, 7]
+              and split_heats(9, 8) == [4, 5] and split_heats(0, 8) == [],
+              [split_heats(21, 8), split_heats(20, 8), split_heats(9, 8)])
+
+        field = [{"athlete_name": f"S{i:02d}", "seed_seconds": 24.0 + i * 0.4} for i in range(1, 21)]
+        field.append({"athlete_name": "No time", "seed_seconds": None})
+        timed = seed_event(field, lanes=8, style="slowest_first")
+        fastest = [p for p in timed if p["seed_rank"] == 1][0]
+        slowest = [p for p in timed if p["athlete_name"] == "S20"][0]
+        check("\"from the slowest to fastest\" — the fastest swims in the last heat, middle lane",
+              fastest["heat"] == max(p["heat"] for p in timed) and fastest["lane"] == 4,
+              (fastest["heat"], fastest["lane"]))
+        check("and the slowest is in heat 1", slowest["heat"] == 1, slowest)
+        check("an entry with no time seeds last, not first",
+              [p for p in timed if p["athlete_name"] == "No time"][0]["seed_rank"] == 21,
+              [p["seed_rank"] for p in timed if p["athlete_name"] == "No time"])
+        check("nobody is in two lanes and no lane has two swimmers",
+              len({(p["heat"], p["lane"]) for p in timed}) == len(timed) == 21, len(timed))
+
+        circle = seed_event([{"athlete_name": f"C{i:02d}", "seed_seconds": 24.0 + i * 0.2}
+                             for i in range(1, 29)], lanes=8, style="circle")
+        heats = max(p["heat"] for p in circle)
+        middles = {p["heat"]: p["seed_rank"] for p in circle if p["lane"] == 4}
+        check("circle seeding spreads the fastest three across the last three heats",
+              middles[heats] == 1 and middles[heats - 1] == 2 and middles[heats - 2] == 3, middles)
+        check("and the slowest swimmers are still in heat 1",
+              min(p["seed_rank"] for p in circle if p["heat"] == 1) > 20,
+              sorted(p["seed_rank"] for p in circle if p["heat"] == 1))
+
+        # "Should there be more than two (2) foreign swimmers who finish within
+        # the top (8) positions at the Heats, only the top two (2) fastest
+        # foreign swimmers would compete in the Final."
+        ranking = ([{"athlete_name": "Somchai", "country": "Thailand", "seed_seconds": 23.1},
+                    {"athlete_name": "Wei Ming", "country": "Singapore", "seed_seconds": 23.2},
+                    {"athlete_name": "Kenji", "country": "Japan", "seed_seconds": 23.3},
+                    {"athlete_name": "Aditya", "country": "Indonesia", "seed_seconds": 23.4}]
+                   + [{"athlete_name": f"T{i}", "country": "Thailand", "seed_seconds": 23.4 + i * 0.1}
+                      for i in range(1, 7)])
+        final, kept_out = seed_final(ranking, lanes=8, places=8, foreign_cap=2,
+                                     host_country="Thailand")
+        check("the final takes eight, lane 4 to the fastest",
+              len(final) == 8 and [f for f in final if f["lane"] == 4][0]["athlete_name"] == "Somchai",
+              [(f["lane"], f["athlete_name"]) for f in final])
+        check("the third foreign swimmer is kept out and the place goes down the list",
+              [k["athlete_name"] for k in kept_out] == ["Aditya"]
+              and "T5" in {f["athlete_name"] for f in final}
+              and "Aditya" not in {f["athlete_name"] for f in final},
+              sorted(f["athlete_name"] for f in final))
+        check("and it says why, rather than leaving a coach guessing",
+              "2 foreign swimmers" in kept_out[0]["reason"], kept_out[0]["reason"])
+        uncapped, none_out = seed_final(ranking, lanes=8, places=8, host_country="Thailand")
+        check("with no cap set, nobody is kept out",
+              not none_out and "Aditya" in {f["athlete_name"] for f in uncapped}, none_out)
+
+        # --- and now against the real thing ----------------------------------------------
+        status, saved = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                             {"lanes": 8, "seeding_style": "slowest_first", "final_places": 8,
+                              "foreign_final_cap": 2, "host_country": "Thailand"})
+        check("the pool and its seeding are competition settings",
+              status == 200 and saved["seeding"]["lanes"] == 8
+              and saved["seeding"]["foreign_final_cap"] == 2, saved.get("seeding"))
+        status, data = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                            {"seeding_style": "alphabetical"})
+        check("and an invented seeding style is refused", status == 400, data)
+
+        # Enough swimmers in one event to need more than one heat.
+        seed_event_id = codes["SW-100BR-M"]["id"]
+        for index in range(11):
+            status, person = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                  {"designation_code": "AT", "full_name": f"Seed Swimmer {index}"})
+            who = [p for p in person["roster"] if p["full_name"] == f"Seed Swimmer {index}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 {"gender": "M", "date_of_birth": "2005-01-01", "nationality": "Singapore"})
+            call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                 {"participant_id": who["id"], "competition_event_id": seed_event_id,
+                  "entry_time": f"1:0{index}.50" if index < 10 else "1:10.50"})
+        status, seeded = call("POST",
+                              f"/api/competitions/{comp_id}/events/{seed_event_id}/seed",
+                              staff_token, {})
+        check("an event seeds straight off the entry times already on file",
+              status == 201 and seeded["swimmers"] == 11 and seeded["heats"] == 2, seeded)
+        check("and the start list comes back ready to print, heat by heat and lane by lane",
+              [(i["heat"], i["lane"]) for i in seeded["items"]]
+              == sorted((i["heat"], i["lane"]) for i in seeded["items"]),
+              [(i["heat"], i["lane"]) for i in seeded["items"][:4]])
+        quickest = min(seeded["items"], key=lambda i: i["seed_seconds"] or 1e9)
+        check("the quickest entry has the middle lane of the last heat",
+              quickest["lane"] == 4 and quickest["heat"] == 2, quickest)
+
+        status, _ = call("POST", f"/api/competitions/{comp_id}/events/{seed_event_id}/seed",
+                         biz_admin_token, {})
+        check("a team does not seed the meet", status == 403, status)
+
+        # A withdrawal before the session takes that swimmer off the start list.
+        status, lists = call("GET",
+                             f"/api/competitions/{comp_id}/start-lists?event_id={seed_event_id}",
+                             staff_token)
+        before = sum(len(h["lanes"]) for e in lists["items"] for h in e["heats"])
+        status, team_now = call("GET", f"/api/delegations/{delegation_id}", staff_token)
+        pulled = [e for p in team_now["roster"] for e in p.get("entries", [])
+                  if e["competition_event_id"] == seed_event_id and e["status"] != "withdrawn"][0]
+        call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+             {"athlete_entry_id": pulled["id"], "reason": "Unwell"})
+        call("POST", f"/api/competitions/{comp_id}/events/{seed_event_id}/seed", staff_token, {})
+        status, after = call("GET",
+                             f"/api/competitions/{comp_id}/start-lists?event_id={seed_event_id}",
+                             staff_token)
+        check("a withdrawal before the session takes that swimmer off the start list",
+              sum(len(h["lanes"]) for e in after["items"] for h in e["heats"]) == before - 1,
+              {"before": before})
+
+        first = after["items"][0]["heats"][0]["lanes"][0]
+        status, moved = call("PATCH", f"/api/heat-assignments/{first['id']}", staff_token,
+                             {"heat": 9, "lane": 1, "note": "Moved by the referee"})
+        check("the referee can move somebody by hand",
+              status == 200 and moved["heat"] == 9 and moved["lane"] == 1, moved)
+        other = after["items"][0]["heats"][0]["lanes"][1]
+        status, clash = call("PATCH", f"/api/heat-assignments/{other['id']}",
+                             staff_token, {"heat": 9, "lane": 1})
+        check("but not into a lane that is already taken", status == 400, clash)
+
+        status, session = call("POST", f"/api/competitions/{comp_id}/seed", staff_token,
+                               {"discipline": "swimming"})
+        check("a whole session seeds in one go, skipping the events nobody entered",
+              status == 200 and session["seeded"] and session["no_entries"],
+              {"seeded": len(session["seeded"]), "empty": len(session["no_entries"])})
+
+        response = client.get(f"/api/competitions/{comp_id}/reports/start_lists?format=csv",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        sl_text = response.get_data(as_text=True)
+        check("and the whole programme prints as one start list",
+              response.status_code == 200 and "Heat" in sl_text and "Lane" in sl_text
+              and "Seed time" in sl_text, sl_text.splitlines()[:1])
+        response = client.get(f"/api/competitions/{comp_id}/reports/start_lists?format=pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("in PDF too, for the noticeboard",
+              response.status_code == 200 and response.data[:4] == b"%PDF", response.status_code)
+        status, _ = call("DELETE", f"/api/competitions/{comp_id}/events/{seed_event_id}/seed",
+                         staff_token)
+        status, cleared = call("GET",
+                               f"/api/competitions/{comp_id}/start-lists?event_id={seed_event_id}",
+                               staff_token)
+        check("and a start list can be torn up and done again", cleared["items"] == [], cleared)
+
         # --- withdrawals, no-shows and events that did not fill --------------------------
         # The numbers are the 46th SEA Age Group's own: 15 USD after the team
         # managers' meeting, 30 USD for a no-show, an hour's notice to the
@@ -22075,9 +22907,9 @@ def run_selftest():
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
-        check("five reports are offered",
+        check("six reports are offered",
               status == 200 and {k["kind"] for k in kinds["items"]}
-              == {"athletes", "results", "financial", "accommodation", "withdrawals"}
+              == {"athletes", "results", "financial", "accommodation", "withdrawals", "start_lists"}
               and kinds["scope"] == "own", kinds)
         status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
         check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)
