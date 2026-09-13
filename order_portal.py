@@ -247,6 +247,8 @@ CREATE TABLE IF NOT EXISTS competitions (
     withdrawals_to    TEXT NOT NULL DEFAULT 'referee',
     draw_at           TEXT,
     lanes             INTEGER NOT NULL DEFAULT 8,
+    warmup_lead_minutes INTEGER NOT NULL DEFAULT 90,
+    pool_closes_minutes INTEGER NOT NULL DEFAULT 15,
     seeding_style     TEXT NOT NULL DEFAULT 'slowest_first',
     final_places      INTEGER NOT NULL DEFAULT 8,
     foreign_final_cap INTEGER,
@@ -287,6 +289,7 @@ CREATE TABLE IF NOT EXISTS competition_events (
     entry_fee      REAL NOT NULL DEFAULT 0,
     min_entries    INTEGER,
     session_start  TEXT,
+    session_id     INTEGER REFERENCES competition_sessions(id),
     cancelled      INTEGER NOT NULL DEFAULT 0,
     cancelled_at   TEXT,
     cancelled_reason TEXT,
@@ -523,6 +526,25 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     decision_note        TEXT,
     reinstate_entries    TEXT,
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS competition_sessions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT,
+    name           TEXT,
+    day_no         INTEGER,
+    session_no     INTEGER NOT NULL DEFAULT 1,
+    session_date   TEXT,
+    warmup_from    TEXT,
+    warmup_to      TEXT,
+    starts_at      TEXT,
+    pool_closes_at TEXT,
+    venue          TEXT,
+    notes          TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    UNIQUE (competition_id, session_date, session_no)
 );
 
 CREATE TABLE IF NOT EXISTS heat_assignments (
@@ -931,6 +953,7 @@ CREATE INDEX IF NOT EXISTS idx_protests_competition ON protests(competition_id);
 CREATE INDEX IF NOT EXISTS idx_protests_delegation ON protests(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_heats_event ON heat_assignments(competition_event_id, round);
 CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(competition_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -1041,6 +1064,8 @@ COLUMN_ADDITIONS = {
         ("withdrawals_to", "TEXT NOT NULL DEFAULT 'referee'"),
         ("draw_at", "TEXT"),
         ("lanes", "INTEGER NOT NULL DEFAULT 8"),
+        ("warmup_lead_minutes", "INTEGER NOT NULL DEFAULT 90"),
+        ("pool_closes_minutes", "INTEGER NOT NULL DEFAULT 15"),
         ("seeding_style", "TEXT NOT NULL DEFAULT 'slowest_first'"),
         ("final_places", "INTEGER NOT NULL DEFAULT 8"),
         ("foreign_final_cap", "INTEGER"),
@@ -1096,6 +1121,7 @@ COLUMN_ADDITIONS = {
         ("squad_size", "INTEGER"),
         ("min_entries", "INTEGER"),
         ("session_start", "TEXT"),
+        ("session_id", "INTEGER REFERENCES competition_sessions(id)"),
         ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
         ("cancelled_at", "TEXT"),
         ("cancelled_reason", "TEXT"),
@@ -6517,6 +6543,9 @@ def update_competition(competition_id):
         if key in data:
             fields[key] = clean_text(data.get(key), key, max_length=25) or None
     # The pool, and how its start lists are worked out.
+    for key in ("warmup_lead_minutes", "pool_closes_minutes"):
+        if key in data:
+            fields[key] = max(0, int(data[key] or 0))
     for key in ("lanes", "final_places"):
         if key in data:
             value = int(data[key] or 0)
@@ -6904,6 +6933,307 @@ def set_competition_discipline(competition_id, discipline):
     conn.commit()
     row = conn.execute("SELECT * FROM competition_disciplines WHERE id = ?", (row_id,)).fetchone()
     return jsonify(discipline_limit_to_json(row))
+
+
+# ---- sessions: the timetable the whole day hangs off -------------------------
+#
+#   "The Competition and Warm-Up Pools will be available for warm-ups one and
+#    the half hour before the competitions commences. The competition pool will
+#    be closed fifteen (15) minutes before the beginning of each session."
+#                                        — 46th SEA Age Group 2024
+#
+#   "Heats will be run in the morning and Final in the evening, over 6
+#    consecutive days."                  — Thailand Age Group 2025
+#
+# Events carried a date and a number but no clock, so the withdrawal deadline
+# had to assume nine in the morning and the start list had nothing to print
+# above it. A session is the missing row: a day, a number, a warm-up window and
+# a start time, with the events that run in it.
+
+
+def session_to_json(row, events=0):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"],
+        "discipline": row["discipline"],
+        "discipline_label": DISCIPLINES.get(row["discipline"] or "", {}).get(
+            "label", row["discipline"]),
+        "name": row["name"] or session_default_name(row),
+        "day_no": row["day_no"], "session_no": row["session_no"],
+        "session_date": row["session_date"],
+        "warmup_from": row["warmup_from"], "warmup_to": row["warmup_to"],
+        "starts_at": row["starts_at"], "pool_closes_at": row["pool_closes_at"],
+        "venue": row["venue"], "notes": row["notes"],
+        "is_active": bool(row["is_active"]), "events": events,
+        "window": session_window(row),
+    }
+
+
+def session_default_name(row):
+    day = f"Day {row['day_no']}" if row["day_no"] else (row["session_date"] or "")
+    return f"{day} · session {row['session_no']}".strip(" ·") or f"Session {row['session_no']}"
+
+
+def session_window(row):
+    """"Warm-up 07:30–08:45, pool closes 08:45, starts 09:00" in one line."""
+    parts = []
+    if row["warmup_from"]:
+        parts.append("Warm-up " + row["warmup_from"]
+                     + (f"-{row['warmup_to']}" if row["warmup_to"] else ""))
+    if row["pool_closes_at"]:
+        parts.append(f"pool closes {row['pool_closes_at']}")
+    if row["starts_at"]:
+        parts.append(f"starts {row['starts_at']}")
+    return ", ".join(parts)
+
+
+def clock_shift(value, minutes):
+    """08:30 minus 90 minutes is 07:00. Times only — a session never runs over
+    midnight, and if one ever did it would be a different session."""
+    if not value:
+        return None
+    try:
+        hours, mins = (int(part) for part in str(value).split(":")[:2])
+    except ValueError:
+        return None
+    total = max(0, min(24 * 60 - 1, hours * 60 + mins + int(minutes)))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def derive_session_times(competition, starts_at, warmup_from=None, warmup_to=None,
+                         pool_closes_at=None):
+    """Fill the warm-up window in from the start time, the way the regulation
+    words it, unless it has been given explicitly."""
+    lead = int(competition["warmup_lead_minutes"] or 0)
+    closes = int(competition["pool_closes_minutes"] or 0)
+    if starts_at and not pool_closes_at and closes:
+        pool_closes_at = clock_shift(starts_at, -closes)
+    if starts_at and not warmup_from and lead:
+        warmup_from = clock_shift(starts_at, -lead)
+    if not warmup_to:
+        warmup_to = pool_closes_at
+    return warmup_from, warmup_to, pool_closes_at
+
+
+def load_sessions(conn, competition_id, discipline=None):
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if discipline:
+        clauses.append("(discipline IS NULL OR discipline = ?)")
+        params.append(discipline)
+    return conn.execute(
+        f"""SELECT * FROM competition_sessions WHERE {' AND '.join(clauses)}
+            ORDER BY session_date IS NULL, session_date, session_no, sort_order, id""",
+        params).fetchall()
+
+
+def session_for_event(conn, event):
+    """The session an event runs in — by its own link, or by date and number."""
+    if event["session_id"]:
+        row = conn.execute("SELECT * FROM competition_sessions WHERE id = ?",
+                           (event["session_id"],)).fetchone()
+        if row:
+            return row
+    if event["session_date"]:
+        return conn.execute(
+            """SELECT * FROM competition_sessions WHERE competition_id = ? AND session_date = ?
+               AND (? IS NULL OR session_no = ?) ORDER BY session_no LIMIT 1""",
+            (event["competition_id"], event["session_date"],
+             event["session_no"], event["session_no"])).fetchone()
+    return None
+
+
+@app.get("/api/competitions/<int:competition_id>/sessions")
+@require_auth
+def list_sessions(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rows = load_sessions(conn, competition_id, request.args.get("discipline"))
+    counts = {r["session_id"]: r["n"] for r in conn.execute(
+        """SELECT session_id, COUNT(*) AS n FROM competition_events
+           WHERE competition_id = ? AND session_id IS NOT NULL GROUP BY session_id""",
+        (competition_id,))}
+    return jsonify({
+        "items": [session_to_json(r, counts.get(r["id"], 0)) for r in rows],
+        "warmup_lead_minutes": competition["warmup_lead_minutes"],
+        "pool_closes_minutes": competition["pool_closes_minutes"],
+        "unscheduled": conn.execute(
+            """SELECT COUNT(*) AS n FROM competition_events
+               WHERE competition_id = ? AND session_id IS NULL AND cancelled = 0""",
+            (competition_id,)).fetchone()["n"],
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/sessions")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_session(competition_id):
+    """A day, a number, a start time — the warm-up fills itself in."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    session_date = clean_text(data.get("session_date"), "Date", required=True, max_length=10)
+    session_no = int(data.get("session_no") or 1)
+    starts_at = clean_text(data.get("starts_at"), max_length=5) or None
+    warmup_from, warmup_to, closes = derive_session_times(
+        competition, starts_at, clean_text(data.get("warmup_from"), max_length=5) or None,
+        clean_text(data.get("warmup_to"), max_length=5) or None,
+        clean_text(data.get("pool_closes_at"), max_length=5) or None)
+    day_no = data.get("day_no")
+    if day_no in (None, ""):
+        first = competition["start_date"]
+        day_no = ((parse_date(session_date) - parse_date(first)).days + 1
+                  if first and parse_date(session_date) and parse_date(first) else None)
+    try:
+        cur = conn.execute(
+            """INSERT INTO competition_sessions (competition_id, discipline, name, day_no, session_no,
+                   session_date, warmup_from, warmup_to, starts_at, pool_closes_at, venue, notes,
+                   sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, clean_text(data.get("discipline"), max_length=30) or None,
+             clean_text(data.get("name"), max_length=120) or None,
+             int(day_no) if day_no not in (None, "") else None, session_no, session_date,
+             warmup_from, warmup_to, starts_at, closes,
+             clean_text(data.get("venue"), max_length=160) or competition["venue"],
+             clean_text(data.get("notes"), max_length=400) or None,
+             int(data.get("sort_order") or 0)))
+    except sqlite3.IntegrityError:
+        raise ApiError(f"Session {session_no} on {session_date} is already on the timetable")
+    audit(conn, "session.add", "competition", competition_id, f"{session_date} #{session_no}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_sessions WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(session_to_json(row)), 201
+
+
+@app.patch("/api/sessions/<int:session_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_session(session_id):
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        raise NotFound("Session not found")
+    competition = load_competition(conn, row["competition_id"])
+    fields = {}
+    for key, length in (("name", 120), ("session_date", 10), ("venue", 160), ("notes", 400),
+                        ("discipline", 30), ("starts_at", 5), ("warmup_from", 5),
+                        ("warmup_to", 5), ("pool_closes_at", 5)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=length) or None
+    for key in ("day_no", "session_no", "sort_order"):
+        if key in data:
+            fields[key] = int(data[key]) if str(data[key]).strip() not in ("", "None") else None
+    if "is_active" in data:
+        fields["is_active"] = 1 if data["is_active"] else 0
+    # Moving the start time moves the warm-up with it, unless the warm-up was
+    # given in the same call.
+    if "starts_at" in fields and "warmup_from" not in fields:
+        warmup_from, warmup_to, closes = derive_session_times(competition, fields["starts_at"])
+        fields.update({"warmup_from": warmup_from, "warmup_to": warmup_to,
+                       "pool_closes_at": closes})
+    if fields:
+        conn.execute(
+            f"UPDATE competition_sessions SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+            list(fields.values()) + [session_id])
+        # The events in it follow the session, so a deadline worked out from the
+        # start time does not go stale.
+        if "session_date" in fields or "starts_at" in fields:
+            conn.execute(
+                """UPDATE competition_events SET session_date = COALESCE(?, session_date),
+                       session_start = COALESCE(?, session_start) WHERE session_id = ?""",
+                (fields.get("session_date"), fields.get("starts_at"), session_id))
+    audit(conn, "session.update", "session", session_id, ", ".join(fields) or "no change")
+    conn.commit()
+    return jsonify(session_to_json(conn.execute(
+        "SELECT * FROM competition_sessions WHERE id = ?", (session_id,)).fetchone()))
+
+
+@app.delete("/api/sessions/<int:session_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_session(session_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        raise NotFound("Session not found")
+    conn.execute("UPDATE competition_events SET session_id = NULL WHERE session_id = ?", (session_id,))
+    conn.execute("DELETE FROM competition_sessions WHERE id = ?", (session_id,))
+    audit(conn, "session.delete", "session", session_id, row["session_date"] or "")
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.put("/api/sessions/<int:session_id>/events")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_session_events(session_id):
+    """Put events into a session, in the order they will be swum.
+
+    The event's own date and start time are stamped from the session, because
+    that is what the withdrawal deadline and the start list read.
+    """
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_sessions WHERE id = ?", (session_id,)).fetchone()
+    if not row:
+        raise NotFound("Session not found")
+    ids = [int(value) for value in (data.get("event_ids") or [])]
+    if data.get("replace", True):
+        conn.execute("UPDATE competition_events SET session_id = NULL WHERE session_id = ?",
+                     (session_id,))
+    moved = 0
+    for order, event_id in enumerate(ids, start=1):
+        found = conn.execute(
+            "SELECT id FROM competition_events WHERE id = ? AND competition_id = ?",
+            (event_id, row["competition_id"])).fetchone()
+        if not found:
+            continue
+        conn.execute(
+            """UPDATE competition_events SET session_id = ?, session_date = ?, session_no = ?,
+                   session_start = ?, sort_order = ? WHERE id = ?""",
+            (session_id, row["session_date"], row["session_no"], row["starts_at"], order, event_id))
+        moved += 1
+    audit(conn, "session.events", "session", session_id, f"{moved} event(s)")
+    conn.commit()
+    return jsonify({"session_id": session_id, "events": moved})
+
+
+@app.get("/api/competitions/<int:competition_id>/timetable")
+@require_auth
+def competition_timetable(competition_id):
+    """The whole meet, day by day: what warms up when, what starts when, and
+    which events run in which order."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    sessions = load_sessions(conn, competition_id, request.args.get("discipline"))
+    by_session = {}
+    for row in conn.execute(
+            """SELECT e.*, (SELECT COUNT(*) FROM athlete_entries a
+                            WHERE a.competition_event_id = e.id AND a.status != 'withdrawn') AS entries
+               FROM competition_events e WHERE e.competition_id = ?
+               ORDER BY e.sort_order, IFNULL(e.event_no, 9999), e.id""", (competition_id,)):
+        by_session.setdefault(row["session_id"], []).append(row)
+    days = []
+    for row in sessions:
+        events = by_session.get(row["id"], [])
+        entry = session_to_json(row, len(events))
+        entry["programme"] = [{
+            "id": e["id"], "event_no": e["event_no"], "code": e["code"], "name": e["name"],
+            "round": e["round"], "round_label": RESULT_ROUNDS.get(e["round"] or "", e["round"]),
+            "age_group": e["age_group"], "entries": e["entries"],
+            "cancelled": bool(e["cancelled"]),
+        } for e in events]
+        days.append(entry)
+    loose = [{"id": e["id"], "event_no": e["event_no"], "code": e["code"], "name": e["name"],
+              "entries": e["entries"], "session_date": e["session_date"]}
+             for e in by_session.get(None, []) if not e["cancelled"]]
+    return jsonify({
+        "competition": {"id": competition["id"], "name": competition["name"],
+                        "start_date": competition["start_date"], "end_date": competition["end_date"],
+                        "venue": competition["venue"]},
+        "sessions": days, "unscheduled": loose,
+        "warmup_lead_minutes": competition["warmup_lead_minutes"],
+        "pool_closes_minutes": competition["pool_closes_minutes"],
+    })
 
 
 # ---- the judges each team owes ----------------------------------------------
@@ -8604,27 +8934,32 @@ def competition_withdrawal_rules(competition):
     }
 
 
-def session_starts_at(competition, event):
-    """When the day the event is on starts.
+def session_starts_at(competition, event, conn=None):
+    """When the session the event is in starts.
 
     The deadline is measured from the start of the session, not from the event
     itself: an event at four o'clock is still covered by the one-hour notice
-    before the session that began at nine.
+    before the session that began at nine. The timetable is the authority where
+    there is one; the event's own stamp is the fallback, and nine in the
+    morning the fallback's fallback.
     """
     if not event:
         return None
-    day = event["session_date"] or competition["start_date"]
+    session = session_for_event(conn, event) if conn is not None else None
+    day = (session["session_date"] if session and session["session_date"] else None) \
+        or event["session_date"] or competition["start_date"]
     if not day:
         return None
-    start = (event["session_start"] or "").strip() or "09:00"
+    start = ((session["starts_at"] if session and session["starts_at"] else None)
+             or (event["session_start"] or "").strip() or "09:00")
     if len(start) == 5:
         start += ":00"
     return f"{str(day)[:10]}T{start[:8]}"
 
 
-def withdrawal_deadline(competition, event):
+def withdrawal_deadline(competition, event, conn=None):
     """One hour (or whatever the regulation says) before the session starts."""
-    start = session_starts_at(competition, event)
+    start = session_starts_at(competition, event, conn)
     hours = float(competition["withdrawal_notice_hours"] or 0)
     if not start or hours <= 0:
         return start
@@ -8793,7 +9128,7 @@ def declare_withdrawal(competition_id):
         if not attachment:
             raise ApiError("That medical certificate is not on file")
     declared_at = datetime.now().isoformat(timespec="seconds")
-    deadline_at = withdrawal_deadline(competition, event)
+    deadline_at = withdrawal_deadline(competition, event, conn)
     priced = price_withdrawal(competition, kind, declared_at, deadline_at, bool(certificate_id))
     receiver = competition["withdrawals_to"] or "referee"
 
@@ -13798,6 +14133,8 @@ REPORT_KINDS = {
                   "about": "What was invoiced, what has been received, and what is outstanding."},
     "accommodation": {"label": "Accommodation & rooming", "scope": "own",
                       "about": "Rooms booked and who is in each of them."},
+    "timetable": {"label": "Timetable", "scope": "all",
+                  "about": "Sessions with their warm-up and start times, and the events in each."},
     "start_lists": {"label": "Start lists", "scope": "all",
                     "about": "Every heat and lane, in event order — the programme handed out on "
                              "the day."},
@@ -13863,7 +14200,7 @@ def competition_report(competition_id, kind):
         require_results_access(conn, competition, g.current_user)
         scope_label = "All teams"
         ids = None
-    elif kind == "start_lists":
+    elif kind in ("start_lists", "timetable"):
         scope_label = "All teams"        # a start list is the whole session, by definition
         ids = None
     else:
@@ -13875,7 +14212,8 @@ def competition_report(competition_id, kind):
 
     builder = {"athletes": _athlete_report, "results": _results_report,
                "financial": _financial_report, "accommodation": _accommodation_report,
-               "withdrawals": _withdrawal_report, "start_lists": _start_list_report}[kind]
+               "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
+               "timetable": _timetable_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -13914,6 +14252,46 @@ def _athlete_report(conn, competition, delegation_ids):
                [[e["team"], e["full_name"], e["code"], e["event"], e["entry_time"] or "", e["status"]]
                 for e in entries])]
     return "Athletes & officials", headers, table, sheets
+
+
+def _timetable_report(conn, competition, _delegation_ids):
+    """The programme of the meet: sessions down the page, events inside them."""
+    sessions = load_sessions(conn, competition["id"])
+    by_session = {}
+    for row in conn.execute(
+            """SELECT e.*, (SELECT COUNT(*) FROM athlete_entries a
+                            WHERE a.competition_event_id = e.id AND a.status != 'withdrawn') AS entries
+               FROM competition_events e WHERE e.competition_id = ?
+               ORDER BY e.sort_order, IFNULL(e.event_no, 9999), e.id""", (competition["id"],)):
+        by_session.setdefault(row["session_id"], []).append(row)
+    headers = ["Day", "Session", "Date", "Warm-up", "Pool closes", "Starts", "No.", "Event",
+               "Round", "Age group", "Entries"]
+    table = []
+    for row in sessions:
+        events = by_session.get(row["id"], [])
+        head = [row["day_no"] or "", row["session_no"], row["session_date"] or "",
+                (row["warmup_from"] or "") + (f"-{row['warmup_to']}" if row["warmup_to"] else ""),
+                row["pool_closes_at"] or "", row["starts_at"] or ""]
+        if not events:
+            table.append(head + ["", "(no events yet)", "", "", ""])
+            continue
+        for event in events:
+            table.append(head + [
+                event["event_no"] or "", event["name"],
+                RESULT_ROUNDS.get(event["round"] or "", event["round"] or ""),
+                event["age_group"] or "", event["entries"]])
+    sheets = [("Timetable", headers, table),
+              ("Sessions", ["Day", "Session", "Date", "Name", "Warm-up from", "Warm-up to",
+                            "Pool closes", "Starts", "Venue", "Events"],
+               [[r["day_no"] or "", r["session_no"], r["session_date"] or "",
+                 r["name"] or session_default_name(r), r["warmup_from"] or "", r["warmup_to"] or "",
+                 r["pool_closes_at"] or "", r["starts_at"] or "", r["venue"] or "",
+                 len(by_session.get(r["id"], []))] for r in sessions])]
+    loose = [e for e in by_session.get(None, []) if not e["cancelled"]]
+    if loose:
+        sheets.append(("Not yet scheduled", ["No.", "Event", "Entries"],
+                       [[e["event_no"] or "", e["name"], e["entries"]] for e in loose]))
+    return "Timetable", headers, table, sheets
 
 
 def _start_list_report(conn, competition, _delegation_ids):
@@ -17683,6 +18061,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
+      <button data-pane="timetable">Timetable</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -17884,6 +18263,41 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="invite-ok" class="field-ok" style="display:none"></div>
       </div>
       <div class="card section-title"><div id="invitations-list"></div></div>
+    </div>
+
+    <div id="pane-timetable" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Sessions</h2>
+          <a class="btn small" id="tt-csv" href="#">Timetable (CSV)</a></div>
+        <p class="muted" style="margin-top:-6px;">"The Competition and Warm-Up Pools will be available
+          for warm-ups one and the half hour before the competitions commences. The competition pool
+          will be closed fifteen (15) minutes before the beginning of each session." Give a session its
+          start time and the warm-up window fills itself in; move the start and everything in it moves
+          with it, including the withdrawal deadline.</p>
+        <div class="grid-3">
+          <div><label for="tt-date">Date</label><input id="tt-date" type="date" /></div>
+          <div><label for="tt-no">Session</label><input id="tt-no" type="number" min="1" value="1" /></div>
+          <div><label for="tt-start">Starts at</label><input id="tt-start" type="time" /></div>
+          <div><label for="tt-name">Name <span class="muted">(optional)</span></label>
+            <input id="tt-name" type="text" placeholder="Heats" /></div>
+          <div><label for="tt-lead">Warm-up opens, minutes before</label>
+            <input id="tt-lead" type="number" min="0" /></div>
+          <div><label for="tt-closes">Pool closes, minutes before</label>
+            <input id="tt-closes" type="number" min="0" /></div>
+        </div>
+        <div class="actions">
+          <button class="small" id="tt-lead-save-btn">Save the warm-up rule</button>
+          <button class="small primary" id="tt-add-btn">Add the session</button>
+        </div>
+        <div id="tt-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>The timetable</h2><span class="muted" id="tt-note"></span></div>
+        <div id="tt-list"></div>
+        <div id="tt-loose"></div>
+        <div id="tt-assign-error" class="field-error" style="display:none"></div>
+      </div>
     </div>
 
     <div id="pane-startlists" style="display:none;">
@@ -18630,6 +19044,64 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("cert-error", e.message); }
     }
 
+    /* ---------- the timetable ---------- */
+    let timetable = null;
+
+    async function loadTimetable() {
+      try {
+        timetable = await api(`/api/competitions/${competitionId}/timetable`);
+        $("tt-lead").value = timetable.warmup_lead_minutes ?? 90;
+        $("tt-closes").value = timetable.pool_closes_minutes ?? 15;
+        const scheduled = timetable.sessions.reduce((n, s) => n + s.programme.length, 0);
+        $("tt-note").textContent = timetable.sessions.length
+          ? `${timetable.sessions.length} session(s) · ${scheduled} event(s) placed`
+            + (timetable.unscheduled.length ? ` · ${timetable.unscheduled.length} still loose` : "")
+          : "";
+        $("tt-list").innerHTML = timetable.sessions.length === 0
+          ? `<p class="muted">No sessions yet. Add the first one above.</p>`
+          : timetable.sessions.map((s) => `<div style="margin-bottom:18px;">
+              <div class="card-head" style="margin-bottom:4px;">
+                <h3 style="margin:0;">${esc(s.name)}
+                  <span class="muted">${esc(s.session_date || "")}</span></h3>
+                <span>
+                  <button class="small" data-fill="${s.id}">Put the loose events here</button>
+                  <button class="small danger" data-drop-session="${s.id}">Remove</button>
+                </span></div>
+              <div class="muted" style="font-size:12.5px;margin-bottom:6px;">${esc(s.window || "no times set")}
+                ${s.venue ? ` · ${esc(s.venue)}` : ""}</div>
+              ${s.programme.length ? `<table class="data"><thead><tr><th style="width:60px;">No.</th>
+                  <th>Event</th><th>Round</th><th>Age group</th><th class="num">Entries</th></tr></thead>
+                <tbody>${s.programme.map((e) => `<tr${e.cancelled ? ' class="muted"' : ""}>
+                  <td>${e.event_no || ""}</td><td>${esc(e.name)}${e.cancelled
+                    ? ` <span class="badge">cancelled</span>` : ""}</td>
+                  <td class="muted">${esc(e.round_label || "")}</td>
+                  <td class="muted">${esc(e.age_group || "")}</td>
+                  <td class="num">${e.entries}</td></tr>`).join("")}</tbody></table>`
+                : `<p class="muted">Nothing in this session yet.</p>`}
+            </div>`).join("");
+        $("tt-loose").innerHTML = timetable.unscheduled.length
+          ? `<p class="muted">${timetable.unscheduled.length} event(s) are not in any session yet:
+             ${esc(timetable.unscheduled.slice(0, 8).map((e) => e.name).join(", "))}${
+             timetable.unscheduled.length > 8 ? " and more" : ""}. They still run — the timetable
+             just does not say when.</p>` : "";
+        $("tt-list").querySelectorAll("[data-drop-session]").forEach((b) =>
+          b.addEventListener("click", () => guard("tt-assign-error", async () => {
+            if (!confirm("Remove this session? The events in it stay, unscheduled.")) return;
+            await api(`/api/sessions/${b.dataset.dropSession}`, { method: "DELETE" });
+            await loadTimetable();
+          })));
+        $("tt-list").querySelectorAll("[data-fill]").forEach((b) =>
+          b.addEventListener("click", () => guard("tt-assign-error", async () => {
+            const loose = timetable.unscheduled.map((e) => e.id);
+            if (!loose.length) { showError("tt-assign-error", "Nothing is loose."); return; }
+            await api(`/api/sessions/${b.dataset.fill}/events`, { method: "PUT",
+              body: JSON.stringify({ event_ids: loose, replace: false }) });
+            await loadTimetable();
+            await loadEvents();
+          })));
+      } catch (e) { showError("tt-error", e.message); }
+    }
+
     /* ---------- start lists ---------- */
     function fillSeedingSettings() {
       const sd = competition.seeding || {};
@@ -18879,7 +19351,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "startlists", "withdrawals", "reports"]
+         "timetable", "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") await loadPhases();
@@ -18891,6 +19363,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
         if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
+        if (btn.dataset.pane === "timetable") await loadTimetable();
         if (btn.dataset.pane === "startlists") await loadStartLists();
         if (btn.dataset.pane === "programme") await loadJudges();
       });
@@ -18941,6 +19414,25 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         : (result.cleared.length
            ? `Nothing to charge — ${result.cleared.length} earlier charge(s) taken back off.`
            : "Nobody is short."));
+    }));
+
+    $("tt-add-btn").addEventListener("click", () => guard("tt-error", async () => {
+      await api(`/api/competitions/${competitionId}/sessions`, { method: "POST", body: JSON.stringify({
+        session_date: $("tt-date").value, session_no: Number($("tt-no").value || 1),
+        starts_at: $("tt-start").value || null, name: $("tt-name").value || null,
+      }) });
+      $("tt-name").value = "";
+      $("tt-no").value = Number($("tt-no").value || 1) + 1;
+      await loadTimetable();
+    }));
+
+    $("tt-lead-save-btn").addEventListener("click", () => guard("tt-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        warmup_lead_minutes: Number($("tt-lead").value || 0),
+        pool_closes_minutes: Number($("tt-closes").value || 0),
+      }) });
+      await loadCompetition();
+      await loadTimetable();
     }));
 
     $("sl-save-btn").addEventListener("click", () => guard("sl-settings-error", async () => {
@@ -19124,6 +19616,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         .filter(Boolean).join(" · ");
       downloadOnClick("entries-csv", `/api/competitions/${competitionId}/entries.csv`,
                       `competition-${competitionId}-entries.csv`);
+      downloadOnClick("tt-csv", `/api/competitions/${competitionId}/reports/timetable?format=csv`,
+                      `competition-${competitionId}-timetable.csv`);
       downloadOnClick("sl-csv", `/api/competitions/${competitionId}/reports/start_lists?format=csv`,
                       `competition-${competitionId}-start-lists.csv`);
       $("cards-link").href = `/cards.html?competition=${competitionId}`;
@@ -19141,8 +19635,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) {
         showError("error", `${e.message}. It may have been removed — go back to all competitions.`);
         document.querySelectorAll(".tabs, #pane-overview, #pane-programme, #pane-schedule, #pane-prices, "
-          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-startlists, "
-          + "#pane-withdrawals, #pane-reports")
+          + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-timetable, "
+          + "#pane-startlists, #pane-withdrawals, #pane-reports")
           .forEach((el) => { el.style.display = "none"; });
         $("title").textContent = "Competition not found";
         return;
@@ -23966,6 +24460,94 @@ def run_selftest():
                                                  staff_token)[1]["items"]
                                  if e["id"] == thin["event_id"]][0]["cancelled"] is False, restored)
 
+        # --- the timetable ---------------------------------------------------------------
+        # "The Competition and Warm-Up Pools will be available for warm-ups one
+        # and the half hour before the competitions commences. The competition
+        # pool will be closed fifteen (15) minutes before the beginning of each
+        # session."
+        check("a clock shifts by minutes without running past midnight",
+              clock_shift("09:00", -90) == "07:30" and clock_shift("09:00", -15) == "08:45"
+              and clock_shift("00:10", -30) == "00:00" and clock_shift(None, -30) is None,
+              [clock_shift("09:00", -90), clock_shift("00:10", -30)])
+
+        status, first = call("POST", f"/api/competitions/{comp_id}/sessions", admin_token,
+                             {"session_date": "2026-07-08", "session_no": 1, "starts_at": "09:00",
+                              "name": "Heats"})
+        check("a session needs a date, a number and a start time — the rest follows",
+              status == 201 and first["warmup_from"] == "07:30"
+              and first["pool_closes_at"] == "08:45" and first["warmup_to"] == "08:45", first)
+        check("and it reads back as one line",
+              first["window"] == "Warm-up 07:30-08:45, pool closes 08:45, starts 09:00",
+              first["window"])
+        check("the day number is worked out from the competition's own start date",
+              first["day_no"] is not None, first["day_no"])
+        status, clash = call("POST", f"/api/competitions/{comp_id}/sessions", admin_token,
+                             {"session_date": "2026-07-08", "session_no": 1, "starts_at": "18:00"})
+        check("and the same session can't be added twice", status == 400, clash)
+        status, evening = call("POST", f"/api/competitions/{comp_id}/sessions", admin_token,
+                               {"session_date": "2026-07-08", "session_no": 2, "starts_at": "17:30",
+                                "name": "Finals"})
+        check("a second session on the same day is fine", status == 201, evening)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/sessions", biz_admin_token,
+                         {"session_date": "2026-07-05", "session_no": 1})
+        check("but a team does not write the timetable", status == 403, status)
+
+        # Put events into it, and the events take the session's clock.
+        # Events nothing else in the suite depends on, on a day of their own.
+        heat_events = [codes["SW-200FL-M"]["id"], codes["SW-100FL-M"]["id"]]
+        status, placed = call("PUT", f"/api/sessions/{first['id']}/events", staff_token,
+                              {"event_ids": heat_events})
+        check("events go into a session in the order they will be swum",
+              status == 200 and placed["events"] == 2, placed)
+        status, table = call("GET", f"/api/competitions/{comp_id}/timetable", staff_token)
+        session = [s for s in table["sessions"] if s["id"] == first["id"]][0]
+        check("and the timetable reads back session by session",
+              [e["id"] for e in session["programme"]] == heat_events,
+              [e["name"] for e in session["programme"]])
+        check("with what has not been placed yet said plainly", table["unscheduled"], 
+              len(table["unscheduled"]))
+
+        # The deadline now comes off the timetable, not off a guess at nine.
+        status, entered = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                               {"participant_id": swimmer["id"],
+                                "competition_event_id": codes["SW-200FL-M"]["id"]})
+        status, pulled = call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+                              {"athlete_entry_id": entered["id"], "reason": "Timetable check"})
+        check("a withdrawal deadline is an hour before the session actually starts, "
+              "not an hour before a guess at nine",
+              pulled["items"][0]["deadline_at"].startswith("2026-07-08T08:00"),
+              pulled["items"][0]["deadline_at"])
+        call("DELETE", f"/api/withdrawals/{pulled['items'][0]['id']}", staff_token)
+
+        # Move the session and everything in it moves with it.
+        status, moved = call("PATCH", f"/api/sessions/{first['id']}", staff_token,
+                             {"starts_at": "10:00"})
+        check("moving the start moves the warm-up window with it",
+              moved["starts_at"] == "10:00" and moved["warmup_from"] == "08:30"
+              and moved["pool_closes_at"] == "09:45", moved)
+        status, events_now = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        stamped = [e for e in events_now["items"] if e["id"] == heat_events[0]][0]
+        check("and the events in it are re-stamped, so no deadline goes stale",
+              stamped["session_start"] == "10:00", stamped["session_start"])
+        status, pulled = call("POST", f"/api/competitions/{comp_id}/withdrawals", staff_token,
+                              {"athlete_entry_id": entered["id"], "reason": "After the move"})
+        check("so the deadline moved with the session",
+              pulled["items"][0]["deadline_at"].startswith("2026-07-08T09:00"),
+              pulled["items"][0]["deadline_at"])
+        call("DELETE", f"/api/withdrawals/{pulled['items'][0]['id']}", staff_token)
+
+        response = client.get(f"/api/competitions/{comp_id}/reports/timetable?format=csv",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        body_text = response.get_data(as_text=True)
+        check("the timetable prints as the programme of the meet",
+              response.status_code == 200 and "Warm-up" in body_text
+              and "Pool closes" in body_text and "08:30" in body_text,
+              body_text.splitlines()[:1])
+
+        status, gone = call("DELETE", f"/api/sessions/{evening['id']}", staff_token)
+        check("removing a session leaves its events alone, just unscheduled",
+              status == 200 and gone["deleted"], gone)
+
         # --- protests, appeals and the deposit --------------------------------------------
         # The SEA Games handbook's own numbers: 30 minutes, 200 USD, an appeal
         # within 60 minutes, the jury deciding within 2 hours.
@@ -24188,9 +24770,10 @@ def run_selftest():
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
-        check("six reports are offered",
+        check("seven reports are offered",
               status == 200 and {k["kind"] for k in kinds["items"]}
-              == {"athletes", "results", "financial", "accommodation", "withdrawals", "start_lists"}
+              == {"athletes", "results", "financial", "accommodation", "withdrawals",
+                  "start_lists", "timetable"}
               and kinds["scope"] == "own", kinds)
         status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
         check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)

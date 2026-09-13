@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **24,424**. The dependency list
+The file started at **1,230 lines** and is now **25,007**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,16 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Give the meet a timetable — 698 checks
+Events had a date and a number but no clock, so the withdrawal deadline assumed
+nine in the morning and the start list had nothing to print above it. A session
+now carries the day, the number, the start time and the events that run in it.
+The warm-up window fills itself in — "warm-ups one and the half hour before the
+competitions commences. The competition pool will be closed fifteen (15)
+minutes before the beginning of each session" — with both intervals settings
+rather than constants. Moving a session's start moves everything in it,
+including every deadline worked out from it. The meet prints as a programme.
 
 ### Print the certificates — 682 checks
 "Certificate of participation will be given to all swimmers." "Certificate of

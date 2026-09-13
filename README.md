@@ -298,6 +298,26 @@ background, embedded exactly as supplied rather than re-encoded; with no design
 the certificate still prints, plainly, inside a ruled border. Signature lines
 are whatever is typed into them.
 
+### The timetable
+
+Events carried a date and a number but no clock, so a withdrawal deadline had
+to assume nine in the morning and a start list had nothing to print above it.
+
+A **session** is the missing row: a day, a number, a start time and the events
+that run in it, in the order they will be swum. Give it a start time and the
+warm-up window fills itself in the way the regulation words it — "the
+Competition and Warm-Up Pools will be available for warm-ups one and the half
+hour before the competitions commences. The competition pool will be closed
+fifteen (15) minutes before the beginning of each session" — both intervals
+being settings, because not every meet uses ninety and fifteen.
+
+Move a session's start and everything in it moves with it, **including the
+withdrawal deadline**, which is the point: the deadline reads the timetable
+rather than a guess. An event that is not in any session still runs; the
+timetable just does not say when, and says so plainly rather than pretending
+otherwise. The whole meet prints as a programme — sessions down the page with
+their warm-up and start times, events inside them — in CSV, Excel or PDF.
+
 ### Start lists
 
 Between entries closing and the first race sits the one job the portal could
