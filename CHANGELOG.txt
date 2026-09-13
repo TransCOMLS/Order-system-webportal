@@ -6,66 +6,67 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 32,418. The dependency list has not
+The file started at 1,230 lines and is now 33,212. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
 --------
 
-  Where it started — 1,230 lines, no tests ................................ 74
-  Competitions, in depth .................................................. 88
-      Stop anybody having to read a password out .......................... 91
-      A record book that carries across meets ............................ 119
-      Load test and re-audit the whole thing ............................. 148
-      Run an open water race ............................................. 178
-      Put the medal ceremonies in the running order ...................... 205
-      Read the dive sheet, and do the diving arithmetic .................. 230
-      Say who swims which leg ............................................ 261
-      Keep the doping control log ........................................ 280
-      Give accommodation the detail the regulation gives it .............. 293
-      Read a flight off a boarding pass .................................. 302
-      Read the programme out of the regulation ........................... 313
-      Run a water polo tournament ........................................ 330
-      Have the file check its own shape .................................. 344
-      Minute the meetings, and record who was not at them ................ 356
-      Give the meet a timetable .......................................... 371
-      Print the certificates ............................................. 384
-      Type the times straight onto the start list ........................ 398
-      Track the judges each team owes, and charge for the ones they... ... 410
-      Work out the heats and lanes ....................................... 424
-      Tell a recognised record from a recorded one ....................... 443
-      Take protests properly, deposit and all ............................ 456
-      Charge withdrawals the way the regulation charges them ............. 474
-      Put the technical panel on the entry list .......................... 494
-      Learn from seven regulations, 2024 to 2026 ......................... 508
-      Take the card design as artwork, and print it properly ............. 523
-      Record what actually arrived, not just what was expected ........... 534
-      Add the report pack, in CSV, Excel and PDF ......................... 543
-      Stop losing half-filled forms ...................................... 552
-      Read a passport instead of retyping it ............................. 558
-      Make accreditation categories match how a championship issues... ... 567
-      Ask the customer what they came for, and stop showing them rates ... 577
-      Take registration in parts, each with its own window ............... 584
-      Build the programme as a grid, with age groups that mean some... ... 591
-      Record which edition of the rules a meet runs under ................ 601
-      Show a team its own results ........................................ 607
-      Bill each team for its competition on its own invoice .............. 612
-      Import results from the scoring systems, with medals and records ... 619
-      Add accreditation cards, printable at CR100/A6, and a gate check ... 629
-      Add competitions: regulation, programme, prices, codes and te... ... 636
-  The service business ................................................... 645
-      Fix a startup failure when upgrading an older database ............. 648
-      Source each line to its own supplier ............................... 653
-      Add vendor booking requests, customer itineraries and back-of... ... 659
-      Send notifications by email, and add a day sheet for staff ......... 662
-      Add printable quotes, invoices and receipts, and files on an... .... 668
-      Add rosters, rooming lists, vehicle manifests and flight move... ... 671
-      Make payments verifiable ........................................... 677
-      Use the real exchange rate of the day, and keep it updated ......... 684
-      Add the service price list, multi-item orders and role-gated... .... 690
-      Fix stale assignment dropdown and mislabelled audit-trail rows ..... 696
-      Build out the order portal: quotes, payments, vendors, invoic... ... 701
-  Running the tests ...................................................... 708
+  Where it started — 1,230 lines, no tests ................................ 75
+  Competitions, in depth .................................................. 89
+      Read the coach card, and score the routine off it ................... 92
+      Stop anybody having to read a password out ......................... 117
+      A record book that carries across meets ............................ 145
+      Load test and re-audit the whole thing ............................. 174
+      Run an open water race ............................................. 204
+      Put the medal ceremonies in the running order ...................... 231
+      Read the dive sheet, and do the diving arithmetic .................. 256
+      Say who swims which leg ............................................ 287
+      Keep the doping control log ........................................ 306
+      Give accommodation the detail the regulation gives it .............. 319
+      Read a flight off a boarding pass .................................. 328
+      Read the programme out of the regulation ........................... 339
+      Run a water polo tournament ........................................ 356
+      Have the file check its own shape .................................. 370
+      Minute the meetings, and record who was not at them ................ 382
+      Give the meet a timetable .......................................... 397
+      Print the certificates ............................................. 410
+      Type the times straight onto the start list ........................ 424
+      Track the judges each team owes, and charge for the ones they... ... 436
+      Work out the heats and lanes ....................................... 450
+      Tell a recognised record from a recorded one ....................... 469
+      Take protests properly, deposit and all ............................ 482
+      Charge withdrawals the way the regulation charges them ............. 500
+      Put the technical panel on the entry list .......................... 520
+      Learn from seven regulations, 2024 to 2026 ......................... 534
+      Take the card design as artwork, and print it properly ............. 549
+      Record what actually arrived, not just what was expected ........... 560
+      Add the report pack, in CSV, Excel and PDF ......................... 569
+      Stop losing half-filled forms ...................................... 578
+      Read a passport instead of retyping it ............................. 584
+      Make accreditation categories match how a championship issues... ... 593
+      Ask the customer what they came for, and stop showing them rates ... 603
+      Take registration in parts, each with its own window ............... 610
+      Build the programme as a grid, with age groups that mean some... ... 617
+      Record which edition of the rules a meet runs under ................ 627
+      Show a team its own results ........................................ 633
+      Bill each team for its competition on its own invoice .............. 638
+      Import results from the scoring systems, with medals and records ... 645
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 655
+      Add competitions: regulation, programme, prices, codes and te... ... 662
+  The service business ................................................... 671
+      Fix a startup failure when upgrading an older database ............. 674
+      Source each line to its own supplier ............................... 679
+      Add vendor booking requests, customer itineraries and back-of... ... 685
+      Send notifications by email, and add a day sheet for staff ......... 688
+      Add printable quotes, invoices and receipts, and files on an... .... 694
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 697
+      Make payments verifiable ........................................... 703
+      Use the real exchange rate of the day, and keep it updated ......... 710
+      Add the service price list, multi-item orders and role-gated... .... 716
+      Fix stale assignment dropdown and mislabelled audit-trail rows ..... 722
+      Build out the order portal: quotes, payments, vendors, invoic... ... 727
+  Running the tests ...................................................... 734
 
 ------------------------------------------------------------------------------
 
@@ -87,6 +88,31 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Read the coach card, and score the routine off it — 941 checks
+--------------------------------------------------------------
+
+Artistic swimming's routines already summed into one event score, but nothing
+described the routine itself — and since 2023 that is where the score comes
+from.
+
+The coach card is now the routine as declared: the elements in order, each
+with its family and its difficulty from the published table. It is also a
+deliverable with a deadline, so the list the organising committee needs is not
+only what has come in but what has not — every team entered in an artistic
+event with no card filed is named. "The Coach card can be changed until 18:00
+of the day before the event", and the deadline follows each event's own
+session rather than one date for the whole meet.
+
+The score is execution plus artistic impression plus the difficulty actually
+delivered, not the difficulty declared: an element performed but not as
+declared takes a base mark, worth nothing towards the difficulty and leaving
+the rest of the routine alone. The working is kept beside the score, and a
+judged element is not rewritten by a later filing of the card.
+
+The element table stays where it is published, the same decision as the diving
+degrees of difficulty: it is long, it is revised, and copying it into this
+file would be the wrong kind of confidence.
 
 Stop anybody having to read a password out — 925 checks
 -------------------------------------------------------

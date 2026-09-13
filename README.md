@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (925 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (941 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -614,6 +614,38 @@ medley relay and nothing about who swam which leg.
   blocks. The squad can be reordered up to the start, which is what teams
   actually do.
 
+### Artistic swimming
+
+The routines already summed into one event score — a duet adds its technical
+and free routines, a team adds acrobatic as well — but nothing described the
+routine itself, and since 2023 that is where the score comes from.
+
+- **The coach card is the routine as declared**: the elements in order, each
+  with its family and its difficulty from the published table. The card is a
+  deliverable with a deadline, so the list that matters to the organising
+  committee is not only what has come in but what has not — every team entered
+  in an artistic event with no card filed is named.
+- **It can be changed until 18:00 the day before the event**, which is what the
+  handbooks say, and the deadline follows each event's own session rather than
+  one date for the whole meet. After that the organisers can still change it,
+  which is also what the handbooks say.
+- **The score is execution + artistic impression + the difficulty actually
+  delivered**, not the difficulty declared. An element performed but not as
+  declared takes a **base mark** — worth nothing towards the difficulty, and
+  leaving the rest of the routine alone. One not performed at all is worth
+  nothing either. Penalties come off the total and say what they were for.
+- **The working is kept beside the score** — `24.5 execution + 26 impression +
+  8.3 difficulty = 58.8` — so a coach who asks can be shown rather than told.
+- **A judged element is not rewritten by a later filing of the card.** What the
+  panel wrote is not the team's to change.
+- **The element table is published by World Aquatics**, is revised, and is not
+  reproduced here — the same decision as the diving degrees of difficulty. The
+  team copies the declared difficulty off their own card and the portal checks
+  it is a number in the range the table spans.
+- **It all prints**: every element with what it was declared at and what it
+  did, the routines with their totals and their deadlines, and the cards that
+  have not come in.
+
 ### Diving
 
 Diving was on the programme and scored as if it were a swim: one number per
@@ -1055,7 +1087,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 925 checks: signup for both account types (and that signup
+database and runs 941 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1075,7 +1107,8 @@ styles, the foreign-swimmer cap on a final, filing a race card and the ranking
 that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
 deadlines that hang off it, relay squads and the legs they swim, dive sheets
-and the judges' panels that score them, medal ceremonies and the podium the
+and the judges' panels that score them, coach cards and the difficulty they
+declare, medal ceremonies and the podium the
 minus one rule leaves, open water from the course to the classification, the
 record book and what a meet does to it, and the certificates. It makes no network calls.
 Run it after any change in here.

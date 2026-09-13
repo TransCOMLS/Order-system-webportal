@@ -701,6 +701,45 @@ CREATE TABLE IF NOT EXISTS ceremony_events (
     UNIQUE (ceremony_id, competition_event_id)
 );
 
+CREATE TABLE IF NOT EXISTS coach_cards (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    delegation_id  INTEGER NOT NULL REFERENCES delegations(id),
+    component      TEXT NOT NULL DEFAULT 'FREE',
+    routine_name   TEXT,
+    music          TEXT,
+    duration_seconds INTEGER,
+    submitted_at   TEXT,
+    submitted_by   INTEGER REFERENCES users(id),
+    locked_at      TEXT,
+    execution      REAL,
+    impression     REAL,
+    difficulty     REAL,
+    score          REAL,
+    penalties      REAL NOT NULL DEFAULT 0,
+    penalty_note   TEXT,
+    judged_at      TEXT,
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_event_id, delegation_id, component)
+);
+
+CREATE TABLE IF NOT EXISTS routine_elements (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_id        INTEGER NOT NULL REFERENCES coach_cards(id) ON DELETE CASCADE,
+    element_order  INTEGER NOT NULL DEFAULT 1,
+    code           TEXT,
+    family         TEXT,
+    description    TEXT,
+    declared_dd    REAL,
+    awarded_dd     REAL,
+    outcome        TEXT NOT NULL DEFAULT 'declared'
+                   CHECK (outcome IN ('declared','performed','base_mark','not_performed')),
+    note           TEXT,
+    UNIQUE (card_id, element_order)
+);
+
 CREATE TABLE IF NOT EXISTS dives (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -1218,6 +1257,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(comp
 CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
 CREATE INDEX IF NOT EXISTS idx_doping_competition ON doping_selections(competition_id);
 CREATE INDEX IF NOT EXISTS idx_dives_event ON dives(competition_event_id, round);
+CREATE INDEX IF NOT EXISTS idx_coach_cards ON coach_cards(competition_id);
+CREATE INDEX IF NOT EXISTS idx_coach_cards_event ON coach_cards(competition_event_id);
+CREATE INDEX IF NOT EXISTS idx_routine_elements ON routine_elements(card_id);
 CREATE INDEX IF NOT EXISTS idx_ceremonies_competition ON medal_ceremonies(competition_id);
 CREATE INDEX IF NOT EXISTS idx_ow_races ON open_water_races(competition_id);
 CREATE INDEX IF NOT EXISTS idx_water_readings ON water_readings(competition_id, taken_at);
@@ -9148,6 +9190,356 @@ def set_dive_rules(competition_id, event_id):
                     "rules": dive_sheet_rules(event),
                     "panels": [{"code": k, "label": v["label"], "judges": v["judges"],
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
+
+
+# ---- artistic swimming: the coach card ----------------------------------------
+#
+#   "The Coach Card must be submitted for every event. […] The Coach card can
+#    be changed until 18:00 (Thailand time zone) of the day before the event.
+#    Please save the coach card in a thumb drive and bring as back-up."
+#                                   — SEA Games artistic swimming handbook
+#
+# A routine's score is not one number handed down by a panel any more: the team
+# declares its elements in order, each with a difficulty taken from the
+# published table, and the score is execution plus artistic impression plus
+# that declared difficulty — with an element that is not performed taking a
+# base mark instead of its declared value.
+#
+# So the card is two things at once, and the portal handles both: a deliverable
+# with a deadline and a change window that the organising committee chases, and
+# the sheet the arithmetic is done on.
+#
+# The element table itself is published by World Aquatics, is revised, and is
+# long. It is not reproduced here, for the same reason the diving degrees of
+# difficulty are not: the team copies the declared difficulty off their own
+# card, and the portal checks it is a number in the range the table spans and
+# then does the arithmetic nobody should be doing by hand at poolside.
+
+ROUTINE_DD_MIN, ROUTINE_DD_MAX = 0.1, 20.0
+ELEMENT_OUTCOMES = {
+    "declared": "Declared, not yet judged",
+    "performed": "Performed as declared",
+    "base_mark": "Base mark — performed, but not as declared",
+    "not_performed": "Not performed",
+}
+# The element families the rules group declarations into. A card names the
+# family so the panel and the technical controller can see the shape of a
+# routine at a glance; what each family is worth is the published table's
+# business, not this file's.
+ELEMENT_FAMILIES = {
+    "TRE": "Transition element",
+    "ACRO": "Acrobatic movement",
+    "HYB": "Hybrid",
+    "THRUST": "Thrust",
+    "SPIN": "Spin",
+    "PATTERN": "Pattern change",
+    "OTHER": "Other declared element",
+}
+# What an element scores when it is performed but not as declared. The rules
+# put this at zero for the element's difficulty — the routine keeps its
+# execution and impression marks, and loses only what was declared and not
+# delivered.
+BASE_MARK_DD = 0.0
+
+
+def coach_card_deadline(conn, competition_id, event):
+    """When the card stops being changeable.
+
+    "…until 18:00 of the day before the event." So it follows the event's own
+    session rather than one deadline for the whole meet, and a meet that has
+    not timetabled its events yet simply has no lock yet.
+    """
+    session = session_for_event(conn, event) if event else None
+    day = (session["session_date"] if session else None) or event["session_date"] \
+        if event else None
+    if not day:
+        return None, None
+    try:
+        before = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    except ValueError:
+        return None, None
+    return f"{before}T18:00", day
+
+
+def routine_score(card, elements):
+    """Execution + artistic impression + the difficulty actually delivered.
+
+    Anything not judged yet comes back None rather than zero, because a routine
+    with no marks on it has not scored nought — it has not been scored.
+    """
+    declared = round(sum(e["declared_dd"] or 0 for e in elements), 4)
+    delivered, lost = 0.0, []
+    for element in elements:
+        if element["outcome"] == "performed":
+            delivered += (element["awarded_dd"]
+                          if element["awarded_dd"] is not None else element["declared_dd"]) or 0
+        elif element["outcome"] == "base_mark":
+            delivered += BASE_MARK_DD
+            lost.append(element)
+        elif element["outcome"] == "not_performed":
+            lost.append(element)
+    delivered = round(delivered, 4)
+    judged = any(e["outcome"] != "declared" for e in elements)
+    parts = [card["execution"], card["impression"]]
+    if not judged or any(p is None for p in parts):
+        return {"declared_dd": declared, "delivered_dd": delivered if judged else None,
+                "lost": len(lost), "score": None, "working": None}
+    total = round(card["execution"] + card["impression"] + delivered - (card["penalties"] or 0), 4)
+    working = (f"{card['execution']:g} execution + {card['impression']:g} impression + "
+               f"{delivered:g} difficulty")
+    if card["penalties"]:
+        working += f" − {card['penalties']:g} penalties"
+    return {"declared_dd": declared, "delivered_dd": delivered, "lost": len(lost),
+            "score": round(max(0.0, total), 2),
+            "working": working + f" = {round(max(0.0, total), 2):g}"}
+
+
+def coach_card_to_json(conn, row, event=None, competition_id=None):
+    elements = [dict(e) for e in conn.execute(
+        "SELECT * FROM routine_elements WHERE card_id = ? ORDER BY element_order", (row["id"],))]
+    for element in elements:
+        element["family_label"] = ELEMENT_FAMILIES.get(element["family"] or "", element["family"])
+        element["outcome_label"] = ELEMENT_OUTCOMES.get(element["outcome"], element["outcome"])
+    event = event or conn.execute("SELECT * FROM competition_events WHERE id = ?",
+                                  (row["competition_event_id"],)).fetchone()
+    locks_at, event_day = coach_card_deadline(conn, competition_id or row["competition_id"], event)
+    now = utc_now().strftime("%Y-%m-%dT%H:%M")
+    problems = []
+    if not elements:
+        problems.append("no elements are declared on this card")
+    if not row["submitted_at"]:
+        problems.append("the card has not been submitted")
+    missing = [e for e in elements if e["declared_dd"] is None]
+    if missing:
+        problems.append(f"{len(missing)} element(s) have no declared difficulty")
+    scored = routine_score(row, elements)
+    return {
+        "id": row["id"], "competition_event_id": row["competition_event_id"],
+        "event_name": event["name"] if event else None,
+        "delegation_id": row["delegation_id"], "component": row["component"],
+        "component_label": ROUTINE_COMPONENTS.get(row["component"], row["component"]),
+        "routine_name": row["routine_name"], "music": row["music"],
+        "duration_seconds": row["duration_seconds"],
+        "submitted_at": row["submitted_at"], "locked_at": row["locked_at"],
+        "locks_at": locks_at, "event_date": event_day,
+        "changeable": bool(not row["locked_at"] and (not locks_at or now < locks_at)),
+        "execution": row["execution"], "impression": row["impression"],
+        "penalties": row["penalties"], "penalty_note": row["penalty_note"],
+        "judged_at": row["judged_at"], "note": row["note"],
+        "elements": elements, "ready": not problems, "problems": problems,
+        **scored,
+    }
+
+
+def load_coach_card(conn, card_id):
+    row = conn.execute("SELECT * FROM coach_cards WHERE id = ?", (card_id,)).fetchone()
+    if not row:
+        raise NotFound("Coach card not found")
+    return row
+
+
+@app.get("/api/competitions/<int:competition_id>/coach-cards")
+@require_auth
+def list_coach_cards(competition_id):
+    """Every card on the meet, or a team's own — and which ones are missing."""
+    conn = db()
+    load_competition(conn, competition_id)
+    delegation_id = None
+    if not is_staff(g.current_user):
+        mine = conn.execute(
+            """SELECT id FROM delegations WHERE competition_id = ?
+               AND (contact_user_id = ? OR (org_id IS NOT NULL AND org_id = ?))""",
+            (competition_id, g.current_user["sub"], g.current_user.get("org_id") or -1)).fetchone()
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        delegation_id = mine["id"]
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if delegation_id:
+        clauses.append("delegation_id = ?")
+        params.append(delegation_id)
+    if request.args.get("event_id", "").isdigit():
+        clauses.append("competition_event_id = ?")
+        params.append(int(request.args["event_id"]))
+    rows = conn.execute(
+        f"SELECT * FROM coach_cards WHERE {' AND '.join(clauses)} ORDER BY competition_event_id, id",
+        params).fetchall()
+    items = [coach_card_to_json(conn, row, competition_id=competition_id) for row in rows]
+
+    # "The Coach Card must be submitted for every event" — so the useful list
+    # is not only what has come in but what has not.
+    entered = conn.execute(
+        f"""SELECT DISTINCT a.delegation_id, a.competition_event_id, d.name AS team, e.name AS event_name
+            FROM athlete_entries a
+            JOIN competition_events e ON e.id = a.competition_event_id
+            JOIN delegations d ON d.id = a.delegation_id
+            WHERE e.competition_id = ? AND e.discipline = 'artistic' AND a.status != 'withdrawn'
+              {'AND a.delegation_id = ?' if delegation_id else ''}""",
+        (competition_id, *( [delegation_id] if delegation_id else [] ))).fetchall()
+    have = {(i["delegation_id"], i["competition_event_id"]) for i in items}
+    outstanding = [{"delegation_id": r["delegation_id"], "team": r["team"],
+                    "competition_event_id": r["competition_event_id"],
+                    "event_name": r["event_name"]}
+                   for r in entered if (r["delegation_id"], r["competition_event_id"]) not in have]
+    return jsonify({"items": items, "outstanding": outstanding,
+                    "components": [{"code": k, "label": v} for k, v in ROUTINE_COMPONENTS.items()],
+                    "families": [{"code": k, "label": v} for k, v in ELEMENT_FAMILIES.items()],
+                    "outcomes": [{"code": k, "label": v} for k, v in ELEMENT_OUTCOMES.items()],
+                    "submitted": sum(1 for i in items if i["submitted_at"])})
+
+
+@app.put("/api/competitions/<int:competition_id>/coach-cards/<int:event_id>")
+@require_auth
+def file_coach_card(competition_id, event_id):
+    """File or change a card — the whole routine at once, because that is the card."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["discipline"] != "artistic":
+        raise ApiError(f"{event['name']} is not an artistic swimming event")
+    delegation = load_delegation(conn, data.get("delegation_id")) if data.get("delegation_id") \
+        else None
+    if not delegation:
+        raise ApiError("Say which team this card belongs to")
+    if delegation["competition_id"] != competition_id:
+        raise ApiError("That team is not at this competition")
+    require_delegation_access(conn, g.current_user, delegation)
+
+    component = (clean_text(data.get("component"), max_length=8) or "FREE").upper()
+    if component not in ROUTINE_COMPONENTS:
+        raise ApiError(f"A routine is one of: {', '.join(ROUTINE_COMPONENTS)}")
+    existing = conn.execute(
+        """SELECT * FROM coach_cards WHERE competition_event_id = ? AND delegation_id = ?
+           AND component = ?""", (event_id, delegation["id"], component)).fetchone()
+    # "The Coach card can be changed until 18:00 of the day before the event."
+    if existing and not is_staff(g.current_user):
+        state = coach_card_to_json(conn, existing, event, competition_id)
+        if not state["changeable"]:
+            raise ApiError("This card closed at 18:00 the day before the event. "
+                           "The organisers can still change it for you.")
+
+    elements = data.get("elements")
+    if not isinstance(elements, list):
+        raise ApiError("Send the routine as a list, one entry per declared element")
+    if len(elements) > 40:
+        raise ApiError("A coach card is at most forty elements")
+    prepared, seen = [], set()
+    for index, item in enumerate(elements, start=1):
+        family = (clean_text(item.get("family"), max_length=10) or "OTHER").upper()
+        if family not in ELEMENT_FAMILIES:
+            raise ApiError(f"An element family is one of: {', '.join(ELEMENT_FAMILIES)}")
+        declared = item.get("declared_dd")
+        if declared in (None, ""):
+            declared = None
+        else:
+            declared = round(float(declared), 4)
+            if not ROUTINE_DD_MIN <= declared <= ROUTINE_DD_MAX:
+                raise ApiError(f"A declared difficulty is between {ROUTINE_DD_MIN:g} and "
+                               f"{ROUTINE_DD_MAX:g} — check it against the table")
+        order = int(item.get("element_order") or index)
+        if order in seen:
+            raise ApiError(f"Two elements are both down to be swum {ordinal(order)}")
+        seen.add(order)
+        prepared.append({
+            "order": order, "family": family,
+            "code": clean_text(item.get("code"), max_length=30) or None,
+            "description": clean_text(item.get("description"), max_length=200) or None,
+            "declared_dd": declared,
+            "note": clean_text(item.get("note"), max_length=200) or None,
+        })
+
+    if existing:
+        card_id = existing["id"]
+        conn.execute(
+            """UPDATE coach_cards SET routine_name = ?, music = ?, duration_seconds = ?,
+                   note = ?, submitted_at = COALESCE(submitted_at, datetime('now')),
+                   submitted_by = ? WHERE id = ?""",
+            (clean_text(data.get("routine_name"), max_length=120) or existing["routine_name"],
+             clean_text(data.get("music"), max_length=200) or existing["music"],
+             int(data["duration_seconds"]) if str(data.get("duration_seconds") or "").strip()
+             else existing["duration_seconds"],
+             clean_text(data.get("note"), max_length=500) or existing["note"],
+             g.current_user["sub"], card_id))
+        # Marks already given stay: a team changing its card does not rub out
+        # what a judge has written on it.
+        conn.execute("DELETE FROM routine_elements WHERE card_id = ? AND outcome = 'declared'",
+                     (card_id,))
+        judged = {r["element_order"] for r in conn.execute(
+            "SELECT element_order FROM routine_elements WHERE card_id = ?", (card_id,))}
+    else:
+        cursor = conn.execute(
+            """INSERT INTO coach_cards (competition_id, competition_event_id, delegation_id,
+                   component, routine_name, music, duration_seconds, note, submitted_at, submitted_by)
+               VALUES (?,?,?,?,?,?,?,?,datetime('now'),?)""",
+            (competition_id, event_id, delegation["id"], component,
+             clean_text(data.get("routine_name"), max_length=120) or None,
+             clean_text(data.get("music"), max_length=200) or None,
+             int(data["duration_seconds"]) if str(data.get("duration_seconds") or "").strip() else None,
+             clean_text(data.get("note"), max_length=500) or None, g.current_user["sub"]))
+        card_id, judged = cursor.lastrowid, set()
+
+    for element in prepared:
+        if element["order"] in judged:
+            continue                    # a judged element is not the team's to rewrite
+        conn.execute(
+            """INSERT INTO routine_elements (card_id, element_order, code, family, description,
+                   declared_dd, note) VALUES (?,?,?,?,?,?,?)""",
+            (card_id, element["order"], element["code"], element["family"],
+             element["description"], element["declared_dd"], element["note"]))
+    audit(conn, "coach_card.filed", "delegation", delegation["id"],
+          f"{event['name']} {component}: {len(prepared)} element(s)")
+    conn.commit()
+    return jsonify(coach_card_to_json(conn, load_coach_card(conn, card_id), event, competition_id))
+
+
+@app.post("/api/coach-cards/<int:card_id>/marks")
+@require_auth
+@require_role(*STAFF_ROLES)
+def score_routine(card_id):
+    """Put the panel's marks on a card, and say what each element actually did."""
+    data = body()
+    conn = db()
+    card = load_coach_card(conn, card_id)
+    fields = {}
+    for key in ("execution", "impression", "penalties"):
+        if key in data:
+            value = data.get(key)
+            value = None if str(value or "").strip() in ("", "None") else round(float(value), 4)
+            if value is not None and not 0 <= value <= 200:
+                raise ApiError(f"{humanise(key)} is a mark out of a hundred, not {value:g}")
+            fields[key] = value if key != "penalties" else (value or 0)
+    if "penalty_note" in data:
+        fields["penalty_note"] = clean_text(data.get("penalty_note"), max_length=300) or None
+
+    for item in data.get("elements") or []:
+        outcome = str(item.get("outcome") or "").strip().lower()
+        if outcome not in ELEMENT_OUTCOMES:
+            raise ApiError(f"An element is one of: {', '.join(ELEMENT_OUTCOMES)}")
+        awarded = item.get("awarded_dd")
+        awarded = None if str(awarded or "").strip() in ("", "None") else round(float(awarded), 4)
+        updated = conn.execute(
+            """UPDATE routine_elements SET outcome = ?, awarded_dd = ?, note = COALESCE(?, note)
+               WHERE card_id = ? AND element_order = ?""",
+            (outcome, awarded, clean_text(item.get("note"), max_length=200) or None,
+             card_id, int(item.get("element_order") or 0)))
+        if not updated.rowcount:
+            raise ApiError(f"This card has no element {item.get('element_order')}")
+    if fields:
+        conn.execute(f"UPDATE coach_cards SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     (*fields.values(), card_id))
+    conn.execute("UPDATE coach_cards SET judged_at = datetime('now'), locked_at = datetime('now') "
+                 "WHERE id = ?", (card_id,))
+    card = load_coach_card(conn, card_id)
+    state = coach_card_to_json(conn, card, competition_id=card["competition_id"])
+    conn.execute("UPDATE coach_cards SET score = ? WHERE id = ?", (state["score"], card_id))
+    audit(conn, "coach_card.marks", "delegation", card["delegation_id"],
+          f"{state['event_name']} {card['component']}: {state['score'] or '—'}")
+    conn.commit()
+    return jsonify(coach_card_to_json(conn, load_coach_card(conn, card_id),
+                                      competition_id=card["competition_id"]))
 
 
 # ---- open water: the course, the water, and the safety record -----------------
@@ -18472,6 +18864,10 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "coach_cards": {"label": "Coach cards", "scope": "own",
+                    "about": "Every artistic swimming routine as declared: the elements in order, "
+                             "their declared difficulty, what each one did, and what the routine "
+                             "scored. Plus the cards that have not come in."},
     "records": {"label": "Record book", "scope": "all",
                 "about": "The standing book this meet measured against, what this meet did to it, "
                          "and the progression of every line that has ever changed."},
@@ -18567,7 +18963,8 @@ def competition_report(competition_id, kind):
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
                "timetable": _timetable_report, "doping": _doping_report,
                "dives": _dives_report, "ceremonies": _ceremony_report,
-               "open_water": _open_water_report, "records": _record_book_report}[kind]
+               "open_water": _open_water_report, "records": _record_book_report,
+               "coach_cards": _coach_card_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -18642,6 +19039,60 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _coach_card_report(conn, competition, delegation_ids):
+    """The routines as declared, and what the panel made of them."""
+    clause, params = _team_clause(delegation_ids, "c.delegation_id")
+    rows = conn.execute(
+        f"""SELECT c.*, e.name AS event_name, e.event_no, d.name AS team
+            FROM coach_cards c
+            JOIN competition_events e ON e.id = c.competition_event_id
+            LEFT JOIN delegations d ON d.id = c.delegation_id
+            WHERE c.competition_id = ?{clause}
+            ORDER BY e.sort_order, e.id, d.name, c.component""",
+        (competition["id"], *params)).fetchall()
+    headers = ["Event", "Team", "Routine", "Title", "#", "Family", "Code", "Element",
+               "Declared", "What it did", "Awarded"]
+    table, summary = [], []
+    for row in rows:
+        card = coach_card_to_json(conn, row, competition_id=competition["id"])
+        for element in card["elements"]:
+            table.append([card["event_name"] or "", row["team"] or "", card["component_label"],
+                          card["routine_name"] or "", element["element_order"],
+                          element["family_label"] or "", element["code"] or "",
+                          element["description"] or "",
+                          f"{element['declared_dd']:g}" if element["declared_dd"] is not None else "",
+                          element["outcome_label"],
+                          f"{element['awarded_dd']:g}" if element["awarded_dd"] is not None
+                          else ("0" if element["outcome"] == "base_mark" else "")])
+        summary.append([card["event_name"] or "", row["team"] or "", card["component_label"],
+                        card["routine_name"] or "",
+                        (card["submitted_at"] or "").replace("T", " ")[:16],
+                        card["locks_at"] or "", "yes" if card["changeable"] else "no",
+                        f"{card['declared_dd']:g}",
+                        f"{card['delivered_dd']:g}" if card["delivered_dd"] is not None else "",
+                        f"{row['execution']:g}" if row["execution"] is not None else "",
+                        f"{row['impression']:g}" if row["impression"] is not None else "",
+                        f"{row['penalties']:g}" if row["penalties"] else "",
+                        f"{card['score']:.2f}" if card["score"] is not None else "not judged",
+                        "; ".join(card["problems"])])
+    outstanding = conn.execute(
+        f"""SELECT DISTINCT d.name AS team, e.name AS event_name FROM athlete_entries a
+            JOIN competition_events e ON e.id = a.competition_event_id
+            JOIN delegations d ON d.id = a.delegation_id
+            WHERE e.competition_id = ? AND e.discipline = 'artistic' AND a.status != 'withdrawn'
+              AND NOT EXISTS (SELECT 1 FROM coach_cards c
+                              WHERE c.competition_event_id = a.competition_event_id
+                                AND c.delegation_id = a.delegation_id)
+            ORDER BY d.name, e.name""", (competition["id"],)).fetchall()
+    sheets = [("Elements", headers, table),
+              ("Routines", ["Event", "Team", "Routine", "Title", "Submitted", "Locks at",
+                            "Still changeable", "Declared DD", "Delivered DD", "Execution",
+                            "Impression", "Penalties", "Score", "Outstanding"], summary),
+              ("Cards not in", ["Team", "Event"],
+               [[r["team"], r["event_name"]] for r in outstanding])]
+    return "Coach cards", headers, table, sheets
 
 
 def _record_book_report(conn, competition, _delegation_ids):
@@ -25322,6 +25773,29 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
           <button class="small primary" id="dv-save-btn">Save the sheet</button></div>
         <div id="dive-error" class="field-error" style="display:none"></div>
       </div>
+      <div class="card section-title" id="cc-card" style="display:none;">
+        <div class="card-head"><h2>Coach cards</h2>
+          <span class="muted" id="cc-note">The routine, element by element</span></div>
+        <p class="muted" style="margin-top:-6px;">A routine is scored on what the team declares:
+          the elements in order, each with its difficulty from the published table, plus execution
+          and artistic impression. An element performed but not as declared takes a base mark
+          rather than what was declared for it. The card can be changed until 18:00 the day before
+          the event.</p>
+        <div class="grid-3">
+          <div><label for="cc-event">Event</label><select id="cc-event"></select></div>
+          <div><label for="cc-component">Routine</label><select id="cc-component"></select></div>
+          <div><label for="cc-name">Title</label><input id="cc-name" type="text"
+            placeholder="Monsoon" /></div>
+          <div><label for="cc-music">Music</label><input id="cc-music" type="text" /></div>
+          <div><label for="cc-duration">Length (seconds)</label><input id="cc-duration"
+            type="number" min="30" max="600" /></div>
+        </div>
+        <div id="cc-state" class="muted" style="font-size:12.5px;margin:6px 0 10px;"></div>
+        <div id="cc-list"></div>
+        <div class="actions"><button class="small" id="cc-add-btn">Add an element</button>
+          <button class="small primary" id="cc-save-btn">Save the card</button></div>
+        <div id="cc-error" class="field-error" style="display:none"></div>
+      </div>
       <div class="card section-title">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pt-note"></span></div>
         <p class="muted" style="margin-top:-6px;">A protest comes from the team manager or chef de mission,
@@ -25730,6 +26204,95 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       loadDiveSheet();
     }
 
+    /* ---------- artistic swimming coach cards ---------- */
+    let ccRows = [], ccMeta = null;
+    function artisticEvents() {
+      return (delegation.events || []).filter((e) => e.discipline === "artistic");
+    }
+    function renderCoachCard() {
+      $("cc-list").innerHTML = ccRows.length === 0
+        ? `<p class="muted">No elements declared yet. Add the first one.</p>`
+        : `<table class="data"><thead><tr><th style="width:50px;">#</th>
+             <th style="width:170px;">Family</th><th style="width:110px;">Code</th>
+             <th>What it is</th><th style="width:110px;" class="num">Difficulty</th>
+             <th style="width:150px;">On the day</th><th style="width:70px;"></th></tr></thead>
+           <tbody>${ccRows.map((r, i) => `<tr>
+             <td class="muted">${i + 1}</td>
+             <td><select data-cc="family" data-row="${i}"${r.outcome && r.outcome !== "declared"
+                  ? " disabled" : ""}>
+               ${(ccMeta.families || []).map((f) =>
+                 `<option value="${f.code}">${esc(f.label)}</option>`).join("")}</select></td>
+             <td><input data-cc="code" data-row="${i}" type="text" value="${esc(r.code || "")}"
+                  style="width:92px;"${r.outcome && r.outcome !== "declared" ? " disabled" : ""} /></td>
+             <td><input data-cc="description" data-row="${i}" type="text"
+                  value="${esc(r.description || "")}"${r.outcome && r.outcome !== "declared"
+                  ? " disabled" : ""} /></td>
+             <td><input data-cc="declared_dd" data-row="${i}" type="number" step="0.1" min="0.1"
+                  max="20" class="num" style="width:80px;"
+                  value="${r.declared_dd === null || r.declared_dd === undefined ? "" : r.declared_dd}"
+                  ${r.outcome && r.outcome !== "declared" ? " disabled" : ""} /></td>
+             <td class="muted">${r.outcome && r.outcome !== "declared"
+                  ? esc(r.outcome_label || r.outcome) : "—"}</td>
+             <td>${r.outcome && r.outcome !== "declared" ? ""
+                  : `<button class="small" data-cc-remove="${i}">Remove</button>`}</td>
+           </tr>`).join("")}</tbody></table>`;
+      ccRows.forEach((r, i) => {
+        const sel = document.querySelector(`[data-cc="family"][data-row="${i}"]`);
+        if (sel) sel.value = r.family || "OTHER";
+      });
+      $("cc-list").querySelectorAll("[data-cc]").forEach((el) =>
+        el.addEventListener("change", () => {
+          const row = ccRows[Number(el.dataset.row)];
+          row[el.dataset.cc] = el.dataset.cc === "declared_dd"
+            ? (el.value === "" ? null : Number(el.value)) : el.value;
+        }));
+      $("cc-list").querySelectorAll("[data-cc-remove]").forEach((b) =>
+        b.addEventListener("click", () => {
+          ccRows.splice(Number(b.dataset.ccRemove), 1);
+          renderCoachCard();
+        }));
+    }
+    async function loadCoachCard() {
+      const eventId = $("cc-event").value, component = $("cc-component").value;
+      if (!eventId) { ccRows = []; renderCoachCard(); return; }
+      try {
+        const data = await api(`/api/competitions/${delegation.competition.id}`
+          + `/coach-cards?event_id=${eventId}`);
+        ccMeta = data;
+        const mine = data.items.find((c) => c.component === component);
+        ccRows = mine ? mine.elements.map((e) => ({ ...e })) : [];
+        if (mine) {
+          $("cc-name").value = mine.routine_name || "";
+          $("cc-music").value = mine.music || "";
+          $("cc-duration").value = mine.duration_seconds || "";
+        }
+        $("cc-state").innerHTML = !mine
+          ? "Not filed yet."
+          : `Declared difficulty <strong>${mine.declared_dd}</strong>`
+            + (mine.score !== null ? ` · scored <strong>${mine.score}</strong>`
+                + (mine.working ? ` <span class="muted">(${esc(mine.working)})</span>` : "") : "")
+            + (mine.locks_at ? ` · ${mine.changeable
+                ? `changeable until ${esc(mine.locks_at.replace("T", " "))}`
+                : "closed — the organisers can still change it for you"}` : "")
+            + (mine.problems.length ? ` · <span class="field-error">${esc(mine.problems.join("; "))}</span>` : "");
+        renderCoachCard();
+      } catch (e) { showError("cc-error", e.message); }
+    }
+    function setUpCoachCards() {
+      const artistic = artisticEvents();
+      if (artistic.length === 0) return;
+      $("cc-card").style.display = "";
+      $("cc-event").innerHTML = artistic.map((e) =>
+        `<option value="${e.id}">${esc(e.name)}</option>`).join("");
+      loadCoachCard().then(() => {
+        if (ccMeta && !$("cc-component").options.length) {
+          $("cc-component").innerHTML = ccMeta.components.map((c) =>
+            `<option value="${c.code}">${esc(c.label)}</option>`).join("");
+          $("cc-component").value = "FREE";
+        }
+      });
+    }
+
     /* ---------- protests ---------- */
     function renderProtestForm() {
       const rules = delegation.competition.protest_rules || {};
@@ -26068,6 +26631,26 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       await load();
     }));
 
+    $("cc-add-btn").addEventListener("click", () => {
+      ccRows.push({ family: "HYB", code: "", description: "", declared_dd: null,
+                    outcome: "declared" });
+      renderCoachCard();
+    });
+    $("cc-save-btn").addEventListener("click", () => guard("cc-error", async () => {
+      const saved = await api(`/api/competitions/${delegation.competition.id}`
+        + `/coach-cards/${$("cc-event").value}`,
+        { method: "PUT", body: JSON.stringify({
+            delegation_id: delegationId, component: $("cc-component").value,
+            routine_name: $("cc-name").value || null, music: $("cc-music").value || null,
+            duration_seconds: $("cc-duration").value || null,
+            elements: ccRows.map((r, i) => ({ element_order: i + 1, family: r.family,
+              code: r.code, description: r.description, declared_dd: r.declared_dd })) }) });
+      await loadCoachCard();
+      if (!saved.ready) showError("cc-error", saved.problems.join("; "));
+    }));
+    $("cc-event").addEventListener("change", loadCoachCard);
+    $("cc-component").addEventListener("change", loadCoachCard);
+
     $("dv-add-btn").addEventListener("click", () => {
       diveRows.push({ code: "", position: "A", degree: null, reads: "" });
       renderDiveRows();
@@ -26100,7 +26683,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
-      renderProtestForm(); loadProtests(); loadRelays(); setUpDiveSheet();
+      renderProtestForm(); loadProtests(); loadRelays(); setUpDiveSheet(); setUpCoachCards();
       loadTeamResults(); loadPhases(); loadTeamReports();
       if (!window.__draftsWatched) {
         window.__draftsWatched = true;
@@ -26562,6 +27145,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
         <button data-pane="medals">Medal tally</button>
         <button data-pane="card" id="tab-card" style="display:none;">Race card</button>
         <button data-pane="dives" id="tab-dives" style="display:none;">Dive sheets</button>
+        <button data-pane="routines" id="tab-routines" style="display:none;">Coach cards</button>
         <button data-pane="records">Records</button>
         <button data-pane="imports" id="tab-imports" style="display:none;">Imports</button>
       </div>
@@ -26672,6 +27256,24 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
           <div id="dive-pick-error" class="field-error" style="display:none"></div>
         </div>
         <div id="dive-sheets"></div>
+      </div>
+
+      <div id="pane-routines" style="display:none;">
+        <div class="card">
+          <div class="card-head"><h2>Coach cards</h2>
+            <span class="muted" id="rt-note">What was declared, and what was delivered</span></div>
+          <p class="muted" style="margin-top:-6px;">A routine scores execution plus artistic
+            impression plus the difficulty the team declared &mdash; but only for the elements that
+            were actually performed as declared. One that was not takes a base mark, which is worth
+            nothing towards the difficulty and leaves the rest of the routine alone. The working is
+            kept beside the score.</p>
+          <div class="toolbar">
+            <select id="rt-event" class="grow"></select>
+            <button class="small" id="rt-load-btn">Open the cards</button>
+          </div>
+          <div id="rt-error" class="field-error" style="display:none"></div>
+        </div>
+        <div id="rt-cards"></div>
       </div>
 
       <div id="pane-records" style="display:none;">
@@ -27132,6 +27734,13 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       $("dive-event-pick").innerHTML = diving.map((e) =>
         `<option value="${e.id}">${esc(e.code)} · ${esc(e.name)}</option>`).join("")
         || `<option value="">— no diving on this programme —</option>`;
+      // Artistic swimming is judged off a declared card, so it gets its own tab
+      // on the same terms.
+      const artistic = events.filter((e) => e.discipline === "artistic");
+      $("tab-routines").style.display = artistic.length && isStaff(user) ? "" : "none";
+      $("rt-event").innerHTML = artistic.map((e) =>
+        `<option value="${e.id}">${esc(e.code)} · ${esc(e.name)}</option>`).join("")
+        || `<option value="">— no artistic swimming on this programme —</option>`;
     }
 
     async function pickCompetition() {
@@ -27150,8 +27759,9 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["results", "medals", "card", "dives", "records", "imports"]
+        ["results", "medals", "card", "dives", "routines", "records", "imports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "routines") await guard("rt-error", loadRoutines);
         if (btn.dataset.pane === "medals") await loadMedals();
         if (btn.dataset.pane === "records") {
           if (!records) await loadRecords();
@@ -27161,6 +27771,84 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         if (btn.dataset.pane === "dives") await guard("dive-pick-error", loadDiveSheets);
       });
     });
+
+    /* ---------- coach cards: marking the routines ---------- */
+    async function loadRoutines() {
+      const eventId = $("rt-event").value;
+      if (!eventId) { $("rt-cards").innerHTML = ""; return; }
+      const data = await api(`/api/competitions/${competitionId}/coach-cards?event_id=${eventId}`);
+      $("rt-note").textContent = `${data.items.length} card(s) filed`
+        + (data.outstanding.length ? ` · ${data.outstanding.length} still to come` : "");
+      $("rt-cards").innerHTML = (data.items.length === 0
+        ? `<div class="card"><div class="empty-state">No coach cards filed for this event yet.</div></div>`
+        : data.items.map((c) => `<div class="card">
+            <div class="card-head">
+              <h2>${esc(c.routine_name || c.component_label)}</h2>
+              <span class="${c.score === null ? "muted" : "field-ok"}">${c.score === null
+                ? "not judged yet" : `${c.score.toFixed(2)}`}</span></div>
+            <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+              ${esc(c.component_label)}${c.music ? " · " + esc(c.music) : ""}
+              ${c.duration_seconds ? ` · ${c.duration_seconds}s` : ""}
+              · declared difficulty ${c.declared_dd}
+              ${c.working ? ` · <strong>${esc(c.working)}</strong>` : ""}</div>
+            <table class="data"><thead><tr><th style="width:44px;">#</th><th>Element</th>
+              <th style="width:90px;" class="num">Declared</th>
+              <th style="width:230px;">On the day</th>
+              <th style="width:100px;" class="num">Awarded</th></tr></thead>
+              <tbody>${c.elements.map((e) => `<tr>
+                <td class="muted">${e.element_order}</td>
+                <td>${esc(e.family_label || "")}${e.code ? ` <strong>${esc(e.code)}</strong>` : ""}
+                  ${e.description ? `<div class="muted">${esc(e.description)}</div>` : ""}</td>
+                <td class="num">${e.declared_dd === null ? "—" : e.declared_dd}</td>
+                <td><select data-rt="${c.id}:${e.element_order}">
+                  ${data.outcomes.map((o) => `<option value="${o.code}">${esc(o.label)}</option>`).join("")}
+                </select></td>
+                <td><input data-rtdd="${c.id}:${e.element_order}" type="number" step="0.1"
+                  class="num" style="width:80px;"
+                  value="${e.awarded_dd === null || e.awarded_dd === undefined ? "" : e.awarded_dd}"
+                  placeholder="as declared" /></td>
+              </tr>`).join("")}</tbody></table>
+            <div class="grid-3" style="margin-top:10px;">
+              <div><label>Execution</label><input data-rtmark="${c.id}:execution" type="number"
+                step="0.1" value="${c.execution === null ? "" : c.execution}" /></div>
+              <div><label>Artistic impression</label><input data-rtmark="${c.id}:impression"
+                type="number" step="0.1" value="${c.impression === null ? "" : c.impression}" /></div>
+              <div><label>Penalties</label><input data-rtmark="${c.id}:penalties" type="number"
+                step="0.1" value="${c.penalties || ""}" /></div>
+              <div style="grid-column:1/-1;"><label>What the penalty was for</label>
+                <input data-rtmark="${c.id}:penalty_note" type="text"
+                  value="${esc(c.penalty_note || "")}" /></div>
+            </div>
+            <div class="actions"><button class="small primary" data-rt-save="${c.id}">
+              Save the marks</button></div>
+          </div>`).join(""))
+        + (data.outstanding.length ? `<div class="card"><div class="card-head">
+            <h2>Cards not in</h2><span class="muted">${data.outstanding.length}</span></div>
+            <ul>${data.outstanding.map((o) => `<li>${esc(o.team)} — ${esc(o.event_name)}</li>`).join("")}</ul>
+          </div>` : "");
+      data.items.forEach((c) => c.elements.forEach((e) => {
+        const sel = document.querySelector(`[data-rt="${c.id}:${e.element_order}"]`);
+        if (sel) sel.value = e.outcome || "declared";
+      }));
+      $("rt-cards").querySelectorAll("[data-rt-save]").forEach((b) =>
+        b.addEventListener("click", () => guard("rt-error", async () => {
+          const id = b.dataset.rtSave;
+          const payload = { elements: [] };
+          document.querySelectorAll(`[data-rt^="${id}:"]`).forEach((sel) => {
+            const order = Number(sel.dataset.rt.split(":")[1]);
+            const dd = document.querySelector(`[data-rtdd="${id}:${order}"]`);
+            payload.elements.push({ element_order: order, outcome: sel.value,
+                                    awarded_dd: dd && dd.value !== "" ? Number(dd.value) : null });
+          });
+          document.querySelectorAll(`[data-rtmark^="${id}:"]`).forEach((el) => {
+            const key = el.dataset.rtmark.split(":")[1];
+            payload[key] = el.value === "" ? (key === "penalty_note" ? null : null) : el.value;
+          });
+          await api(`/api/coach-cards/${id}/marks`,
+            { method: "POST", body: JSON.stringify(payload) });
+          await loadRoutines();
+        })));
+    }
 
     /* ---------- dive sheets: recording the judges' marks ---------- */
     async function loadDiveSheets() {
@@ -27223,6 +27911,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     }
 
     $("card-load-btn").addEventListener("click", () => guard("card-error", loadCard));
+    $("rt-load-btn").addEventListener("click", () => guard("rt-error", loadRoutines));
+    $("rt-event").addEventListener("change", () => guard("rt-error", loadRoutines));
     $("dive-load-btn").addEventListener("click", () => guard("dive-pick-error", loadDiveSheets));
     $("dive-event-pick").addEventListener("change", () => guard("dive-pick-error", loadDiveSheets));
     $("card-event").addEventListener("change", () => guard("card-error", loadCard));
@@ -31217,6 +31907,110 @@ def run_selftest():
         check("and so does the race card, so the referee has them at the blocks",
               card["heats"][0]["lanes"][0]["squad_names"] == lane["squad_names"],
               card["heats"][0]["lanes"][0]["squad_names"])
+
+        # --- artistic swimming: the coach card --------------------------------------------
+        # "The Coach Card must be submitted for every event. […] The Coach card
+        # can be changed until 18:00 of the day before the event."
+        as_event = codes["AS-TEAM-FREE-F"]["id"] if "AS-TEAM-FREE-F" in codes \
+            else [e for e in events_now["items"] if e["discipline"] == "artistic"][0]["id"]
+        status, as_added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                {"designation_code": "AT", "full_name": "Routine Swimmer"})
+        as_person = [p for p in as_added["roster"] if p["full_name"] == "Routine Swimmer"][0]["id"]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{as_person}", staff_token,
+             {"gender": "F", "date_of_birth": "2006-04-04", "nationality": "Singapore"})
+        call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+             {"participant_id": as_person, "competition_event_id": as_event})
+
+        status, missing = call("GET", f"/api/competitions/{comp_id}/coach-cards", staff_token)
+        check("a team entered in an artistic event with no card filed is listed as outstanding",
+              status == 200 and any(o["competition_event_id"] == as_event
+                                    for o in missing["outstanding"]), missing["outstanding"])
+
+        routine = [{"element_order": 1, "family": "ACRO", "code": "A-1", "declared_dd": 2.5,
+                    "description": "Platform lift, straight"},
+                   {"element_order": 2, "family": "HYB", "code": "H-2", "declared_dd": 3.8},
+                   {"element_order": 3, "family": "TRE", "code": "T-1", "declared_dd": 1.2},
+                   {"element_order": 4, "family": "SPIN", "code": "S-3", "declared_dd": 2.0}]
+        status, filed = call("PUT", f"/api/competitions/{comp_id}/coach-cards/{as_event}",
+                             biz_admin_token,
+                             {"delegation_id": delegation_id, "component": "FREE",
+                              "routine_name": "Monsoon", "music": "Traditional, arr. P. Sang",
+                              "duration_seconds": 210, "elements": routine})
+        check("a card files with its elements in order and its declared difficulty",
+              status == 200 and len(filed["elements"]) == 4 and filed["declared_dd"] == 9.5,
+              {"n": len(filed.get("elements", [])), "dd": filed.get("declared_dd")})
+        check("and it is not scored until somebody has judged it",
+              filed["score"] is None and filed["delivered_dd"] is None, filed["score"])
+        check("the element families read back in words",
+              [e["family_label"] for e in filed["elements"]][:2]
+              == ["Acrobatic movement", "Hybrid"], [e["family_label"] for e in filed["elements"]])
+        status, again = call("GET", f"/api/competitions/{comp_id}/coach-cards", staff_token)
+        check("and it comes off the outstanding list once it is in",
+              all(o["competition_event_id"] != as_event for o in again["outstanding"])
+              and again["submitted"] >= 1, again["outstanding"])
+
+        status, silly = call("PUT", f"/api/competitions/{comp_id}/coach-cards/{as_event}",
+                             biz_admin_token,
+                             {"delegation_id": delegation_id, "component": "FREE",
+                              "elements": [dict(routine[0], declared_dd=250)]})
+        check("a declared difficulty far off the table is refused",
+              status == 400 and "check it against the table" in silly.get("error", ""), silly)
+        status, unknown = call("PUT", f"/api/competitions/{comp_id}/coach-cards/{as_event}",
+                               biz_admin_token,
+                               {"delegation_id": delegation_id, "component": "FREE",
+                                "elements": [dict(routine[0], family="SOMERSAULT")]})
+        check("and an element family the rules do not have is refused too",
+              status == 400 and "element family is one of" in unknown.get("error", ""), unknown)
+        status, not_artistic = call("PUT",
+                                    f"/api/competitions/{comp_id}/coach-cards/{codes['SW-50FR-M']['id']}",
+                                    biz_admin_token,
+                                    {"delegation_id": delegation_id, "elements": routine})
+        check("a swimming event has no coach card",
+              status == 400 and "not an artistic swimming event" in not_artistic.get("error", ""),
+              not_artistic)
+
+        status, marked = call("POST", f"/api/coach-cards/{filed['id']}/marks", staff_token,
+                              {"execution": 24.5, "impression": 26.0,
+                               "elements": [{"element_order": 1, "outcome": "performed"},
+                                            {"element_order": 2, "outcome": "performed"},
+                                            {"element_order": 3, "outcome": "base_mark"},
+                                            {"element_order": 4, "outcome": "performed"}]})
+        check("an element performed but not as declared takes a base mark, not its declared value",
+              status == 200 and marked["delivered_dd"] == 8.3 and marked["lost"] == 1,
+              {"delivered": marked.get("delivered_dd"), "declared": marked.get("declared_dd")})
+        check("and the score is execution plus impression plus what was actually delivered",
+              marked["score"] == 58.8
+              and marked["working"] == "24.5 execution + 26 impression + 8.3 difficulty = 58.8",
+              marked.get("working"))
+        status, penalised = call("POST", f"/api/coach-cards/{filed['id']}/marks", staff_token,
+                                 {"penalties": 2.0, "penalty_note": "Overtime by six seconds"})
+        check("a penalty comes off the total and says what it was for",
+              penalised["score"] == 56.8 and "penalties" in penalised["working"]
+              and penalised["penalty_note"].startswith("Overtime"), penalised["working"])
+        status, no_element = call("POST", f"/api/coach-cards/{filed['id']}/marks", staff_token,
+                                  {"elements": [{"element_order": 9, "outcome": "performed"}]})
+        check("marking an element the card does not have is refused",
+              status == 400 and "no element 9" in no_element.get("error", ""), no_element)
+        status, wrong_mark = call("POST", f"/api/coach-cards/{filed['id']}/marks", staff_token,
+                                  {"execution": 900})
+        check("and a mark that is not a mark is refused", status == 400, wrong_mark)
+
+        status, judged_card = call("PUT", f"/api/competitions/{comp_id}/coach-cards/{as_event}",
+                                   staff_token,
+                                   {"delegation_id": delegation_id, "component": "FREE",
+                                    "elements": [dict(routine[0], declared_dd=4.0)]})
+        check("a judged element is not rewritten by a later filing of the card",
+              [e["declared_dd"] for e in judged_card["elements"]][0] == 2.5,
+              [(e["element_order"], e["declared_dd"], e["outcome"])
+               for e in judged_card["elements"]])
+        status, _ = call("GET", f"/api/competitions/{comp_id}/coach-cards", customer_token)
+        check("and somebody with no team here has no cards to read", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/coach_cards?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        card_csv = response.get_data(as_text=True)
+        check("the cards print, with what each element was worth and what it did",
+              response.status_code == 200 and "Monsoon" in card_csv
+              and "Acrobatic movement" in card_csv and "Base mark" in card_csv, card_csv[:200])
 
         # --- open water: the course, the water and the safety record ----------------------
         # "Jomtien Beach, Pattaya. The time limit will be 30 minutes for 10km

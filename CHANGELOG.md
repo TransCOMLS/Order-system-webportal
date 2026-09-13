@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **32,418**. The dependency list
+The file started at **1,230 lines** and is now **33,212**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,29 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Read the coach card, and score the routine off it — 941 checks
+Artistic swimming's routines already summed into one event score, but nothing
+described the routine itself — and since 2023 that is where the score comes
+from.
+
+The coach card is now the routine as declared: the elements in order, each
+with its family and its difficulty from the published table. It is also a
+deliverable with a deadline, so the list the organising committee needs is not
+only what has come in but what has not — every team entered in an artistic
+event with no card filed is named. "The Coach card can be changed until 18:00
+of the day before the event", and the deadline follows each event's own session
+rather than one date for the whole meet.
+
+The score is execution plus artistic impression plus the difficulty actually
+delivered, not the difficulty declared: an element performed but not as
+declared takes a base mark, worth nothing towards the difficulty and leaving
+the rest of the routine alone. The working is kept beside the score, and a
+judged element is not rewritten by a later filing of the card.
+
+The element table stays where it is published, the same decision as the diving
+degrees of difficulty: it is long, it is revised, and copying it into this file
+would be the wrong kind of confidence.
 
 ### Stop anybody having to read a password out — 925 checks
 An administrator created an account, read the generated password off the
