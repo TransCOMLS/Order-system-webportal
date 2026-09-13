@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **19,094**. The dependency list
+The file started at **1,230 lines** and is now **20,028**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,18 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Put the technical panel on the entry list — 547 checks
+Every regulation prints the officials' table before the programme: technical
+delegate, chairperson, referees, starters, chief inspector of turns, chief
+timekeeper, judges of stroke, clerk of course, recorder, announcer — with each
+one's federation and licence grade. That table pastes straight in. The function
+column is matched on its wording, so "Chief Inspector of Turns" and "Inspector
+of Turns" don't collapse into one; the grade column reads World Aquatics gold,
+silver and bronze, continental, national, club and trainee; a licence that
+expires before the meet is flagged. Accrediting the panel is then one action —
+TD on a TD card, a neutral official on ITO, a host official on NTO — after
+which they are participants like anybody else.
 
 ### Learn from seven regulations, 2024 to 2026 — 532 checks
 Read against the Thailand Age Group championships (2025, and 2026 in both 25 m

@@ -317,6 +317,31 @@ CREATE TABLE IF NOT EXISTS form_drafts (
     UNIQUE (user_id, draft_key)
 );
 
+CREATE TABLE IF NOT EXISTS competition_officials (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT,
+    full_name      TEXT NOT NULL,
+    given_name     TEXT,
+    family_name    TEXT,
+    gender         TEXT,
+    country        TEXT,
+    function       TEXT NOT NULL DEFAULT 'SUP',
+    grade          TEXT,
+    licence_no     TEXT,
+    licence_expiry TEXT,
+    email          TEXT,
+    phone          TEXT,
+    designation_code TEXT,
+    participant_id INTEGER REFERENCES participants(id),
+    is_neutral     INTEGER NOT NULL DEFAULT 0,
+    nominated_by   TEXT,
+    status         TEXT NOT NULL DEFAULT 'appointed',
+    notes          TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS competition_phases (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -765,6 +790,7 @@ CREATE INDEX IF NOT EXISTS idx_competition_events ON competition_events(competit
 CREATE INDEX IF NOT EXISTS idx_age_groups_competition ON competition_age_groups(competition_id);
 CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(competition_id);
 CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competition_id);
+CREATE INDEX IF NOT EXISTS idx_officials_competition ON competition_officials(competition_id);
 CREATE INDEX IF NOT EXISTS idx_drafts_user ON form_drafts(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_reopenings_delegation ON phase_reopenings(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
@@ -7600,6 +7626,403 @@ def decide_phase_request(request_id):
     conn.commit()
     return jsonify({"id": request_id, "status": "granted" if decision == "grant" else "refused",
                     "until": until})
+
+
+# --------------------------------------------------------------------------
+# Technical officials
+#
+# Every regulation in the folder lists the officials it has appointed, and each
+# line is the same two things: what they are doing, and what qualifies them to
+# do it. The Thailand Age Group 2026 list runs to twenty names — Technical
+# Delegate, Chairman, Referees, Starters, Chief Finish Judge, Inspectors of
+# Turns, Chief Timekeeper, Judges of Stroke, Announcer — with a category beside
+# each, either a World Aquatics licence grade or "TAA Swimming Officer".
+#
+# That list is what the appointment letter, the accreditation and the day's
+# roster all come from, so it lives here rather than in a spreadsheet.
+# --------------------------------------------------------------------------
+
+OFFICIAL_FUNCTIONS = {
+    "TD": "Technical Delegate",
+    "CHAIR": "Chairman",
+    "VICE": "Vice Chairman",
+    "REF": "Referee",
+    "START": "Starter",
+    "CFJ": "Chief Finish Judge",
+    "CIST": "Chief Inspector of Start & Turns",
+    "IOT": "Inspector of Turns",
+    "CTK": "Chief Timekeeper",
+    "TK": "Timekeeper",
+    "JOS": "Judge of Stroke",
+    "CR": "Control Room Official",
+    "REC": "Recorder",
+    "ANN": "Announcer",
+    "CLERK": "Clerk of Course",
+    "JUDGE": "Judge",
+    "TC": "Technical Controller",
+    "SUP": "Support Staff",
+}
+
+# What qualifies them. World Aquatics licences a grade; federations appoint
+# their own officers alongside.
+OFFICIAL_GRADES = {
+    "WA_GOLD": "World Aquatics Gold",
+    "WA_SILVER": "World Aquatics Silver",
+    "WA_BRONZE": "World Aquatics Bronze",
+    "CONT": "Continental licence",
+    "NATIONAL": "National federation officer",
+    "CLUB": "Club official",
+    "TRAINEE": "Trainee / practice official",
+}
+
+
+def official_to_json(row):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"], "discipline": row["discipline"],
+        "discipline_label": DISCIPLINES.get(row["discipline"] or "", {}).get("label", row["discipline"]),
+        "full_name": row["full_name"], "family_name": row["family_name"], "given_name": row["given_name"],
+        "gender": row["gender"], "country": row["country"],
+        "function": row["function"], "function_label": OFFICIAL_FUNCTIONS.get(row["function"], row["function"]),
+        "grade": row["grade"], "grade_label": OFFICIAL_GRADES.get(row["grade"] or "", row["grade"]),
+        "licence_no": row["licence_no"], "licence_expiry": row["licence_expiry"],
+        "email": row["email"], "phone": row["phone"],
+        "designation_code": row["designation_code"],
+        "participant_id": row["participant_id"],
+        "is_neutral": bool(row["is_neutral"]),
+        "nominated_by": row["nominated_by"],
+        "status": row["status"], "notes": row["notes"],
+        "licence_current": licence_is_current(row),
+    }
+
+
+def licence_is_current(row, on_date=None):
+    """A licence that expired before the meet is worth flagging, not hiding."""
+    if not row["licence_expiry"]:
+        return None
+    try:
+        return date.fromisoformat(str(row["licence_expiry"])[:10]) >= date.fromisoformat(
+            on_date or date.today().isoformat())
+    except ValueError:
+        return None
+
+
+@app.get("/api/competitions/<int:competition_id>/officials")
+@require_auth
+def list_officials(competition_id):
+    """The appointed panel. Teams see it too — they are told who is refereeing."""
+    conn = db()
+    load_competition(conn, competition_id)
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if request.args.get("discipline"):
+        clauses.append("discipline = ?"); params.append(request.args["discipline"])
+    if request.args.get("function"):
+        clauses.append("function = ?"); params.append(request.args["function"])
+    rows = conn.execute(
+        f"SELECT * FROM competition_officials WHERE {' AND '.join(clauses)} "
+        "ORDER BY discipline, sort_order, family_name, full_name", params).fetchall()
+    by_function = {}
+    for row in rows:
+        by_function.setdefault(row["function"] or "SUP", []).append(official_to_json(row))
+    return jsonify({
+        "items": [official_to_json(r) for r in rows],
+        "by_function": [{"function": f, "label": OFFICIAL_FUNCTIONS.get(f, f), "officials": people}
+                        for f, people in sorted(by_function.items(),
+                                                key=lambda kv: list(OFFICIAL_FUNCTIONS).index(kv[0])
+                                                if kv[0] in OFFICIAL_FUNCTIONS else 99)],
+        "functions": [{"code": c, "label": l} for c, l in OFFICIAL_FUNCTIONS.items()],
+        "grades": [{"code": c, "label": l} for c, l in OFFICIAL_GRADES.items()],
+        "expired": [official_to_json(r) for r in rows if licence_is_current(r) is False],
+    })
+
+
+def clean_official(data, existing=None):
+    def text(key, label, length):
+        if key in data or existing is None:
+            return clean_text(data.get(key), label, max_length=length) or None
+        return existing[key]
+
+    function = (text("function", "Function", 10) or "SUP").upper()
+    if function not in OFFICIAL_FUNCTIONS:
+        raise ApiError(f"Function must be one of: {', '.join(OFFICIAL_FUNCTIONS)}")
+    grade = (text("grade", "Grade", 12) or "").upper() or None
+    if grade and grade not in OFFICIAL_GRADES:
+        raise ApiError(f"Grade must be one of: {', '.join(OFFICIAL_GRADES)}")
+    discipline = text("discipline", "Discipline", 30)
+    if discipline and discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of: {', '.join(DISCIPLINES)}")
+    family = text("family_name", "Family name", 80)
+    given = text("given_name", "Given name", 80)
+    full = text("full_name", "Name", 160) or " ".join(x for x in (given, family) if x)
+    if not full:
+        raise ApiError("An official needs a name")
+    gender = ((data.get("gender") if "gender" in data else (existing["gender"] if existing else "")) or "")
+    return {
+        "full_name": full, "family_name": family, "given_name": given,
+        "gender": gender.upper()[:1] or None,
+        "country": text("country", "Country", 80),
+        "discipline": discipline, "function": function, "grade": grade,
+        "licence_no": text("licence_no", "Licence number", 60),
+        "licence_expiry": text("licence_expiry", "Licence expiry", 10),
+        "email": text("email", "Email", 160), "phone": text("phone", "Phone", 40),
+        "designation_code": (text("designation_code", "Accreditation category", 8) or "").upper() or None,
+        "is_neutral": 1 if (data.get("is_neutral") if "is_neutral" in data
+                            else (existing["is_neutral"] if existing else False)) else 0,
+        "nominated_by": text("nominated_by", "Nominated by", 120),
+        "status": (text("status", "Status", 20) or "appointed"),
+        "notes": text("notes", "Notes", 400),
+    }
+
+
+@app.post("/api/competitions/<int:competition_id>/officials")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_official(competition_id):
+    """Appoint one official."""
+    conn = db()
+    load_competition(conn, competition_id)
+    fields = clean_official(body())
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_officials WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"] + 1
+    columns = ", ".join(["competition_id", "sort_order"] + list(fields))
+    marks = ", ".join(["?"] * (len(fields) + 2))
+    cur = conn.execute(f"INSERT INTO competition_officials ({columns}) VALUES ({marks})",
+                       [competition_id, order, *fields.values()])
+    audit(conn, "competition.official", "competition", competition_id,
+          f"{fields['function']} {fields['full_name']}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(official_to_json(row)), 201
+
+
+OFFICIAL_COLUMNS = {
+    "family_name": ["family name", "surname", "last name", "familyname"],
+    "given_name": ["first name", "given name", "firstname", "name(first)"],
+    "full_name": ["name", "full name", "official", "official name"],
+    "gender": ["gender", "sex"],
+    "function": ["function", "role", "duty", "position", "appointment"],
+    "grade": ["category", "grade", "licence", "license", "qualification", "level"],
+    "country": ["country", "nation", "federation", "noc"],
+    "licence_no": ["licence no", "license no", "licence number", "license number", "id"],
+    "notes": ["note", "notes", "remark", "remarks"],
+}
+_OFFICIAL_LOOKUP = {}
+
+
+def official_column_lookup():
+    """Built on first use: normalise_key lives further down the file."""
+    if not _OFFICIAL_LOOKUP:
+        _OFFICIAL_LOOKUP.update({normalise_key(spelling): field
+                                 for field, spellings in OFFICIAL_COLUMNS.items()
+                                 for spelling in spellings})
+    return _OFFICIAL_LOOKUP
+
+
+def parse_officials_table(text):
+    """Read an appointment table as these regulations print one.
+
+    Name split across family and given columns, a Function column and a
+    Category column — that is the shape in every one of them.
+    """
+    text = str(text or "").lstrip("\ufeff")
+    reader = csv.reader(io.StringIO(text), delimiter=sniff_csv(text))
+    table = [row for row in reader if any(str(cell).strip() for cell in row)]
+    if not table:
+        raise ApiError("That table has no rows in it")
+    lookup = official_column_lookup()
+    headers = [normalise_key(cell) for cell in table[0]]
+    columns = {}
+    for index, header in enumerate(headers):
+        field = lookup.get(header)
+        if field and field not in columns:
+            columns[field] = index
+    if not columns:
+        raise ApiError("None of those headings were recognised — name the columns, e.g. "
+                       "Family Name, First Name, Function, Category")
+    rows, warnings = [], []
+    unknown = [table[0][i] for i, h in enumerate(headers) if h and h not in lookup]
+    if unknown:
+        warnings.append("Ignored columns: " + ", ".join(str(u) for u in unknown[:6]))
+
+    def cell(row, field):
+        index = columns.get(field)
+        return row[index].strip() if index is not None and index < len(row) and row[index] else ""
+
+    for line_no, row in enumerate(table[1:], start=2):
+        family, given = cell(row, "family_name"), cell(row, "given_name")
+        full = cell(row, "full_name") or " ".join(x for x in (given, family) if x)
+        if not full:
+            warnings.append(f"Row {line_no} has no name — skipped")
+            continue
+        rows.append({
+            "full_name": full, "family_name": family or None, "given_name": given or None,
+            "gender": (cell(row, "gender") or "")[:1].upper() or None,
+            "country": cell(row, "country") or None,
+            "function": match_function(cell(row, "function")),
+            "grade": match_grade(cell(row, "grade")),
+            "licence_no": cell(row, "licence_no") or None,
+            "notes": cell(row, "notes") or cell(row, "function") or None,
+        })
+    return rows, warnings
+
+
+@app.post("/api/competitions/<int:competition_id>/officials/import")
+@require_auth
+@require_role(*STAFF_ROLES)
+def import_officials(competition_id):
+    """Paste the panel straight out of the regulation.
+
+    The appointment tables in these documents are all the same shape, so a
+    pasted table is read column by column rather than retyped twenty times.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    if not str(data.get("text") or "").strip():
+        raise ApiError("Paste the appointment table")
+    discipline = clean_text(data.get("discipline"), max_length=30) or None
+    rows, warnings = parse_officials_table(data["text"])
+    order = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_officials WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    added = 0
+    for row in rows:
+        fields = clean_official({**row, "discipline": discipline})
+        order += 1
+        columns = ", ".join(["competition_id", "sort_order"] + list(fields))
+        marks = ", ".join(["?"] * (len(fields) + 2))
+        conn.execute(f"INSERT INTO competition_officials ({columns}) VALUES ({marks})",
+                     [competition_id, order, *fields.values()])
+        added += 1
+    audit(conn, "competition.officials_import", "competition", competition_id, f"{added} appointed")
+    conn.commit()
+    return jsonify({"added": added, "warnings": warnings,
+                    "items": [official_to_json(r) for r in conn.execute(
+                        "SELECT * FROM competition_officials WHERE competition_id = ? ORDER BY sort_order",
+                        (competition_id,))]}), 201
+
+
+_FUNCTION_WORDS = {
+    "TECHNICAL DELEGATION": "TD", "TECHNICAL DELEGATE": "TD", "CHAIRMAN": "CHAIR",
+    "VICE CHAIRMAN": "VICE", "REFEREE": "REF", "STARTER": "START",
+    "CHIEF FINISH JUDGE": "CFJ", "CHIEF INSPECTOR OF START TURNS": "CIST",
+    "CHIEF INSPECTOR OF END TURNS": "CIST", "INSPECTOR OF TURNS": "IOT",
+    "CHIEF TIMEKEEPER": "CTK", "TIMEKEEPER": "TK", "JUDGES OF STROKE": "JOS",
+    "JUDGE OF STROKE": "JOS", "CONTROL-ROOM OFFICIAL": "CR", "CONTROL ROOM OFFICIAL": "CR",
+    "RECORDER": "REC", "ANNOUNCER": "ANN", "CLERK OF COURSE": "CLERK",
+    "TECHNICAL CONTROLLER": "TC", "SUPPORT STAFF": "SUP", "JUDGE": "JUDGE",
+}
+
+
+def match_function(value):
+    text = re.sub(r"[^A-Z ]+", " ", str(value or "").upper()).strip()
+    text = " ".join(text.split())
+    if text in _FUNCTION_WORDS:
+        return _FUNCTION_WORDS[text]
+    for phrase, code in _FUNCTION_WORDS.items():
+        if phrase in text:
+            return code
+    return "SUP"
+
+
+def match_grade(value):
+    text = str(value or "").upper()
+    if "GOLD" in text:
+        return "WA_GOLD"
+    if "SILVER" in text:
+        return "WA_SILVER"
+    if "BRONZE" in text:
+        return "WA_BRONZE"
+    if "CONTINENTAL" in text:
+        return "CONT"
+    if "OFFICER" in text or "NATIONAL" in text or "TAA" in text:
+        return "NATIONAL"
+    if "PRACTICE" in text or "TRAINEE" in text:
+        return "TRAINEE"
+    return None
+
+
+@app.patch("/api/officials/<int:official_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_official(official_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()
+    if not row:
+        raise NotFound("Official not found")
+    fields = clean_official(body(), row)
+    conn.execute(f"UPDATE competition_officials SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                 [*fields.values(), official_id])
+    audit(conn, "official.update", "official", official_id, fields["full_name"])
+    conn.commit()
+    return jsonify(official_to_json(
+        conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()))
+
+
+@app.delete("/api/officials/<int:official_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def remove_official(official_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()
+    if not row:
+        raise NotFound("Official not found")
+    conn.execute("DELETE FROM competition_officials WHERE id = ?", (official_id,))
+    audit(conn, "official.delete", "official", official_id, row["full_name"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/competitions/<int:competition_id>/officials/accredit")
+@require_auth
+@require_role(*STAFF_ROLES)
+def accredit_officials(competition_id):
+    """Put the appointed panel on the accreditation list.
+
+    An official is not on anybody's delegation, so they need a participant
+    record of their own before a card can be issued. The category defaults from
+    the function: a technical delegate gets TD, everyone else ITO or NTO
+    depending on whether they were appointed internationally.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rows = conn.execute(
+        "SELECT * FROM competition_officials WHERE competition_id = ? AND participant_id IS NULL",
+        (competition_id,)).fetchall()
+    if not rows:
+        return jsonify({"created": 0, "message": "Every appointed official already has a record."})
+    # Officials hang off the competition's own order, created on demand.
+    holder = conn.execute(
+        "SELECT id FROM orders WHERE competition_id = ? AND delegation_id IS NULL ORDER BY id LIMIT 1",
+        (competition_id,)).fetchone()
+    if holder:
+        order_id = holder["id"]
+    else:
+        staff_id = g.current_user["sub"]
+        order_id = conn.execute(
+            """INSERT INTO orders (customer_id, service_type, status, total_amount, currency,
+                                   payment_status, competition_id)
+               VALUES (?, 'package', 'confirmed', 0, ?, 'unpaid', ?)""",
+            (staff_id, competition["currency"], competition_id)).lastrowid
+        conn.execute("INSERT INTO order_details (order_id, attributes) VALUES (?, ?)",
+                     (order_id, json.dumps({"group_name": f"{competition['name']} — officials"})))
+    created = 0
+    for row in rows:
+        category = row["designation_code"] or ("TD" if row["function"] == "TD"
+                                               else ("ITO" if row["is_neutral"] else "NTO"))
+        cur = conn.execute(
+            """INSERT INTO participants (order_id, designation_code, full_name, given_name, family_name,
+                                         gender, nationality, federation_role, email, phone)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (order_id, category, row["full_name"], row["given_name"], row["family_name"], row["gender"],
+             row["country"], OFFICIAL_FUNCTIONS.get(row["function"], row["function"]),
+             row["email"], row["phone"]))
+        conn.execute("UPDATE competition_officials SET participant_id = ?, designation_code = ? WHERE id = ?",
+                     (cur.lastrowid, category, row["id"]))
+        created += 1
+    audit(conn, "competition.officials_accredit", "competition", competition_id, f"{created} record(s)")
+    conn.commit()
+    return jsonify({"created": created, "order_id": order_id}), 201
 
 
 # ---- prices that come from the regulation -----------------------------------
@@ -19233,6 +19656,58 @@ def run_selftest():
               and team_points("masters_points", 1, is_relay=True) == 36
               and team_points("masters_points", 8) == 1 and team_points("medals", 1) == 0)
         call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"team_scoring": "medals"})
+
+        # --- the appointed panel of technical officials ----------------------------------
+        panel = ("Family Name,First Name,Gender,Function,Category\r\n"
+                 "SAENGNAK,Tanon,Male,Technical Delegation,Technical Delegation\r\n"
+                 "SITTIKULLANANT,Benjarat,Female,Referee,World Aquatics Bronze\r\n"
+                 "KHAWNOL,Narong,Male,Referee,TAA Swimming Officer\r\n"
+                 "SRIMANUSRUT,Narin,Male,Starter,TAA Swimming Officer\r\n"
+                 "WITTAYANON,Sarunyu,Male,Chief Timekeeper,TAA Swimming Officer\r\n")
+        status, appointed = call("POST", f"/api/competitions/{comp_id}/officials/import", admin_token,
+                                 {"text": panel, "discipline": "swimming"})
+        check("an appointment table pastes straight out of the regulation",
+              status == 201 and appointed["added"] == 5 and not appointed["warnings"], appointed)
+        status, panel_list = call("GET", f"/api/competitions/{comp_id}/officials", staff_token)
+        by_function = {g["function"]: g for g in panel_list["by_function"]}
+        check("each official's job is read from the wording the document uses",
+              "TD" in by_function and len(by_function["REF"]["officials"]) == 2
+              and by_function["CTK"]["label"] == "Chief Timekeeper", sorted(by_function))
+        referees = {o["full_name"]: o["grade"] for o in by_function["REF"]["officials"]}
+        check("and so is what qualifies them",
+              referees["Benjarat SITTIKULLANANT"] == "WA_BRONZE"
+              and referees["Narong KHAWNOL"] == "NATIONAL", referees)
+        check("the panel is visible to teams — they are told who is refereeing",
+              call("GET", f"/api/competitions/{comp_id}/officials", biz_admin_token)[0] == 200)
+
+        status, one = call("POST", f"/api/competitions/{comp_id}/officials", admin_token,
+                           {"full_name": "Practice Official", "function": "JOS", "grade": "TRAINEE",
+                            "licence_expiry": "2020-01-01"})
+        check("an official can be appointed one at a time", status == 201, one)
+        check("and an expired licence is flagged rather than hidden",
+              one["licence_current"] is False, one.get("licence_current"))
+        status, with_expired = call("GET", f"/api/competitions/{comp_id}/officials", staff_token)
+        check("so the organisers see the list of them",
+              any(o["full_name"] == "Practice Official" for o in with_expired["expired"]),
+              with_expired["expired"])
+        status, data = call("POST", f"/api/competitions/{comp_id}/officials", admin_token,
+                            {"full_name": "Nobody", "function": "NONSENSE"})
+        check("an unknown function is refused", status == 400, data)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/officials", biz_admin_token,
+                         {"full_name": "Not Theirs", "function": "REF"})
+        check("and a team can't appoint officials", status == 403, status)
+
+        status, accredited = call("POST", f"/api/competitions/{comp_id}/officials/accredit", staff_token, {})
+        check("the panel goes onto the accreditation list in one go",
+              status == 201 and accredited["created"] == 6, accredited)
+        status, again_acc = call("POST", f"/api/competitions/{comp_id}/officials/accredit", staff_token, {})
+        check("and doing it twice doesn't duplicate anybody", again_acc["created"] == 0, again_acc)
+        status, after = call("GET", f"/api/competitions/{comp_id}/officials", staff_token)
+        delegate = [o for o in after["items"] if o["function"] == "TD"][0]
+        check("a technical delegate is accredited as one, the rest as officials",
+              delegate["designation_code"] == "TD"
+              and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
+              [(o["function"], o["designation_code"]) for o in after["items"][:4]])
 
         # --- card artwork and print-ready output -----------------------------------------
         svg_art = io.BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'

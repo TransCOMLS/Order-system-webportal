@@ -154,6 +154,21 @@ separately and carries what a sanctioned event needs:
   media or hospitality areas. Every zone and entitlement travels with its full
   wording, on the staff side and the team side alike, so nobody has to know
   what FOP or DC stands for to read a card.
+- **The technical panel is a roster of its own.** Every regulation prints the
+  same table before the programme — technical delegate, chairperson and
+  vice-chairperson of the panel, referees, starters, chief finish judge, chief
+  inspector of turns, inspectors, chief timekeeper, timekeepers, judges of
+  stroke, clerk of course, recorder, announcer, technical controller — each
+  with the person's federation and their licence grade. Paste that table in
+  and it is read the way the regulations write it: the function column is
+  matched on its wording ("Chief Inspector of Turns", "CIT", "Inspector of
+  Turns" are three different rows), the grade column on World Aquatics gold,
+  silver and bronze, continental, national, club or trainee, and a licence
+  with an expiry date is flagged when it has run out before the meet. The
+  panel is then accredited in one action — the technical delegate on a TD
+  card, a neutral official on an ITO card, an official from the host
+  federation on an NTO card — and from there they are participants like
+  anyone else: zones, entitlements, a photo and a printed card.
 - **Squad limits are optional, and count the way regulations write them.**
   Leave a limit blank and nothing is enforced. Where a regulation sets one —
   "Swimming: maximum of 50 participants, including 6 officials" — athletes and
