@@ -301,6 +301,20 @@ and that is what the importer asks for — it says so if a `.hy3` is uploaded.
 - **Records are flagged automatically.** Put the marks the organisers publish
   on file — world, Asian, championship, meet, national — and any swim that
   goes under one is marked on the scoreboard and listed as a highlight.
+- **Recognised and recorded are two different things.** "If the athlete is an
+  international participant, the time will not be recognized as a Thailand
+  National Record but will be recorded as the Championships Record. […] If any
+  member of the relay team is an international athlete, the time will not be
+  recognized as a Thailand National Record." So every record on file says who
+  it is open to — anyone (a meet or championship record), the record's own
+  country (a national record, which is what makes it national), or a named list
+  of countries (Asian, SEA). A swim that goes under a record its swimmer is not
+  eligible for is **not thrown away**: it is marked as recorded rather than
+  recognised, with the reason and where it went instead written on the
+  scoreboard, in the CSV, and in the report. For a relay it is checked against
+  every swimmer the team entered, because one international member is enough.
+  The points table follows: a first place that did not break a *recognised*
+  national record scores 18, not 25.
 - **A team sees its own.** Their workspace shows their results, their medal
   count and any record they broke, and the scoreboard has an "our team only"
   filter for them.

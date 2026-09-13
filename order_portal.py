@@ -575,6 +575,8 @@ CREATE TABLE IF NOT EXISTS competition_results (
     status               TEXT NOT NULL DEFAULT 'OK',
     medal                TEXT,
     record_flag          TEXT,
+    record_recorded      TEXT,
+    record_note          TEXT,
     note                 TEXT,
     source               TEXT,
     import_id            INTEGER,
@@ -613,6 +615,8 @@ CREATE TABLE IF NOT EXISTS competition_records (
     set_on         TEXT,
     set_at         TEXT,
     note           TEXT,
+    eligibility    TEXT NOT NULL DEFAULT 'open',
+    eligible_countries TEXT,
     created_by     INTEGER REFERENCES users(id),
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -1027,6 +1031,12 @@ COLUMN_ADDITIONS = {
     ],
     "competition_results": [
         ("component", "TEXT"),
+        ("record_recorded", "TEXT"),
+        ("record_note", "TEXT"),
+    ],
+    "competition_records": [
+        ("eligibility", "TEXT NOT NULL DEFAULT 'open'"),
+        ("eligible_countries", "TEXT"),
     ],
     "competition_events": [
         ("event_no", "INTEGER"),
@@ -11065,6 +11075,96 @@ RECORD_TYPES = {
 }
 RECORD_ORDER = ["WR", "WJR", "AR", "SEA", "CR", "MR", "NR"]
 
+# Who a record is actually open to.
+#
+#   "The athlete who finishes in 1st place and breaks the Thailand National
+#    Record. (Note: If the athlete is an international participant, the time
+#    will not be recognized as a Thailand National Record but will be recorded
+#    as the Championships Record.) […] If any member of the relay team is an
+#    international athlete, the time will not be recognized as a Thailand
+#    National Record but will be recorded as the Championships Record."
+#                                      — Thailand Masters Championships 2025
+#
+# The swim happened either way. What changes is which book it goes in — so a
+# record a swimmer is not eligible for is *recorded*, not thrown away, and the
+# scoreboard says which is which.
+RECORD_ELIGIBILITY = {
+    "open": {"label": "Anyone in the event",
+             "about": "A meet or championship record: whoever swims fastest holds it."},
+    "national": {"label": "Only athletes of the record's own country",
+                 "about": "A national record. An international participant's swim is recorded, "
+                          "not recognised — and for a relay, one international member is enough."},
+    "regional": {"label": "Only athletes of the listed countries",
+                 "about": "A continental or regional record — Asian, SEA. List the countries it "
+                          "is open to."},
+}
+
+# What a swim that beat an ineligible record falls back to, in preference order.
+RECORD_FALLBACK = ["CR", "MR"]
+
+
+def record_is_open_to(record, countries):
+    """Is this swim eligible to hold this record?
+
+    Returns (eligible, why-not). `countries` is every nationality involved in
+    the swim — one for an individual, all four for a relay, because one
+    international member is enough to stop a relay holding a national record.
+    """
+    rule = record["eligibility"] if "eligibility" in record.keys() else "open"
+    rule = rule or "open"
+    if rule == "open":
+        return True, None
+    known = {normalise_key(c) for c in countries if c}
+    if not known:
+        return True, None                  # nobody named; don't guess them out of it
+    if rule == "national":
+        owner = normalise_key(record["country"] or "")
+        if not owner:
+            return True, None
+        outside = sorted({c for c in countries if c and normalise_key(c) != owner})
+        if not outside:
+            return True, None
+        who = " and ".join(outside)
+        plural = "are international participants" if len(outside) > 1 else "is an international participant"
+        return False, (f"swum for {who}, not {record['country']} — "
+                       f"{'they' if len(outside) > 1 else 'the swimmer'} {plural}")
+    if rule == "regional":
+        allowed = {normalise_key(c) for c in (record["eligible_countries"] or "").split(",") if c.strip()}
+        if not allowed:
+            return True, None
+        outside = sorted({c for c in countries if c and normalise_key(c) not in allowed})
+        if not outside:
+            return True, None
+        return False, (f"swum for {' and '.join(outside)}, outside the countries this record "
+                       f"is open to")
+    return True, None
+
+
+def swim_nationalities(conn, result):
+    """Every nationality that swam this result.
+
+    An individual swim is one person. A relay is whoever the team entered in
+    that event, because the regulation turns on whether *any* member is an
+    international athlete.
+    """
+    found = []
+    if result["participant_id"]:
+        person = conn.execute("SELECT nationality, full_name FROM participants WHERE id = ?",
+                              (result["participant_id"],)).fetchone()
+        if person and person["nationality"]:
+            found.append(person["nationality"])
+    if not found and result["delegation_id"] and result["competition_event_id"]:
+        found = [r["nationality"] for r in conn.execute(
+            """SELECT DISTINCT p.nationality FROM athlete_entries a
+               JOIN participants p ON p.id = a.participant_id
+               WHERE a.delegation_id = ? AND a.competition_event_id = ? AND a.status != 'withdrawn'
+                 AND p.nationality IS NOT NULL AND p.nationality <> ''""",
+            (result["delegation_id"], result["competition_event_id"]))]
+    if not found and result["country"]:
+        found = [result["country"]]
+    return found
+
+
 # Disciplines where a higher score wins rather than a lower time.
 JUDGED_DISCIPLINES = ("diving", "artistic")
 
@@ -11787,27 +11887,55 @@ def flag_records(conn, competition_id):
            WHERE r.competition_id = ?""", (competition_id,)).fetchall()
     broken = []
     for result in results:
-        flags = []
+        flags, recorded, notes = [], [], []
         if result["status"] in RANKED_STATUSES and records:
             event = ({"distance": result["e_distance"], "stroke": result["e_stroke"],
                       "gender": result["e_gender"], "relay_count": result["e_relay"]}
                      if result["competition_event_id"] else None)
+            countries = None
             for record in records:
                 if not record_matches(record, result, event, competition["course"]):
                     continue
+                beaten = False
                 if (record["record_seconds"] and result["result_seconds"]
                         and result["result_seconds"] < record["record_seconds"] - 1e-9):
-                    flags.append(record["record_type"])
+                    beaten = True
                 elif (record["record_score"] and result["score"]
                         and result["score"] > record["record_score"] + 1e-9):
+                    beaten = True
+                if not beaten:
+                    continue
+                # The swim stands; whether it counts as *this* record is the
+                # question the regulation actually answers.
+                if countries is None:
+                    countries = swim_nationalities(conn, result)
+                eligible, why = record_is_open_to(record, countries)
+                if eligible:
                     flags.append(record["record_type"])
+                else:
+                    recorded.append(record["record_type"])
+                    label = RECORD_TYPES.get(record["record_type"], record["record_type"]).lower()
+                    notes.append(f"Not recognised as the {record['country'] + ' ' if record['country'] else ''}"
+                                 f"{label}: {why}.")
         flags = [code for code in RECORD_ORDER if code in flags] or sorted(set(flags))
+        recorded = [code for code in RECORD_ORDER if code in recorded] or sorted(set(recorded))
+        # "…but will be recorded as the Championships Record": say where it
+        # went instead, so the note reads as an outcome and not a refusal.
+        instead = next((code for code in RECORD_FALLBACK if code in flags), None)
+        if recorded and instead:
+            notes.append(f"Recorded as the {RECORD_TYPES[instead].lower()} instead.")
         value = ",".join(flags) or None
-        if value != result["record_flag"]:
-            conn.execute("UPDATE competition_results SET record_flag = ? WHERE id = ?", (value, result["id"]))
-        if value:
+        also = ",".join(recorded) or None
+        note = " ".join(notes) or None
+        if (value, also, note) != (result["record_flag"], result["record_recorded"],
+                                   result["record_note"]):
+            conn.execute(
+                """UPDATE competition_results SET record_flag = ?, record_recorded = ?, record_note = ?
+                   WHERE id = ?""", (value, also, note, result["id"]))
+        if value or also:
             broken.append({"result_id": result["id"], "athlete": result["athlete_name"] or result["team_name"],
-                           "event": result["event_name"], "time": result["result_time"], "records": flags})
+                           "event": result["event_name"], "time": result["result_time"],
+                           "records": flags, "recorded_only": recorded, "note": note})
     return broken
 
 
@@ -11830,6 +11958,10 @@ def result_to_json(row):
         "medal": row["medal"], "medal_label": MEDAL_LABELS.get(row["medal"] or ""),
         "record_flag": row["record_flag"],
         "records": [{"code": c, "label": RECORD_TYPES.get(c, c)} for c in (row["record_flag"] or "").split(",") if c],
+        "record_recorded": row["record_recorded"],
+        "recorded_only": [{"code": c, "label": RECORD_TYPES.get(c, c)}
+                          for c in (row["record_recorded"] or "").split(",") if c],
+        "record_note": row["record_note"],
         "note": row["note"], "source": row["source"], "import_id": row["import_id"],
     }
 
@@ -12167,7 +12299,9 @@ def medal_tally(competition_id):
     records = conn.execute(
         """SELECT r.*, d.name AS delegation_name FROM competition_results r
            LEFT JOIN delegations d ON d.id = r.delegation_id
-           WHERE r.competition_id = ? AND r.record_flag IS NOT NULL AND r.record_flag <> ''
+           WHERE r.competition_id = ?
+             AND ((r.record_flag IS NOT NULL AND r.record_flag <> '')
+                  OR (r.record_recorded IS NOT NULL AND r.record_recorded <> ''))
            ORDER BY r.event_name, r.place""", (competition_id,)).fetchall()
     scheme_spec = TEAM_SCORING_SCHEMES.get(scheme, TEAM_SCORING_SCHEMES["medals"])
     return jsonify({
@@ -12202,9 +12336,11 @@ def results_csv(competition_id):
           r["place"] or "", r["athlete_name"] or "", r["team_name"] or "", r["country"] or "",
           r["result_time"] or "", r["score"] if r["score"] is not None else "",
           r["points"] if r["points"] is not None else "", r["status"],
-          MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or ""] for r in rows],
+          MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or "",
+          r["record_recorded"] or "", r["record_note"] or ""] for r in rows],
         ["Event code", "Event", "Discipline", "Age group", "Round", "Heat", "Lane", "Place", "Athlete",
-         "Team", "Country", "Time", "Score", "Points", "Status", "Medal", "Records"],
+         "Team", "Country", "Time", "Score", "Points", "Status", "Medal", "Records recognised",
+         "Recorded only", "Why"],
         f"competition-{competition_id}-results.csv")
 
 
@@ -12221,6 +12357,10 @@ def record_to_json(row):
         "record_time": row["record_time"], "record_seconds": row["record_seconds"],
         "record_score": row["record_score"], "set_on": row["set_on"], "set_at": row["set_at"],
         "note": row["note"],
+        "eligibility": row["eligibility"] or "open",
+        "eligibility_label": RECORD_ELIGIBILITY.get(row["eligibility"] or "open", {}).get(
+            "label", row["eligibility"]),
+        "eligible_countries": row["eligible_countries"],
     }
 
 
@@ -12234,7 +12374,8 @@ def list_records(competition_id):
         """SELECT * FROM competition_records WHERE competition_id IS NULL OR competition_id = ?
            ORDER BY discipline, gender, distance, stroke""", (competition_id,)).fetchall()
     return jsonify({"items": [record_to_json(r) for r in rows],
-                    "types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER]})
+                    "types": [{"code": c, "label": RECORD_TYPES[c]} for c in RECORD_ORDER],
+                    "eligibility": RECORD_ELIGIBILITY})
 
 
 @app.post("/api/competitions/<int:competition_id>/records")
@@ -12262,12 +12403,23 @@ def add_record(competition_id):
     gender = (clean_text(data.get("gender"), max_length=1) or (event["gender"] if event else "X")).upper()
     if gender not in ("M", "F", "X"):
         raise ApiError("Gender must be M, F or X")
+    # A national record defaults to being closed to everyone else, because that
+    # is what makes it a national record. Everything else is open unless said.
+    eligibility = clean_text(data.get("eligibility"), max_length=12) or (
+        "national" if record_type == "NR" else "open")
+    if eligibility not in RECORD_ELIGIBILITY:
+        raise ApiError(f"Eligibility must be one of {', '.join(RECORD_ELIGIBILITY)}")
+    countries = clean_text(data.get("eligible_countries"), max_length=400) or None
+    if eligibility == "regional" and not countries:
+        raise ApiError("A regional record needs the list of countries it is open to")
+    if eligibility == "national" and not clean_text(data.get("country"), max_length=60):
+        raise ApiError("A national record needs the country whose record it is")
     cur = conn.execute(
         """INSERT INTO competition_records
            (competition_id, record_type, discipline, gender, distance, stroke, relay_count, course,
             age_group, event_code, holder, country, record_time, record_seconds, record_score,
-            set_on, set_at, note, created_by)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            set_on, set_at, note, eligibility, eligible_countries, created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (competition_id, record_type,
          (event["discipline"] if event else None) or clean_text(data.get("discipline"), max_length=30) or "swimming",
          gender,
@@ -12280,7 +12432,7 @@ def add_record(competition_id):
          clean_text(data.get("holder"), "Holder", max_length=120),
          clean_text(data.get("country"), max_length=60), time_text, seconds, score,
          clean_text(data.get("set_on"), max_length=10), clean_text(data.get("set_at"), max_length=120),
-         clean_text(data.get("note"), max_length=300), g.current_user["sub"]))
+         clean_text(data.get("note"), max_length=300), eligibility, countries, g.current_user["sub"]))
     flag_records(conn, competition_id)
     audit(conn, "record.add", "competition", competition_id, f"{record_type} {time_text or score}")
     conn.commit()
@@ -12542,12 +12694,14 @@ def _results_report(conn, competition, _delegation_ids):
            WHERE r.competition_id = ?
            ORDER BY IFNULL(e.sort_order, 9999), r.event_name, r.round, r.place IS NULL, r.place""",
         (competition["id"],)).fetchall()
-    headers = ["Event", "Round", "Place", "Athlete", "Team", "Country", "Mark", "Status", "Medal", "Records"]
+    headers = ["Event", "Round", "Place", "Athlete", "Team", "Country", "Mark", "Status", "Medal",
+               "Records recognised", "Recorded only", "Why"]
     table = [[r["event_name"] or "", RESULT_ROUNDS.get(r["round"], r["round"] or ""), r["place"] or "",
               r["athlete_name"] or "", r["team_name"] or "", r["country"] or "",
               r["result_time"] or (f"{r['score']:.2f}" if r["score"] is not None else ""),
               RESULT_STATUS_LABELS.get(r["status"], r["status"]),
-              MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or ""] for r in rows]
+              MEDAL_LABELS.get(r["medal"] or "", ""), r["record_flag"] or "",
+              r["record_recorded"] or "", r["record_note"] or ""] for r in rows]
 
     tally = {}
     for row in rows:
@@ -12560,11 +12714,15 @@ def _results_report(conn, competition, _delegation_ids):
     medal_rows = [[index, team, counts["gold"], counts["silver"], counts["bronze"],
                    counts["gold"] + counts["silver"] + counts["bronze"]]
                   for index, (team, counts) in enumerate(ordered, start=1)]
+    # Recognised and recorded are two columns, not one: a swim that beat a
+    # national record the swimmer was not eligible for still belongs in the
+    # record book, under the championship record instead.
     records = [[r["event_name"] or "", r["athlete_name"] or r["team_name"] or "", r["result_time"] or "",
-                r["record_flag"] or ""] for r in rows if r["record_flag"]]
+                r["record_flag"] or "", r["record_recorded"] or "", r["record_note"] or ""]
+               for r in rows if r["record_flag"] or r["record_recorded"]]
     sheets = [("Medal tally", ["#", "Team", "Gold", "Silver", "Bronze", "Total"], medal_rows),
               ("Results", headers, table),
-              ("Records", ["Event", "Who", "Mark", "Records"], records)]
+              ("Records", ["Event", "Who", "Mark", "Recognised", "Recorded only", "Why"], records)]
     return "Results & medal tally", headers, table, sheets
 
 
@@ -18622,8 +18780,13 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <div><label for="rec-score">Score</label><input id="rec-score" type="number" step="0.01" /></div>
             <div><label for="rec-date">Set on</label><input id="rec-date" type="date" /></div>
             <div><label for="rec-at">Set at</label><input id="rec-at" type="text" placeholder="Asian Games, Hangzhou" /></div>
+            <div><label for="rec-eligibility">Open to</label><select id="rec-eligibility"></select></div>
+            <div id="rec-countries-field" style="display:none;">
+              <label for="rec-countries">Countries it is open to</label>
+              <input id="rec-countries" type="text" placeholder="Thailand, Singapore, Malaysia" /></div>
             <div style="display:flex;align-items:flex-end;"><button class="small primary" id="add-record-btn">Add record</button></div>
           </div>
+          <div id="rec-eligibility-note" class="muted" style="font-size:12.5px;"></div>
           <div id="record-error" class="field-error" style="display:none"></div>
         </div>
         <div class="card section-title"><h2>On file</h2><div id="records-list">Loading&hellip;</div></div>
@@ -18644,7 +18807,15 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
     function medalDot(medal) { return medal ? `<span class="medal ${medal}" title="${fieldLabel(medal)}"></span>` : ""; }
 
     function recordChip(row) {
-      return (row.records || []).map((r) => `<span class="record-flag" title="${esc(r.label)}">${esc(r.code)}</span>`).join("");
+      // A record the swimmer was not eligible for is still shown — the swim
+      // happened — but greyed and titled with the reason, because "recorded"
+      // and "recognised" are two different things in every regulation here.
+      return (row.records || []).map((r) =>
+          `<span class="record-flag" title="${esc(r.label)}">${esc(r.code)}</span>`).join("")
+        + (row.recorded_only || []).map((r) =>
+          `<span class="record-flag" style="opacity:.55;text-decoration:line-through"
+                 title="${esc(r.label)} — ${esc(row.record_note || "not recognised")}">${esc(r.code)}</span>`)
+          .join("");
     }
 
     function markOf(row) {
@@ -18827,7 +18998,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         : data.records.map((r) => `<div class="order-row"><div>
             <strong>${esc(r.athlete_name || r.team_name || "")}</strong> ${recordChip(r)}
             <div class="muted">${esc(r.event_name || "")} · ${esc(markOf(r))}${
-              r.delegation_name ? ` · ${esc(r.delegation_name)}` : ""}</div></div></div>`).join("");
+              r.delegation_name ? ` · ${esc(r.delegation_name)}` : ""}</div>
+            ${r.record_note ? `<div class="muted">${esc(r.record_note)}</div>` : ""}</div></div>`).join("");
       $("medallists").innerHTML = data.medallists.length === 0
         ? `<div class="empty-state">Nothing decided yet.</div>`
         : `<table class="data"><thead><tr><th>Event</th><th>Who</th><th>Team</th><th class="num">Mark</th>
@@ -18843,12 +19015,34 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       try { records = await api(`/api/competitions/${competitionId}/records`); }
       catch (e) { $("records-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
       if (!records) return;
+      if (records.eligibility && !$("rec-eligibility").options.length) {
+        $("rec-eligibility").innerHTML = Object.entries(records.eligibility)
+          .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
+        const describe = () => {
+          const spec = records.eligibility[$("rec-eligibility").value] || {};
+          $("rec-eligibility-note").textContent = spec.about || "";
+          show("rec-countries-field", $("rec-eligibility").value === "regional");
+        };
+        // A national record is closed to everyone else by default — that is
+        // what makes it national — and anything else is open until said.
+        const defaultFor = () => {
+          $("rec-eligibility").value = $("rec-type").value === "NR" ? "national" : "open";
+          describe();
+        };
+        $("rec-eligibility").addEventListener("change", describe);
+        $("rec-type").addEventListener("change", defaultFor);
+        defaultFor();
+      }
       $("records-list").innerHTML = records.items.length === 0
         ? `<div class="empty-state">No records on file. Results are still ranked and given medals without them.</div>`
         : `<table class="data"><thead><tr><th>Record</th><th>Event</th><th class="num">Mark</th><th>Held by</th>
              <th>When</th>${isStaff(user) ? "<th></th>" : ""}</tr></thead><tbody>` +
           records.items.map((r) => `<tr>
-            <td><span class="badge">${esc(r.record_type)}</span> <span class="muted">${esc(r.record_label)}</span></td>
+            <td><span class="badge">${esc(r.record_type)}</span> <span class="muted">${esc(r.record_label)}</span>
+              ${r.eligibility && r.eligibility !== "open"
+                ? `<div class="muted">${esc(r.eligibility === "national"
+                    ? `${r.country || "National"} athletes only`
+                    : `Open to: ${r.eligible_countries || "—"}`)}</div>` : ""}</td>
             <td>${esc(r.event_code || "")}<div class="muted">${[r.distance ? `${r.distance}m` : "",
                  r.stroke_label || "", r.gender === "X" ? "" : (r.gender === "M" ? "Men" : "Women")]
                  .filter(Boolean).join(" · ")}</div></td>
@@ -18871,8 +19065,11 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         record_type: $("rec-type").value, competition_event_id: $("rec-event").value || null,
         holder: $("rec-holder").value, country: $("rec-country").value,
         record_time: $("rec-time").value || null, record_score: $("rec-score").value || null,
-        set_on: $("rec-date").value || null, set_at: $("rec-at").value || null }) });
-      ["rec-holder", "rec-country", "rec-time", "rec-score", "rec-at"].forEach((id) => { $(id).value = ""; });
+        set_on: $("rec-date").value || null, set_at: $("rec-at").value || null,
+        eligibility: $("rec-eligibility").value,
+        eligible_countries: $("rec-countries").value || null }) });
+      ["rec-holder", "rec-country", "rec-time", "rec-score", "rec-at", "rec-countries"]
+        .forEach((id) => { $(id).value = ""; });
       await loadRecords(); await loadResults();
     }));
 
@@ -21130,6 +21327,73 @@ def run_selftest():
         status, data = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
                             {"record_type": "MR", "holder": "Nobody"})
         check("a record needs a mark to beat", status == 400, data)
+
+        # --- recognised, or only recorded ------------------------------------------------
+        # "If the athlete is an international participant, the time will not be
+        # recognized as a Thailand National Record but will be recorded as the
+        # Championships Record." Jonas Lee swims for Singapore.
+        status, data = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                            {"record_type": "NR", "competition_event_id": codes["SW-50FR-M"]["id"],
+                             "record_time": "23.50", "holder": "S. Chaiyasit"})
+        check("a national record without a country is refused — it is what makes it national",
+              status == 400 and "country" in data.get("error", ""), data)
+        status, data = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                            {"record_type": "SEA", "competition_event_id": codes["SW-50FR-M"]["id"],
+                             "record_time": "22.00", "holder": "Someone",
+                             "eligibility": "regional"})
+        check("and a regional one needs the countries it is open to", status == 400, data)
+
+        status, national = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                                {"record_type": "NR", "competition_event_id": codes["SW-50FR-M"]["id"],
+                                 "record_time": "23.50", "holder": "S. Chaiyasit",
+                                 "country": "Thailand", "set_on": "2024-03-02"})
+        check("a national record defaults to being closed to everyone else",
+              status == 201 and national["eligibility"] == "national", national)
+        status, results = call("GET", f"/api/competitions/{comp_id}/results?event_id={codes['SW-50FR-M']['id']}",
+                               staff_token)
+        winner = results["events"][0]["results"][0]
+        check("an international participant's swim is not recognised as that national record",
+              winner["record_flag"] == "MR" and winner["record_recorded"] == "NR", winner)
+        check("but it is recorded, with the reason and where it went instead",
+              "international participant" in (winner["record_note"] or "")
+              and "recorded as the meet record" in (winner["record_note"] or "").lower(),
+              winner["record_note"])
+
+        # Open the same mark to the region and the same swim does hold it.
+        status, regional = call("POST", f"/api/competitions/{comp_id}/records", admin_token,
+                                {"record_type": "SEA", "competition_event_id": codes["SW-50FR-M"]["id"],
+                                 "record_time": "23.40", "holder": "A. Nguyen", "country": "Vietnam",
+                                 "eligibility": "regional",
+                                 "eligible_countries": "Thailand, Singapore, Malaysia, Vietnam"})
+        check("a regional record names the countries it is open to",
+              status == 201 and regional["eligibility"] == "regional", regional)
+        status, results = call("GET", f"/api/competitions/{comp_id}/results?event_id={codes['SW-50FR-M']['id']}",
+                               staff_token)
+        winner = results["events"][0]["results"][0]
+        check("and a swimmer from one of them does hold it",
+              "SEA" in (winner["record_flag"] or "") and "SEA" not in (winner["record_recorded"] or ""),
+              {"flag": winner["record_flag"], "recorded": winner["record_recorded"]})
+        call("DELETE", f"/api/records/{regional['id']}", admin_token)
+
+        # The arithmetic on its own, including the relay rule: "If any member of
+        # the relay team is an international athlete…"
+        thai_nr = {"eligibility": "national", "country": "Thailand", "record_type": "NR",
+                   "eligible_countries": None}
+        check("one swimmer of the right country holds a national record",
+              record_is_open_to(thai_nr, ["Thailand"])[0] is True)
+        check("one from anywhere else does not",
+              record_is_open_to(thai_nr, ["Singapore"])[0] is False)
+        check("and a relay with a single international member does not either",
+              record_is_open_to(thai_nr, ["Thailand", "Thailand", "Thailand", "Japan"])[0] is False,
+              record_is_open_to(thai_nr, ["Thailand", "Thailand", "Thailand", "Japan"])[1])
+        check("an all-home relay does",
+              record_is_open_to(thai_nr, ["Thailand"] * 4)[0] is True)
+        check("nobody named is not a reason to refuse it",
+              record_is_open_to(thai_nr, [])[0] is True)
+        open_record = {"eligibility": "open", "country": "Thailand", "record_type": "MR",
+                       "eligible_countries": None}
+        check("and a meet record is open to whoever swims fastest",
+              record_is_open_to(open_record, ["Japan"])[0] is True)
 
         # --- who may see them ----------------------------------------------------------
         status, _ = call("GET", f"/api/competitions/{comp_id}/results", biz_admin_token)

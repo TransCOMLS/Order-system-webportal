@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **22,047**. The dependency list
+The file started at **1,230 lines** and is now **22,311**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,17 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Tell a recognised record from a recorded one — 615 checks
+"If the athlete is an international participant, the time will not be
+recognized as a Thailand National Record but will be recorded as the
+Championships Record" — and for a relay, one international member is enough to
+do it. Records now carry who they are open to: anyone, the record's own
+country, or a named list of countries. A swim that beats a record its swimmer
+cannot hold is kept and marked as recorded rather than recognised, with the
+reason and the record it went into instead, on the scoreboard, in the CSV and
+in the report. The Masters points table follows on its own: first place without
+a recognised national record is 18 points, not 25.
 
 ### Take protests properly, deposit and all — 602 checks
 Thirty minutes from the end of the event, in writing, from the team manager
