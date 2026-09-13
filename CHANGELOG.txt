@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 25,528. The dependency list has not
+The file started at 1,230 lines and is now 25,605. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,18 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Have the file check its own shape — 713 checks
+----------------------------------------------
+
+Three mistakes have been made in here that nothing catches at import and that
+only show up in production: a dict literal with the same key twice (which once
+cost three columns on every existing database), a route registered twice
+(Flask keeps the first, the second never runs), and a column added to old
+databases but missing from the CREATE TABLE. The test suite now parses this
+file and looks for all three, plus indexes naming columns that do not exist.
+Each check was verified by breaking the file on purpose. One genuinely dead
+helper was found and removed in the same pass.
 
 Minute the meetings, and record who was not at them — 712 checks
 ----------------------------------------------------------------

@@ -717,7 +717,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 712 checks: signup for both account types (and that signup
+database and runs 713 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -738,6 +738,16 @@ that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
 deadlines that hang off it, and the certificates. It makes no network calls.
 Run it after any change in here.
+
+One of those checks reads this file's own source rather than calling it, and
+looks for the three mistakes that have actually been made in here and that
+nothing else catches: a dict literal with the same key twice (`COLUMN_ADDITIONS`
+once had two `"orders"` entries, and the second silently shadowed the first, so
+three columns were never added to existing databases), two routes registered on
+the same method and path (Flask keeps the first and the second quietly never
+runs), and a column listed in `COLUMN_ADDITIONS` that is not in the
+`CREATE TABLE` (a fresh database and an upgraded one then end up different
+shapes). None of them fail at import. All of them fail in production.
 
 ### Speed
 

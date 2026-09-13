@@ -41,6 +41,7 @@ Demo accounts (password shown) — see seed_demo_data() below for the full list:
     alex@globex.example / password123      (business admin, Globex)
 """
 
+import ast
 import csv
 import hashlib
 import hmac
@@ -59,6 +60,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 import zipfile
+from collections import Counter
 from email.message import EmailMessage
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
@@ -4623,11 +4625,6 @@ PURPOSES = {
 }
 # Wherever the money lives, every mode can reach it.
 COMMON_NAV = [["/invoices.html", "Invoices"], ["/accounts.html", "My people"]]
-
-
-def purpose_of(user, requested=None):
-    key = clean_text(requested, max_length=20) or (user or {}).get("purpose")
-    return key if key in PURPOSES else None
 
 
 @app.get("/api/meta/purposes")
@@ -22192,6 +22189,78 @@ def not_found(e):
 # Run it after changing anything in here: python3 order_portal.py --selftest
 # --------------------------------------------------------------------------
 
+def schema_self_check(source=None):
+    """Structural checks over this file, run as part of the test suite.
+
+    Every one of these is a mistake that has actually been made in here:
+
+    * a dict literal with the same key twice — COLUMN_ADDITIONS once had two
+      "orders" entries, and the second silently shadowed the first, so three
+      columns were never added to existing databases;
+    * two routes registered on the same method and path, where Flask keeps the
+      first and the second quietly never runs;
+    * a column listed in COLUMN_ADDITIONS that is not in the CREATE TABLE, so a
+      fresh database and an upgraded one end up different shapes;
+    * an index naming a column that does not exist.
+
+    None of these fail at import, and all of them fail in production.
+    """
+    source = source or Path(__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    problems = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            keys = [k.value for k in node.keys
+                    if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+            for key, count in Counter(keys).items():
+                if count > 1:
+                    problems.append(f"line {node.lineno}: dict key {key!r} appears {count} times")
+
+    routes, functions = Counter(), Counter()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        functions[node.name] += 1
+        for dec in node.decorator_list:
+            if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)
+                    and isinstance(dec.func.value, ast.Name) and dec.func.value.id == "app"
+                    and dec.args and isinstance(dec.args[0], ast.Constant)):
+                routes[(dec.func.attr.upper(), dec.args[0].value)] += 1
+    problems += [f"{method} {rule} is registered {count} times"
+                 for (method, rule), count in routes.items() if count > 1]
+    problems += [f"{name}() is defined {count} times at module level"
+                 for name, count in functions.items() if count > 1]
+
+    declared = {name: {m.group(1) for m in re.finditer(r"^\s{4}(\w+)\s", body, re.M)}
+                for name, body in re.findall(
+                    r"CREATE TABLE IF NOT EXISTS (\w+) \((.*?)\n\);", source, re.S)}
+    # Read the table out of the source being checked rather than out of this
+    # process, so the check says something about the file it was handed.
+    additions = next(
+        (ast.literal_eval(node.value) for node in tree.body
+         if isinstance(node, ast.Assign)
+         and any(isinstance(t, ast.Name) and t.id == "COLUMN_ADDITIONS" for t in node.targets)),
+        {})
+    for table, columns in additions.items():
+        if table not in declared:
+            problems.append(f"COLUMN_ADDITIONS names a table that is never created: {table}")
+            continue
+        for column, _definition in columns:
+            if column not in declared[table]:
+                problems.append(f"{table}.{column} is added to old databases but missing from "
+                                "the CREATE TABLE, so a fresh database would not have it")
+    for table, columns in re.findall(
+            r"CREATE INDEX IF NOT EXISTS \w+ ON (\w+)\(([\w, ]+)\)", source):
+        if table not in declared:
+            problems.append(f"index on a table that is never created: {table}")
+            continue
+        for column in (c.strip() for c in columns.split(",")):
+            if column not in declared[table]:
+                problems.append(f"index names {table}.{column}, which is not a column")
+    return problems
+
+
 def run_selftest():
     global DB_PATH, PBKDF2_ITERATIONS
     import io
@@ -24344,6 +24413,14 @@ def run_selftest():
         # --- certificates ----------------------------------------------------------------
         # "Certificate of participation will be given to all swimmers."
         # "Certificate of Recognition will be awarded to all new record holders."
+        # --- the file's own shape --------------------------------------------------------
+        # Three bug classes this file has actually had, none of which fail at
+        # import: a shadowed dict key, a route registered twice, and a column
+        # added to old databases but missing from the CREATE TABLE.
+        structural = schema_self_check()
+        check("the file's own structure holds together", not structural,
+              structural[:5])
+
         check("a number reads as an ordinal, including the teens",
               [ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 101)]
               == ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "101st"],
