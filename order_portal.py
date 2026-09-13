@@ -47,6 +47,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import random
 import re
@@ -627,6 +628,51 @@ CREATE TABLE IF NOT EXISTS doping_selections (
     note           TEXT
 );
 
+CREATE TABLE IF NOT EXISTS open_water_races (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    venue          TEXT,
+    course_laps    INTEGER,
+    lap_distance_m INTEGER,
+    turn_buoys     INTEGER,
+    start_type     TEXT NOT NULL DEFAULT 'mass',
+    time_limit_minutes REAL,
+    rank_per_team  INTEGER,
+    feed_from_lap  INTEGER,
+    feeding_stations INTEGER,
+    feeders_per_swimmer INTEGER NOT NULL DEFAULT 1,
+    safety_craft   INTEGER,
+    swimmers_per_craft INTEGER,
+    lifeguards     INTEGER,
+    medical_craft  INTEGER,
+    water_min_c    REAL,
+    water_max_c    REAL,
+    wetsuit_required_below_c REAL,
+    wetsuit_optional_below_c REAL,
+    briefing_at    TEXT,
+    inspection_at  TEXT,
+    start_at       TEXT,
+    notes          TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_event_id)
+);
+
+CREATE TABLE IF NOT EXISTS water_readings (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    taken_at       TEXT NOT NULL,
+    water_temp_c   REAL NOT NULL,
+    air_temp_c     REAL,
+    depth_cm       INTEGER,
+    position       TEXT,
+    taken_by       TEXT,
+    note           TEXT,
+    recorded_by    INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS medal_ceremonies (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -1146,6 +1192,8 @@ CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(comp
 CREATE INDEX IF NOT EXISTS idx_doping_competition ON doping_selections(competition_id);
 CREATE INDEX IF NOT EXISTS idx_dives_event ON dives(competition_event_id, round);
 CREATE INDEX IF NOT EXISTS idx_ceremonies_competition ON medal_ceremonies(competition_id);
+CREATE INDEX IF NOT EXISTS idx_ow_races ON open_water_races(competition_id);
+CREATE INDEX IF NOT EXISTS idx_water_readings ON water_readings(competition_id, taken_at);
 CREATE INDEX IF NOT EXISTS idx_ceremony_events ON ceremony_events(ceremony_id);
 CREATE INDEX IF NOT EXISTS idx_dives_competition ON dives(competition_id);
 CREATE INDEX IF NOT EXISTS idx_dives_delegation ON dives(delegation_id);
@@ -8842,6 +8890,360 @@ def set_dive_rules(competition_id, event_id):
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
 
 
+# ---- open water: the course, the water, and the safety record -----------------
+#
+#   "Jomtien Beach, Pattaya, Chonburi, Thailand.
+#    10 KM: 18th December 2025. Mixed Relays: 19th December 2025.
+#    The Course inspection will be held at 16:00.
+#    The time limit will be 30 minutes for 10km events.
+#    Each Member Federation may enter a maximum of 3 Swimmers per Event
+#    (3 males and 3 females) but the best records of, only, two swimmers of
+#    each NFs will be considered in final Result and Ranking."
+#                                   — SEA Games open water technical handbook
+#
+# Open water was on the programme as an event code and nothing else, and it is
+# not run like a pool race. There are no heats and no lanes: everybody starts
+# together, swims laps of a course marked by buoys, feeds from a pontoon, and
+# is judged across a finish rather than touching a pad. What the organising
+# committee has to be able to produce afterwards is the course it set, the
+# water it measured, and the safety cover it had on the water — and those were
+# on a clipboard on a beach.
+#
+# The water temperature is the one that stops a race. World Aquatics measures
+# it in the middle of the course at 40 cm, on the day, and sets the range a
+# race may be held in and the temperatures at which wetsuits become optional
+# and then compulsory. Those figures are the defaults here and are editable,
+# like every other regulation number in this portal.
+
+OPEN_WATER_MIN_C = 16.0
+OPEN_WATER_MAX_C = 31.0
+WETSUIT_REQUIRED_BELOW_C = 18.0
+WETSUIT_OPTIONAL_BELOW_C = 20.0
+WATER_READING_DEPTH_CM = 40
+
+OPEN_WATER_STARTS = {
+    "mass": "Mass start in the water",
+    "beach": "Beach start",
+    "pontoon": "From a pontoon",
+    "rolling": "Rolling start, by seeded groups",
+}
+
+
+def open_water_limits(race=None):
+    """The temperature rules for this race, or the World Aquatics defaults."""
+    def pick(key, fallback):
+        value = race[key] if race is not None and race[key] is not None else None
+        return float(value) if value is not None else fallback
+    return {
+        "min_c": pick("water_min_c", OPEN_WATER_MIN_C),
+        "max_c": pick("water_max_c", OPEN_WATER_MAX_C),
+        "wetsuit_required_below_c": pick("wetsuit_required_below_c", WETSUIT_REQUIRED_BELOW_C),
+        "wetsuit_optional_below_c": pick("wetsuit_optional_below_c", WETSUIT_OPTIONAL_BELOW_C),
+        "depth_cm": WATER_READING_DEPTH_CM,
+    }
+
+
+def water_verdict(temperature, limits):
+    """What one reading means for the race, in the referee's words."""
+    if temperature is None:
+        return {"can_race": None, "wetsuits": None, "verdict": "no reading yet"}
+    temperature = float(temperature)
+    if temperature < limits["min_c"]:
+        return {"can_race": False, "wetsuits": "required",
+                "verdict": f"{temperature:g} °C is below {limits['min_c']:g} °C — "
+                           "the race cannot be held"}
+    if temperature > limits["max_c"]:
+        return {"can_race": False, "wetsuits": "banned",
+                "verdict": f"{temperature:g} °C is above {limits['max_c']:g} °C — "
+                           "the race cannot be held"}
+    if temperature < limits["wetsuit_required_below_c"]:
+        return {"can_race": True, "wetsuits": "required",
+                "verdict": f"{temperature:g} °C — wetsuits are compulsory"}
+    if temperature < limits["wetsuit_optional_below_c"]:
+        return {"can_race": True, "wetsuits": "optional",
+                "verdict": f"{temperature:g} °C — wetsuits are a swimmer's own choice"}
+    return {"can_race": True, "wetsuits": "banned",
+            "verdict": f"{temperature:g} °C — no wetsuits"}
+
+
+def water_readings(conn, competition_id, event_id=None, limit=50):
+    """Every reading taken, newest first — the record, not just the last one."""
+    clauses, params = ["competition_id = ?"], [competition_id]
+    if event_id:
+        clauses.append("(competition_event_id = ? OR competition_event_id IS NULL)")
+        params.append(event_id)
+    rows = conn.execute(
+        f"""SELECT * FROM water_readings WHERE {' AND '.join(clauses)}
+            ORDER BY taken_at DESC, id DESC LIMIT ?""", (*params, limit)).fetchall()
+    return rows
+
+
+def safety_check(race, starters):
+    """Whether there is enough on the water for the number of swimmers in it."""
+    per_craft = race["swimmers_per_craft"]
+    craft = race["safety_craft"]
+    if not per_craft:
+        return {"required": None, "have": craft, "met": None, "starters": starters,
+                "note": "No safety-craft ratio set for this race."}
+    required = math.ceil(starters / per_craft) if starters else 0
+    if not starters:
+        return {"required": 0, "have": craft or 0, "starters": 0, "met": True,
+                "note": (f"One craft per {per_craft} swimmer(s); nobody is entered yet, "
+                         f"and {craft or 0} are on the water.")}
+    return {
+        "required": required, "have": craft or 0, "starters": starters,
+        "met": (craft or 0) >= required,
+        "note": (f"{starters} swimmer(s) at one craft per {per_craft} needs {required}; "
+                 f"{craft or 0} on the water."),
+    }
+
+
+def open_water_race(conn, competition_id, event):
+    """The race row for an event, created empty the first time it is asked for."""
+    row = conn.execute("SELECT * FROM open_water_races WHERE competition_event_id = ?",
+                       (event["id"],)).fetchone()
+    if row:
+        return row
+    conn.execute(
+        """INSERT INTO open_water_races (competition_id, competition_event_id, course_laps)
+           VALUES (?,?,NULL)""", (competition_id, event["id"]))
+    conn.commit()
+    return conn.execute("SELECT * FROM open_water_races WHERE competition_event_id = ?",
+                        (event["id"],)).fetchone()
+
+
+def open_water_classification(conn, competition_id, event, race):
+    """The official result, which is not simply the order across the line.
+
+    "The best records of, only, two swimmers of each NFs will be considered in
+    final Result and Ranking" — so a federation's third swimmer comes out of the
+    classification and everybody below moves up. And "the time limit will be 30
+    minutes for 10km events": whoever is still swimming that long after the
+    winner is stopped, and is not classified.
+    """
+    rows = conn.execute(
+        """SELECT * FROM competition_results
+           WHERE competition_id = ? AND competition_event_id = ? AND component IS NULL
+           ORDER BY place IS NULL, place, id""", (competition_id, event["id"])).fetchall()
+    finished = [r for r in rows if r["place"] and r["status"] in RANKED_STATUSES]
+    winner = finished[0]["result_seconds"] if finished and finished[0]["result_seconds"] else None
+    cutoff = None
+    if winner is not None and race["time_limit_minutes"]:
+        cutoff = winner + float(race["time_limit_minutes"]) * 60
+
+    cap = race["rank_per_team"]
+    classified, excluded, per_team = [], [], {}
+    for row in finished:
+        team = row["delegation_id"] or normalise_key(row["team_name"] or row["country"])
+        if cutoff is not None and row["result_seconds"] is not None and row["result_seconds"] > cutoff:
+            excluded.append({"athlete_name": row["athlete_name"], "team_name": row["team_name"],
+                             "across_the_line": row["place"], "result": row["result_time"],
+                             "reason": f"outside the time limit of "
+                                       f"{race['time_limit_minutes']:g} minutes"})
+            continue
+        if cap and team and per_team.get(team, 0) >= cap:
+            excluded.append({"athlete_name": row["athlete_name"], "team_name": row["team_name"],
+                             "across_the_line": row["place"], "result": row["result_time"],
+                             "reason": f"only the best {cap} of a federation are classified"})
+            continue
+        per_team[team] = per_team.get(team, 0) + 1
+        classified.append({"rank": len(classified) + 1, "across_the_line": row["place"],
+                           "athlete_name": row["athlete_name"], "team_name": row["team_name"],
+                           "country": row["country"], "result": row["result_time"],
+                           "result_seconds": row["result_seconds"],
+                           "medal": row["medal"], "delegation_id": row["delegation_id"]})
+    return {
+        "classified": classified, "excluded": excluded,
+        "starters": len([r for r in rows if r["status"] != "DNS"]),
+        "finishers": len(finished),
+        "time_limit_minutes": race["time_limit_minutes"],
+        "cutoff_seconds": cutoff,
+        "cutoff": seconds_to_swim_time(cutoff) if cutoff is not None else None,
+        "rank_per_team": cap,
+    }
+
+
+def open_water_to_json(conn, competition_id, event, race):
+    """Everything the referee and the safety officer read off one race."""
+    limits = open_water_limits(race)
+    readings = water_readings(conn, competition_id, event["id"])
+    latest = readings[0] if readings else None
+    verdict = water_verdict(latest["water_temp_c"] if latest else None, limits)
+    entries = conn.execute(
+        """SELECT COUNT(*) AS n FROM athlete_entries
+           WHERE competition_event_id = ? AND status != 'withdrawn'""", (event["id"],)).fetchone()["n"]
+    safety = safety_check(race, entries)
+    laps, lap_m = race["course_laps"], race["lap_distance_m"]
+    course_m = (laps or 0) * (lap_m or 0) or None
+    problems = []
+    if not laps or not lap_m:
+        problems.append("the course is not described yet")
+    elif event["distance"] and abs(course_m - event["distance"]) > max(50, event["distance"] * 0.02):
+        problems.append(f"{laps} laps of {lap_m} m is {course_m} m, and the event is "
+                        f"{event['distance']} m")
+    if not readings:
+        problems.append("the water temperature has not been taken")
+    elif verdict["can_race"] is False:
+        problems.append(verdict["verdict"])
+    if safety["met"] is False:
+        problems.append(safety["note"])
+    if safety["met"] is None:
+        problems.append("no safety-craft ratio is set")
+    return {
+        "event_id": event["id"], "event_name": event["name"], "event_code": event["code"],
+        "distance": event["distance"],
+        "venue": race["venue"], "course_laps": laps, "lap_distance_m": lap_m,
+        "course_distance_m": course_m, "turn_buoys": race["turn_buoys"],
+        "start_type": race["start_type"],
+        "start_label": OPEN_WATER_STARTS.get(race["start_type"] or "", race["start_type"]),
+        "time_limit_minutes": race["time_limit_minutes"], "rank_per_team": race["rank_per_team"],
+        "feed_from_lap": race["feed_from_lap"], "feeding_stations": race["feeding_stations"],
+        "feeders_per_swimmer": race["feeders_per_swimmer"],
+        "safety_craft": race["safety_craft"], "swimmers_per_craft": race["swimmers_per_craft"],
+        "lifeguards": race["lifeguards"], "medical_craft": race["medical_craft"],
+        "safety": safety, "limits": limits,
+        "briefing_at": race["briefing_at"], "inspection_at": race["inspection_at"],
+        "start_at": race["start_at"], "notes": race["notes"],
+        "entries": entries,
+        "water": {
+            "latest": ({"taken_at": latest["taken_at"], "water_temp_c": latest["water_temp_c"],
+                        "air_temp_c": latest["air_temp_c"], "depth_cm": latest["depth_cm"],
+                        "position": latest["position"], "taken_by": latest["taken_by"],
+                        "note": latest["note"]} if latest else None),
+            "verdict": verdict,
+            "readings": [{"id": r["id"], "taken_at": r["taken_at"],
+                          "water_temp_c": r["water_temp_c"], "air_temp_c": r["air_temp_c"],
+                          "depth_cm": r["depth_cm"], "position": r["position"],
+                          "taken_by": r["taken_by"], "note": r["note"],
+                          "verdict": water_verdict(r["water_temp_c"], limits)["verdict"]}
+                         for r in readings],
+        },
+        "classification": open_water_classification(conn, competition_id, event, race),
+        "problems": problems, "ready": not problems,
+        "starts": [{"code": k, "label": v} for k, v in OPEN_WATER_STARTS.items()],
+    }
+
+
+def load_open_water_event(conn, competition_id, event_id):
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["discipline"] != "open_water":
+        raise ApiError(f"{event['name']} is not an open water event")
+    return event
+
+
+@app.get("/api/competitions/<int:competition_id>/open-water")
+@require_auth
+def list_open_water(competition_id):
+    """Every open water race on the programme, with its course and its water."""
+    conn = db()
+    load_competition(conn, competition_id)
+    events = conn.execute(
+        """SELECT * FROM competition_events WHERE competition_id = ? AND discipline = 'open_water'
+           ORDER BY sort_order, id""", (competition_id,)).fetchall()
+    items = [open_water_to_json(conn, competition_id, event,
+                                open_water_race(conn, competition_id, event)) for event in events]
+    return jsonify({"items": items, "starts": [{"code": k, "label": v}
+                                               for k, v in OPEN_WATER_STARTS.items()],
+                    "defaults": open_water_limits(None),
+                    "ready": sum(1 for i in items if i["ready"])})
+
+
+@app.put("/api/competitions/<int:competition_id>/open-water/<int:event_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_open_water(competition_id, event_id):
+    """The course, the limits, the feeding and the safety cover."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    event = load_open_water_event(conn, competition_id, event_id)
+    race = open_water_race(conn, competition_id, event)
+    fields = {}
+    for key in ("course_laps", "lap_distance_m", "turn_buoys", "rank_per_team", "feed_from_lap",
+                "feeding_stations", "feeders_per_swimmer", "safety_craft", "swimmers_per_craft",
+                "lifeguards", "medical_craft"):
+        if key in data:
+            value = data.get(key)
+            fields[key] = None if str(value or "").strip() in ("", "None") else int(value)
+            if fields[key] is not None and fields[key] < 0:
+                raise ApiError(f"{humanise(key)} cannot be negative")
+    for key in ("time_limit_minutes", "water_min_c", "water_max_c",
+                "wetsuit_required_below_c", "wetsuit_optional_below_c"):
+        if key in data:
+            value = data.get(key)
+            fields[key] = None if str(value or "").strip() in ("", "None") else round(float(value), 2)
+    for key, length in (("venue", 200), ("briefing_at", 32), ("inspection_at", 32),
+                        ("start_at", 32), ("notes", 1000)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), max_length=length) or None
+    if "start_type" in data:
+        start = str(data.get("start_type") or "").strip().lower()
+        if start not in OPEN_WATER_STARTS:
+            raise ApiError(f"A start is one of: {', '.join(OPEN_WATER_STARTS)}")
+        fields["start_type"] = start
+    if fields.get("rank_per_team") == 0:
+        raise ApiError("If a federation's swimmers are capped in the ranking, the cap is at least 1")
+    low = fields.get("water_min_c", race["water_min_c"])
+    high = fields.get("water_max_c", race["water_max_c"])
+    if low is not None and high is not None and low >= high:
+        raise ApiError("The lowest temperature a race may be held in has to be below the highest")
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE open_water_races SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                 (*fields.values(), race["id"]))
+    audit(conn, "open_water.course", "competition", competition_id,
+          f"{event['name']}: {', '.join(fields)}")
+    conn.commit()
+    race = conn.execute("SELECT * FROM open_water_races WHERE id = ?", (race["id"],)).fetchone()
+    return jsonify(open_water_to_json(conn, competition_id, event, race))
+
+
+@app.post("/api/competitions/<int:competition_id>/open-water/<int:event_id>/water")
+@require_auth
+@require_role(*STAFF_ROLES)
+def record_water_reading(competition_id, event_id):
+    """Log a temperature reading. Readings are kept, never replaced.
+
+    The reading that stopped or allowed a race is part of the record of the
+    race, so a later one does not overwrite an earlier one.
+    """
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    event = load_open_water_event(conn, competition_id, event_id)
+    race = open_water_race(conn, competition_id, event)
+    if data.get("water_temp_c") in (None, ""):
+        raise ApiError("A reading needs a water temperature")
+    water = round(float(data["water_temp_c"]), 1)
+    if not -5 <= water <= 45:
+        raise ApiError("That is not a sea temperature — check the thermometer")
+    air = data.get("air_temp_c")
+    air = round(float(air), 1) if str(air or "").strip() not in ("", "None") else None
+    depth = data.get("depth_cm")
+    depth = int(depth) if str(depth or "").strip() not in ("", "None") else WATER_READING_DEPTH_CM
+    taken_at = (clean_text(data.get("taken_at"), max_length=32)
+                or utc_now().strftime("%Y-%m-%dT%H:%M"))
+    cursor = conn.execute(
+        """INSERT INTO water_readings (competition_id, competition_event_id, taken_at,
+               water_temp_c, air_temp_c, depth_cm, position, taken_by, note, recorded_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, event_id, taken_at, water, air, depth,
+         clean_text(data.get("position"), max_length=120) or "middle of the course",
+         clean_text(data.get("taken_by"), max_length=120) or None,
+         clean_text(data.get("note"), max_length=300) or None, g.current_user["sub"]))
+    limits = open_water_limits(race)
+    verdict = water_verdict(water, limits)
+    audit(conn, "open_water.water", "competition", competition_id,
+          f"{event['name']}: {water:g} °C — {verdict['verdict']}")
+    conn.commit()
+    race = conn.execute("SELECT * FROM open_water_races WHERE id = ?", (race["id"],)).fetchone()
+    return jsonify({"reading_id": cursor.lastrowid, "verdict": verdict,
+                    "race": open_water_to_json(conn, competition_id, event, race)}), 201
+
+
 # ---- medal ceremonies ---------------------------------------------------------
 #
 #   "14.00 Men's 1M Springboard / 16.00 Medal Ceremony"
@@ -9091,7 +9493,7 @@ def update_ceremony(ceremony_id):
         # Marking one held is the protocol team saying it happened, so it stamps
         # the time rather than asking anyone to type it.
         fields["status"] = status
-        fields["held_at"] = utc_now().isoformat(timespec="seconds") if status == "held" else None
+        fields["held_at"] = utc_now().strftime("%Y-%m-%dT%H:%M:%S") if status == "held" else None
     if fields:
         conn.execute(f"UPDATE medal_ceremonies SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
                      (*fields.values(), ceremony_id))
@@ -9201,6 +9603,16 @@ MEETING_KINDS = {
     },
     "jury": {"label": "Jury of Appeal", "about": "Convened to hear an appeal."},
     "draw": {"label": "Drawing ceremony", "about": "Where the draw is made for the team sports."},
+    "course_inspection": {
+        "label": "Course inspection",
+        "about": "Open water: the teams walk or swim the course before the race. \"The Course "
+                 "inspection will be held at 16:00.\"",
+    },
+    "pre_race": {
+        "label": "Pre-race briefing",
+        "about": "Open water: the start, the turns, the feeding and the safety cover, gone "
+                 "through with the swimmers and their coaches.",
+    },
     "other": {"label": "Other meeting", "about": "Anything else that has to be minuted."},
 }
 
@@ -14207,6 +14619,19 @@ def normalise_swim_time(value):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{(hundredths or '0').ljust(2, '0')[:2]}"
 
 
+def seconds_to_swim_time(seconds):
+    """The other direction: 6742.5 -> 01:52:22.50, stored Lenex style."""
+    if seconds is None:
+        return None
+    # Round to hundredths first and decompose after, so 59.999 becomes 1:00.00
+    # rather than 0:60.00.
+    total = round(max(0.0, float(seconds)) * 100)
+    hundredths, total = total % 100, total // 100
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{hundredths:02d}"
+
+
 def short_time(value, blank="NT"):
     """00:00:59.29 -> 59.29, 00:01:52.40 -> 1:52.40.
 
@@ -15282,6 +15707,13 @@ CERTIFICATE_KINDS = {
         "about": "Every new record holder. \"Certificate of Recognition will be awarded to all new "
                  "record holders.\"",
     },
+    "diploma": {
+        "label": "Diploma (first eight)",
+        "heading": "Diploma",
+        "line": "finished",
+        "about": "The first eight in each event, not only the medallists. \"Diplomas will be "
+                 "presented to the first eight swimmers in ALL individual events.\"",
+    },
     "official": {
         "label": "Certificate of appreciation (officials)",
         "heading": "Certificate of Appreciation",
@@ -15350,6 +15782,25 @@ def certificate_rows(conn, competition_id, kind, delegation_id=None):
         return [{"name": r["athlete_name"] or r["team_name"],
                  "team": r["team"] or r["team_name"], "noc_code": r["noc_code"],
                  "detail": f"{MEDAL_LABELS.get(r['medal'] or '', '')} — {r['event_name']}"
+                           + (f", {short_time(r['result_time'], '')}" if r["result_time"] else ""),
+                 "ordinal": ordinal(r["place"])} for r in rows]
+
+    if kind == "diploma":
+        # "Diplomas will be presented to the first eight swimmers in ALL
+        # individual events" — so the eight who finished, not the three who
+        # were decorated.
+        rows = conn.execute(
+            f"""SELECT r.athlete_name, r.team_name, r.event_name, r.place, r.result_time,
+                       r.score, d.name AS team, d.noc_code
+                FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
+                JOIN competition_events e ON e.id = r.competition_event_id
+                WHERE r.competition_id = ?{team_clause.replace('d.id', 'r.delegation_id')}
+                  AND r.place IS NOT NULL AND r.place <= 8 AND r.component IS NULL
+                  AND e.relay_count = 1
+                ORDER BY r.event_name, r.place""", params).fetchall()
+        return [{"name": r["athlete_name"] or r["team_name"],
+                 "team": r["team"] or r["team_name"], "noc_code": r["noc_code"],
+                 "detail": r["event_name"]
                            + (f", {short_time(r['result_time'], '')}" if r["result_time"] else ""),
                  "ordinal": ordinal(r["place"])} for r in rows]
 
@@ -15449,7 +15900,7 @@ def certificate_pdf_bytes(rows, kind, competition, background=None, signatories=
             team = row["team"] + (f" ({row['noc_code']})" if row.get("noc_code") else "")
             stream.append(centred(team, 11, y, "F1", 0.4))
         y -= 34
-        if kind == "placing" and row.get("ordinal"):
+        if kind in ("placing", "diploma") and row.get("ordinal"):
             stream.append(centred(f"{spec['line']} {row['ordinal']}", 12, y, "F1", 0.25))
         else:
             stream.append(centred(spec["line"], 12, y, "F1", 0.25))
@@ -17502,6 +17953,9 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "open_water": {"label": "Open water", "scope": "all",
+                   "about": "The course, every water-temperature reading with what it meant, the "
+                            "safety cover on the water, and the official classification."},
     "ceremonies": {"label": "Medal ceremonies", "scope": "all",
                    "about": "The running order the protocol team holds: who stands where, who "
                             "presents, and which ceremonies are not ready yet."},
@@ -17590,7 +18044,8 @@ def competition_report(competition_id, kind):
                "financial": _financial_report, "accommodation": _accommodation_report,
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
                "timetable": _timetable_report, "doping": _doping_report,
-               "dives": _dives_report, "ceremonies": _ceremony_report}[kind]
+               "dives": _dives_report, "ceremonies": _ceremony_report,
+               "open_water": _open_water_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -17665,6 +18120,52 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _open_water_report(conn, competition, _delegation_ids):
+    """What the organising committee has to be able to produce after a sea race."""
+    events = conn.execute(
+        """SELECT * FROM competition_events WHERE competition_id = ? AND discipline = 'open_water'
+           ORDER BY sort_order, id""", (competition["id"],)).fetchall()
+    headers = ["Race", "Venue", "Course", "Start", "Time limit", "Classified per federation",
+               "Entries", "Safety craft", "Required", "Cover", "Water", "Verdict"]
+    table, water, ranking = [], [], []
+    for event in events:
+        race = open_water_race(conn, competition["id"], event)
+        item = open_water_to_json(conn, competition["id"], event, race)
+        latest = item["water"]["latest"]
+        table.append([
+            item["event_name"], item["venue"] or "",
+            (f"{item['course_laps']} × {item['lap_distance_m']} m = {item['course_distance_m']} m"
+             if item["course_distance_m"] else "not described"),
+            item["start_label"] or "",
+            f"{item['time_limit_minutes']:g} min" if item["time_limit_minutes"] else "",
+            item["rank_per_team"] or "all", item["entries"],
+            item["safety"]["have"] if item["safety"]["have"] is not None else "",
+            item["safety"]["required"] if item["safety"]["required"] is not None else "",
+            "yes" if item["safety"]["met"] else ("no" if item["safety"]["met"] is False else "—"),
+            f"{latest['water_temp_c']:g} °C" if latest else "no reading",
+            item["water"]["verdict"]["verdict"]])
+        for reading in item["water"]["readings"]:
+            water.append([item["event_name"], reading["taken_at"].replace("T", " "),
+                          f"{reading['water_temp_c']:g}",
+                          f"{reading['air_temp_c']:g}" if reading["air_temp_c"] is not None else "",
+                          reading["depth_cm"] or "", reading["position"] or "",
+                          reading["taken_by"] or "", reading["verdict"], reading["note"] or ""])
+        for spot in item["classification"]["classified"]:
+            ranking.append([item["event_name"], spot["rank"], spot["across_the_line"],
+                            spot["athlete_name"] or "", spot["team_name"] or "",
+                            short_time(spot["result"], ""), "classified"])
+        for out in item["classification"]["excluded"]:
+            ranking.append([item["event_name"], "", out["across_the_line"],
+                            out["athlete_name"] or "", out["team_name"] or "",
+                            short_time(out["result"], ""), out["reason"]])
+    sheets = [("Races", headers, table),
+              ("Water readings", ["Race", "Taken at", "Water °C", "Air °C", "Depth cm", "Where",
+                                  "Taken by", "What it meant", "Note"], water),
+              ("Classification", ["Race", "Rank", "Across the line", "Swimmer", "Federation",
+                                  "Time", "Standing"], ranking)]
+    return "Open water", headers, table, sheets
 
 
 def _ceremony_report(conn, competition, _delegation_ids):
@@ -21557,6 +22058,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="teams">Teams</button>
       <button data-pane="timetable">Timetable</button>
       <button data-pane="tournament">Tournament</button>
+      <button data-pane="openwater" id="tab-openwater" style="display:none;">Open water</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -21943,6 +22445,19 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         </div>
         <div id="to-board-error" class="field-error" style="display:none"></div>
         <div id="to-board-ok" class="field-ok" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="pane-openwater" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Open water</h2>
+          <span class="muted" id="ow-note">The course, the water and the cover</span></div>
+        <p class="muted" style="margin-top:-6px;">A sea race is not a pool race: everybody starts
+          together, swims laps marked by buoys, feeds from a pontoon and is judged across a finish.
+          What has to be producible afterwards is the course that was set, the water that was
+          measured, and the safety cover that was on the water.</p>
+        <div id="ow-races">Loading&hellip;</div>
+        <div id="ow-error" class="field-error" style="display:none"></div>
       </div>
     </div>
 
@@ -22740,6 +23255,141 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     /* ---------- meetings ---------- */
     let meetings = null;
 
+    /* ---------- open water ---------- */
+    async function loadOpenWater() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/open-water`);
+        $("tab-openwater").style.display = data.items.length ? "" : "none";
+        $("ow-note").textContent = data.items.length
+          ? `${data.items.length} race(s) · ${data.ready} ready to start`
+          : "The course, the water and the cover";
+        const lim = data.defaults;
+        $("ow-races").innerHTML = data.items.length === 0
+          ? `<p class="muted">No open water events on this programme.</p>`
+          // A programme carries every distance; an organising committee runs one
+          // or two of them. So a race nobody has touched stays folded away.
+          : data.items.map((r) => `<details class="card section-title" style="margin-bottom:14px;"
+              ${r.course_laps || r.water.readings.length ? "open" : ""}>
+              <summary class="card-head" style="cursor:pointer;">
+                <h3 style="margin:0;display:inline;">${esc(r.event_name)}</h3>
+                <span class="${r.ready ? "field-ok" : "muted"}">${r.ready
+                  ? "ready to start" : esc(r.problems.join("; "))}</span></summary>
+              <div class="grid-3" style="margin-top:10px;">
+                <div><label>Venue</label><input data-ow="venue" data-race="${r.event_id}"
+                  type="text" value="${esc(r.venue || "")}" /></div>
+                <div><label>Laps</label><input data-ow="course_laps" data-race="${r.event_id}"
+                  type="number" min="1" value="${r.course_laps === null ? "" : r.course_laps}" /></div>
+                <div><label>Metres a lap</label><input data-ow="lap_distance_m" data-race="${r.event_id}"
+                  type="number" min="1" value="${r.lap_distance_m === null ? "" : r.lap_distance_m}" /></div>
+                <div><label>Turn buoys</label><input data-ow="turn_buoys" data-race="${r.event_id}"
+                  type="number" min="0" value="${r.turn_buoys === null ? "" : r.turn_buoys}" /></div>
+                <div><label>Start</label><select data-ow="start_type" data-race="${r.event_id}">
+                  ${data.starts.map((st) => `<option value="${st.code}">${esc(st.label)}</option>`).join("")}
+                </select></div>
+                <div><label>Time limit (minutes after the winner)</label>
+                  <input data-ow="time_limit_minutes" data-race="${r.event_id}" type="number"
+                    step="1" min="0" value="${r.time_limit_minutes === null ? "" : r.time_limit_minutes}" /></div>
+                <div><label>Classified per federation</label>
+                  <input data-ow="rank_per_team" data-race="${r.event_id}" type="number" min="1"
+                    placeholder="all" value="${r.rank_per_team === null ? "" : r.rank_per_team}" /></div>
+                <div><label>Feeding from lap</label><input data-ow="feed_from_lap"
+                  data-race="${r.event_id}" type="number" min="1"
+                  value="${r.feed_from_lap === null ? "" : r.feed_from_lap}" /></div>
+                <div><label>Feeding stations</label><input data-ow="feeding_stations"
+                  data-race="${r.event_id}" type="number" min="0"
+                  value="${r.feeding_stations === null ? "" : r.feeding_stations}" /></div>
+                <div><label>Safety craft on the water</label><input data-ow="safety_craft"
+                  data-race="${r.event_id}" type="number" min="0"
+                  value="${r.safety_craft === null ? "" : r.safety_craft}" /></div>
+                <div><label>Swimmers per craft</label><input data-ow="swimmers_per_craft"
+                  data-race="${r.event_id}" type="number" min="1"
+                  value="${r.swimmers_per_craft === null ? "" : r.swimmers_per_craft}" /></div>
+                <div style="display:flex;align-items:flex-end;">
+                  <button class="small primary" data-ow-save="${r.event_id}">Save the course</button></div>
+              </div>
+              <div class="muted" style="font-size:12.5px;margin:8px 0;">
+                ${r.course_distance_m ? `${r.course_laps} × ${r.lap_distance_m} m =
+                  <strong>${r.course_distance_m} m</strong>` : "course not described"}
+                · ${esc(r.safety.note || "")}</div>
+
+              <h4 style="margin:14px 0 6px;">Water</h4>
+              <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+                Measured in the middle of the course at ${lim.depth_cm} cm. A race may be held
+                between ${lim.min_c}&nbsp;°C and ${lim.max_c}&nbsp;°C; wetsuits are compulsory
+                below ${lim.wetsuit_required_below_c}&nbsp;°C and a swimmer's own choice below
+                ${lim.wetsuit_optional_below_c}&nbsp;°C.</div>
+              <div class="grid-3">
+                <div><label>Water °C</label><input data-water="water_temp_c" data-race="${r.event_id}"
+                  type="number" step="0.1" /></div>
+                <div><label>Air °C</label><input data-water="air_temp_c" data-race="${r.event_id}"
+                  type="number" step="0.1" /></div>
+                <div><label>Taken by</label><input data-water="taken_by" data-race="${r.event_id}"
+                  type="text" placeholder="Referee" /></div>
+                <div style="display:flex;align-items:flex-end;">
+                  <button class="small" data-water-save="${r.event_id}">Log the reading</button></div>
+              </div>
+              <div class="${r.water.verdict.can_race === false ? "field-error" : "muted"}"
+                style="font-size:12.5px;margin:6px 0;">${esc(r.water.verdict.verdict)}</div>
+              ${r.water.readings.length ? `<table class="data"><thead><tr><th>Taken at</th>
+                <th class="num">Water</th><th class="num">Air</th><th>Where</th><th>By</th>
+                <th>What it meant</th></tr></thead><tbody>
+                ${r.water.readings.map((w) => `<tr>
+                  <td class="muted nowrap">${esc(String(w.taken_at).replace("T", " "))}</td>
+                  <td class="num">${w.water_temp_c}&nbsp;°C</td>
+                  <td class="num muted">${w.air_temp_c === null ? "—" : w.air_temp_c + " °C"}</td>
+                  <td class="muted">${esc(w.position || "")} ${w.depth_cm ? w.depth_cm + " cm" : ""}</td>
+                  <td class="muted">${esc(w.taken_by || "")}</td>
+                  <td class="muted">${esc(w.verdict)}</td></tr>`).join("")}</tbody></table>` : ""}
+
+              ${r.classification.classified.length || r.classification.excluded.length ? `
+                <h4 style="margin:14px 0 6px;">Classification</h4>
+                <div class="muted" style="font-size:12.5px;margin-bottom:6px;">
+                  ${r.classification.finishers} finisher(s)${r.classification.cutoff
+                    ? ` · anybody past ${esc(shortTime(r.classification.cutoff))} is outside the
+                       time limit` : ""}</div>
+                <table class="data"><thead><tr><th style="width:70px;">Rank</th>
+                  <th style="width:110px;">Across the line</th><th>Swimmer</th>
+                  <th>Federation</th><th class="num">Time</th><th>Standing</th></tr></thead>
+                  <tbody>${r.classification.classified.map((c) => `<tr>
+                    <td><strong>${c.rank}</strong></td><td class="muted">${c.across_the_line}</td>
+                    <td>${esc(c.athlete_name || "")}</td><td class="muted">${esc(c.team_name || "")}</td>
+                    <td class="num">${esc(shortTime(c.result))}</td>
+                    <td class="muted">classified</td></tr>`).join("")}
+                  ${r.classification.excluded.map((c) => `<tr>
+                    <td class="muted">—</td><td class="muted">${c.across_the_line}</td>
+                    <td class="muted">${esc(c.athlete_name || "")}</td>
+                    <td class="muted">${esc(c.team_name || "")}</td>
+                    <td class="num muted">${esc(shortTime(c.result))}</td>
+                    <td class="muted">${esc(c.reason)}</td></tr>`).join("")}</tbody></table>` : ""}
+            </details>`).join("");
+        data.items.forEach((r) => {
+          const sel = document.querySelector(`[data-ow="start_type"][data-race="${r.event_id}"]`);
+          if (sel) sel.value = r.start_type || "mass";
+        });
+        $("ow-races").querySelectorAll("[data-ow-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("ow-error", async () => {
+            const id = b.dataset.owSave, payload = {};
+            document.querySelectorAll(`[data-ow][data-race="${id}"]`).forEach((el) => {
+              payload[el.dataset.ow] = el.value === "" ? null : el.value;
+            });
+            await api(`/api/competitions/${competitionId}/open-water/${id}`,
+              { method: "PUT", body: JSON.stringify(payload) });
+            await loadOpenWater();
+          })));
+        $("ow-races").querySelectorAll("[data-water-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("ow-error", async () => {
+            const id = b.dataset.waterSave, payload = {};
+            document.querySelectorAll(`[data-water][data-race="${id}"]`).forEach((el) => {
+              if (el.value !== "") payload[el.dataset.water] = el.value;
+            });
+            const saved = await api(`/api/competitions/${competitionId}/open-water/${id}/water`,
+              { method: "POST", body: JSON.stringify(payload) });
+            await loadOpenWater();
+            if (saved.verdict.can_race === false) showError("ow-error", saved.verdict.verdict);
+          })));
+      } catch (e) { showError("ow-error", e.message); }
+    }
+
     /* ---------- medal ceremonies ---------- */
     async function loadCeremonies() {
       try {
@@ -23355,8 +24005,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "tournament", "startlists", "withdrawals", "reports"]
+         "timetable", "tournament", "openwater", "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies();
@@ -23826,6 +24477,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("matrix-discipline").value = defaultDiscipline();
       labelDisciplines();
       await loadMatrix();
+      // Open water gets a tab only when the programme has some; the load is
+      // what decides, so it runs once here rather than on the first click.
+      await loadOpenWater();
     })();
   </script>
 </body></html>'''
@@ -28523,8 +29177,18 @@ def run_selftest():
         status, offered = call("GET", f"/api/competitions/{comp_id}/certificates", staff_token)
         kinds = {k["kind"]: k for k in offered["kinds"]}
         check("the organisers are told who qualifies before anything is printed",
-              status == 200 and set(kinds) == {"participation", "placing", "record", "official"}
+              status == 200
+              and set(kinds) >= {"participation", "placing", "record", "official", "diploma"}
+              and all(k["label"] and k["about"] for k in offered["kinds"])
               and kinds["participation"]["count"] > 0, {k: v["count"] for k, v in kinds.items()})
+        check("a diploma goes to the first eight of an individual event, not the first three",
+              kinds["diploma"]["count"] > kinds["placing"]["count"] / 3,
+              {"diplomas": kinds["diploma"]["count"], "placings": kinds["placing"]["count"]})
+        response = client.get(f"/api/competitions/{comp_id}/certificates/diploma.pdf",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("and it prints with the placing on it",
+              response.status_code == 200 and response.data[:4] == b"%PDF"
+              and b"Diploma" in response.data, response.status_code)
         check("and that no design is on file yet", offered["artwork"] is None, offered["artwork"])
 
         response = client.get(f"/api/competitions/{comp_id}/certificates/participation.pdf",
@@ -29577,6 +30241,168 @@ def run_selftest():
         check("and so does the race card, so the referee has them at the blocks",
               card["heats"][0]["lanes"][0]["squad_names"] == lane["squad_names"],
               card["heats"][0]["lanes"][0]["squad_names"])
+
+        # --- open water: the course, the water and the safety record ----------------------
+        # "Jomtien Beach, Pattaya. The time limit will be 30 minutes for 10km
+        # events. Each Member Federation may enter a maximum of 3 Swimmers per
+        # Event but the best records of, only, two swimmers of each NFs will be
+        # considered in final Result and Ranking."
+        status, ow_added = call("POST", f"/api/competitions/{comp_id}/programme", admin_token,
+                                {"disciplines": ["open_water"], "entry_fee": 0})
+        check("open water copies onto the programme on its own",
+              status == 201 and ow_added["added"] == len(STANDARD_PROGRAMME["open_water"]),
+              ow_added.get("added"))
+        status, events_now = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        codes = {e["code"]: e for e in events_now["items"]}
+        ow_event = codes["OW-10000-M"]["id"]
+
+        status, races = call("GET", f"/api/competitions/{comp_id}/open-water", staff_token)
+        race = [r for r in races["items"] if r["event_id"] == ow_event][0]
+        check("a race with no course and no reading is not ready, and says why",
+              status == 200 and race["ready"] is False
+              and "course is not described" in race["problems"][0]
+              and any("temperature has not been taken" in p for p in race["problems"]),
+              race["problems"])
+        check("and the World Aquatics temperature rules are the defaults",
+              races["defaults"]["min_c"] == 16 and races["defaults"]["max_c"] == 31
+              and races["defaults"]["depth_cm"] == 40, races["defaults"])
+
+        status, wrong_course = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                                    staff_token, {"course_laps": 4, "lap_distance_m": 1000})
+        check("a course that does not add up to the event distance is flagged, not refused",
+              any("4000 m, and the event is 10000 m" in p for p in wrong_course["problems"]),
+              wrong_course["problems"])
+        status, course = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                              staff_token,
+                              {"venue": "Jomtien Beach, Pattaya", "course_laps": 5,
+                               "lap_distance_m": 2000, "turn_buoys": 4, "start_type": "beach",
+                               "time_limit_minutes": 30, "rank_per_team": 2,
+                               "feed_from_lap": 2, "feeding_stations": 1,
+                               "swimmers_per_craft": 2, "safety_craft": 1,
+                               "inspection_at": "2026-07-01T16:00"})
+        check("the course, the feeding and the limits are set on the race",
+              course["course_distance_m"] == 10000 and course["start_label"] == "Beach start"
+              and course["time_limit_minutes"] == 30 and course["rank_per_team"] == 2,
+              {"m": course["course_distance_m"], "start": course["start_label"]})
+        status, bad_start = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                                 staff_token, {"start_type": "gunshot"})
+        check("a kind of start the rules do not have is refused",
+              status == 400 and "A start is one of" in bad_start.get("error", ""), bad_start)
+        status, bad_range = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                                 staff_token, {"water_min_c": 32, "water_max_c": 30})
+        check("and a temperature range the wrong way round is refused", status == 400, bad_range)
+
+        status, cold = call("POST", f"/api/competitions/{comp_id}/open-water/{ow_event}/water",
+                            staff_token, {"water_temp_c": 15.4, "air_temp_c": 19,
+                                          "taken_by": "Referee", "taken_at": "2026-07-01T08:00"})
+        check("water below the minimum stops the race, and says so in the referee's words",
+              status == 201 and cold["verdict"]["can_race"] is False
+              and "cannot be held" in cold["verdict"]["verdict"], cold["verdict"])
+        status, chilly = call("POST", f"/api/competitions/{comp_id}/open-water/{ow_event}/water",
+                              staff_token, {"water_temp_c": 17.2, "taken_at": "2026-07-01T09:00"})
+        check("between the minimum and 18 the race is on and wetsuits are compulsory",
+              chilly["verdict"]["can_race"] and chilly["verdict"]["wetsuits"] == "required",
+              chilly["verdict"])
+        status, choice = call("POST", f"/api/competitions/{comp_id}/open-water/{ow_event}/water",
+                              staff_token, {"water_temp_c": 19.0, "taken_at": "2026-07-01T09:30"})
+        check("between 18 and 20 a wetsuit is the swimmer's own choice",
+              choice["verdict"]["wetsuits"] == "optional", choice["verdict"])
+        status, warm = call("POST", f"/api/competitions/{comp_id}/open-water/{ow_event}/water",
+                            staff_token, {"water_temp_c": 28.5, "air_temp_c": 33,
+                                          "taken_at": "2026-07-01T10:00", "taken_by": "Referee"})
+        check("and a normal sea is raced without one",
+              warm["verdict"]["can_race"] and warm["verdict"]["wetsuits"] == "banned",
+              warm["verdict"])
+        check("a reading defaults to the depth the rules measure at",
+              warm["race"]["water"]["latest"]["depth_cm"] == 40
+              and warm["race"]["water"]["latest"]["position"] == "middle of the course",
+              warm["race"]["water"]["latest"])
+        check("and every reading is kept, because the one that stopped a race is the record",
+              len(warm["race"]["water"]["readings"]) == 4,
+              [(r["taken_at"], r["water_temp_c"]) for r in warm["race"]["water"]["readings"]])
+        status, silly = call("POST", f"/api/competitions/{comp_id}/open-water/{ow_event}/water",
+                             staff_token, {"water_temp_c": 96})
+        check("96 degrees is a thermometer problem, not a sea",
+              status == 400 and "check the thermometer" in silly.get("error", ""), silly)
+
+        # Six swimmers, three from each of two federations, so the cap on the
+        # classification has something to bite on.
+        ow_people = []
+        for index in range(4):
+            status, person = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                  {"designation_code": "AT", "full_name": f"Marathon {index}"})
+            who = [p for p in person["roster"] if p["full_name"] == f"Marathon {index}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 {"gender": "M", "date_of_birth": "2005-02-02", "nationality": "Singapore"})
+            call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                 {"participant_id": who["id"], "competition_event_id": ow_event})
+            ow_people.append(who)
+        status, with_entries = call("GET", f"/api/competitions/{comp_id}/open-water", staff_token)
+        race = [r for r in with_entries["items"] if r["event_id"] == ow_event][0]
+        check("one safety craft for four swimmers at one per two is not enough cover",
+              race["safety"]["met"] is False and race["safety"]["required"] == 2,
+              race["safety"])
+        status, covered = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                               staff_token, {"safety_craft": 2, "lifeguards": 6, "medical_craft": 1})
+        check("and with the boats on the water the race is ready to start",
+              covered["safety"]["met"] and covered["ready"], covered["problems"])
+        check("everything set on a race reads back on it, so the form refills",
+              covered["safety_craft"] == 2 and covered["lifeguards"] == 6
+              and covered["medical_craft"] == 1 and covered["swimmers_per_craft"] == 2
+              and covered["venue"] == "Jomtien Beach, Pattaya" and covered["turn_buoys"] == 4
+              and covered["feed_from_lap"] == 2,
+              {k: covered.get(k) for k in ("safety_craft", "lifeguards", "medical_craft",
+                                           "swimmers_per_craft", "venue", "turn_buoys")})
+
+        ow_results = ("Event code,Athlete,Team,Time\r\n"
+                      + "\r\n".join(
+                          f"OW-10000-M,{name},{team},{mark}" for name, team, mark in (
+                              ("Marathon 0", "Singapore Aquatics", "1:52:10.00"),
+                              ("Marathon 1", "Singapore Aquatics", "1:52:40.00"),
+                              ("Marathon 2", "Singapore Aquatics", "1:53:00.00"),
+                              ("Long Swimmer", "Malaysia Aquatics", "1:53:30.00"),
+                              ("Slow Swimmer", "Malaysia Aquatics", "2:30:00.00"))))
+        status, imported = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token,
+                                {"text": ow_results, "filename": "openwater.csv", "format": "csv"})
+        check("the finish order imports like any other result",
+              status == 201 and imported["rows_saved"] == 5, imported)
+        status, classified = call("GET", f"/api/competitions/{comp_id}/open-water", staff_token)
+        race = [r for r in classified["items"] if r["event_id"] == ow_event][0]
+        result = race["classification"]
+        check("the official classification is not simply the order across the line",
+              [c["athlete_name"] for c in result["classified"]]
+              == ["Marathon 0", "Marathon 1", "Long Swimmer"],
+              [(c["rank"], c["athlete_name"]) for c in result["classified"]])
+        check("a federation's third swimmer is left out of it, and told why",
+              any(e["athlete_name"] == "Marathon 2"
+                  and "best 2 of a federation" in e["reason"] for e in result["excluded"]),
+              result["excluded"])
+        check("and whoever is still swimming after the time limit is not classified",
+              any(e["athlete_name"] == "Slow Swimmer"
+                  and "time limit of 30 minutes" in e["reason"] for e in result["excluded"])
+              and result["cutoff"] == "02:22:10.00", result["cutoff"])
+        status, not_ow = call("PUT", f"/api/competitions/{comp_id}/open-water/{codes['SW-50FR-M']['id']}",
+                              staff_token, {"course_laps": 2})
+        check("a pool event has no open water course",
+              status == 400 and "not an open water event" in not_ow.get("error", ""), not_ow)
+        status, _ = call("PUT", f"/api/competitions/{comp_id}/open-water/{ow_event}",
+                         biz_admin_token, {"course_laps": 9})
+        check("and a team does not set the course", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/open_water?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        ow_csv = response.get_data(as_text=True)
+        check("the referee's sheet prints with the course and the cover",
+              response.status_code == 200 and "Jomtien Beach" in ow_csv
+              and "5 × 2000 m = 10000 m" in ow_csv and "28.5 °C" in ow_csv, ow_csv[:400])
+        response = client.get(f"/api/competitions/{comp_id}/reports/open_water?format=xlsx",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        ow_book = zipfile.ZipFile(io.BytesIO(response.data))
+        ow_sheets = "".join(ow_book.read(n).decode() for n in ow_book.namelist()
+                            if n.startswith("xl/worksheets/"))
+        check("and the workbook carries every reading and the classification beside it",
+              "15.4" in ow_sheets and "cannot be held" in ow_sheets
+              and "Marathon 2" in ow_sheets and "Slow Swimmer" in ow_sheets,
+              ow_book.namelist())
 
         # --- medal ceremonies -------------------------------------------------------------
         # "101 200M Individual Medley M / 102 200M Butterfly W / Medal Ceremony 101 /

@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (863 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (890 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -288,6 +288,42 @@ separately and carries what a sanctioned event needs:
   receipts issued against it and the check code on each; paying the booking
   settles the invoice.
 
+### Open water
+
+Open water was on the programme as an event code and nothing else, and a sea
+race is not a pool race. Everybody starts together, swims laps marked by buoys,
+feeds from a pontoon and is judged across a finish. What the organising
+committee has to be able to produce afterwards is the course it set, the water
+it measured, and the safety cover it had on the water — and those were on a
+clipboard on a beach.
+
+- **The course** is laps of a distance with turn buoys, and the portal checks
+  the arithmetic: five laps of 2,000 m is a 10 km race, and four of 1,000 m is
+  flagged against a 10 km event rather than quietly accepted. The start is a
+  mass start, a beach start, from a pontoon, or rolling by groups.
+- **The water temperature is the reading that stops a race.** It is measured in
+  the middle of the course at 40 cm, and every reading is kept — the one that
+  stopped a race is part of the record of the race, so a later one never
+  overwrites an earlier one. Each reading comes back with what it meant in the
+  referee's words: below the minimum or above the maximum and the race cannot
+  be held; below 18 °C and wetsuits are compulsory; below 20 °C and a wetsuit is
+  the swimmer's own choice; above that and there are none. The World Aquatics
+  figures are the defaults and every one of them is editable.
+- **The safety cover is checked against the field.** One craft per so many
+  swimmers, against the number actually entered: eight swimmers at one per two
+  needs four boats, and a race that has three is not ready to start.
+- **Feeding** — from which lap, how many stations, how many feeders a swimmer
+  may have.
+- **The official classification is not the order across the line.** "The best
+  records of, only, two swimmers of each NFs will be considered in final Result
+  and Ranking" — so a federation's third finisher comes out and everyone below
+  moves up. "The time limit will be 30 minutes for 10km events" — so whoever is
+  still swimming when that expires is not classified. Both are settings, both
+  list who they excluded and why, and the order across the line is kept beside
+  the classification rather than being overwritten by it.
+- **It all prints**: the races with their courses and cover, every water reading
+  with what it meant, and the classification beside the finish order.
+
 ### Medal ceremonies
 
 A technical handbook writes ceremonies into the running order between events —
@@ -332,12 +368,14 @@ printed from a template with the names pasted in, which is where the spelling
 mistakes come from — and every name is already on file with the passport
 spelling, as is every placing and every record.
 
-Four kinds come out of what is already there: **participation** for every
+Five kinds come out of what is already there: **participation** for every
 accredited athlete, **achievement** for every medallist with the event and the
-placing, **recognition** for every new record holder with the record and the
-mark, and **appreciation** for the technical panel with the function each of
-them held. Each prints as one A4 landscape PDF, one page per certificate, for
-the whole meet or one team.
+placing, **a diploma** for the first eight of every individual event — "diplomas
+will be presented to the first eight swimmers in ALL individual events", which
+is five more people per event than the medals reach — **recognition** for every
+new record holder with the record and the mark, and **appreciation** for the
+technical panel with the function each of them held. Each prints as one A4
+landscape PDF, one page per certificate, for the whole meet or one team.
 
 Upload the organisers' own design as a JPEG at A4 landscape and it becomes the
 background, embedded exactly as supplied rather than re-encoded; with no design
@@ -968,7 +1006,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 863 checks: signup for both account types (and that signup
+database and runs 890 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -989,7 +1027,8 @@ that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
 deadlines that hang off it, relay squads and the legs they swim, dive sheets
 and the judges' panels that score them, medal ceremonies and the podium the
-minus one rule leaves, and the certificates. It makes no network calls.
+minus one rule leaves, open water from the course to the classification, and
+the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

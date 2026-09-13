@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 30,613. The dependency list has not
+The file started at 1,230 lines and is now 31,439. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,33 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Run an open water race — 890 checks
+-----------------------------------
+
+Open water was on the programme as an event code and nothing else, and a sea
+race is not a pool race: everybody starts together, swims laps marked by
+buoys, feeds from a pontoon and is judged across a finish.
+
+The course is now laps of a distance with turn buoys, and the arithmetic is
+checked — four laps of 1,000 m against a 10 km event is flagged. The water
+temperature is measured in the middle of the course at 40 cm and every reading
+is kept, because the reading that stopped a race is part of the record of the
+race; each comes back with what it meant, from "below 16 °C — the race cannot
+be held" through compulsory wetsuits and optional wetsuits to none. The safety
+cover is checked against the field actually entered: eight swimmers at one
+craft per two needs four boats, and a race with three is not ready to start.
+
+The official classification is not the order across the line. "The best
+records of, only, two swimmers of each NFs will be considered in final Result
+and Ranking" and "the time limit will be 30 minutes for 10km events" — both
+are settings, both list who they excluded and why, and the finish order is
+kept beside the classification rather than overwritten by it.
+
+Also: a diploma for the first eight of every individual event, which the
+handbooks ask for and the medals do not reach; course inspection and pre-race
+briefing as meeting kinds; and a seconds-to-time formatter that carries
+properly, so 59.999 seconds is 1:00.00 and not 0:60.00.
 
 Put the medal ceremonies in the running order — 863 checks
 ----------------------------------------------------------
