@@ -69,11 +69,12 @@ def render(markdown):
         elif line.startswith("## "):
             flush()
             title = strip_markdown(line[3:])
-            sections.append(title)
+            sections.append((0, title))
             out += ["", title, "=" * len(title), ""]
         elif line.startswith("### "):
             flush()
             title = strip_markdown(line[4:])
+            sections.append((1, title))
             out += ["", title, "-" * len(title), ""]
         elif line.strip() in ("---", "***"):
             flush()
@@ -87,19 +88,61 @@ def render(markdown):
             paragraph.append(line.strip())
     flush()
 
-    # A contents list, so a long file can be skimmed before it is read.
-    if sections:
-        contents = ["CONTENTS", "--------", ""]
-        contents += [f"  {index}. {name}" for index, name in enumerate(sections, start=1)]
-        contents += ["", "-" * WIDTH, ""]
-        head = 0
-        while head < len(out) and not out[head].startswith("-" * 10):
-            head += 1
-        out = out[:head] + contents + out[head + 1:]
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip().splitlines()
+    footer = ["", "-" * WIDTH, f"Generated from CHANGELOG.md on {date.today().isoformat()}."]
+    if not sections:
+        return "\n".join(body + footer) + "\n"
 
-    text = "\n".join(out)
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text + f"\n\n{'-' * WIDTH}\nGenerated from CHANGELOG.md on {date.today().isoformat()}.\n"
+    # A contents list of every entry, not just the sections: this file is read
+    # by somebody catching up on a day's work, and what they want first is the
+    # list of what changed.
+    #
+    # The line numbers are worked out twice. Inserting the contents pushes
+    # everything below it down by exactly as many lines as the contents has, so
+    # the first pass gets the length right and the second gets the numbers
+    # right — which beats guessing at an offset and being one out.
+    def build(shift):
+        rows = ["CONTENTS", "--------", ""]
+        for level, name in sections:
+            lead = "  " if level == 0 else "      "
+            # The check count is in the heading itself and repeats down the
+            # column, so the contents drops it and spends the width on the
+            # title — which is what somebody is scanning for.
+            label = lead + re.sub(r"\s+—\s+\d[\d,]*\s+checks$", "", name)
+            if len(label) > WIDTH - 8:
+                label = label[:WIDTH - 11].rstrip() + "..."
+            line_no = contents_target(body, level, name) + shift
+            dots = "." * max(3, WIDTH - 2 - len(label) - len(str(line_no)))
+            rows.append(f"{label} {dots} {line_no}")
+        return rows + ["", "-" * WIDTH]
+
+    where = insertion_point(body)
+    rows = build(0)
+    rows = build(len(rows) + 1)          # +1 for the blank line after the block
+    return "\n".join(body[:where] + rows + [""] + body[where:] + footer) + "\n"
+
+
+def insertion_point(body):
+    """After the opening paragraphs, before the first section — where a reader
+    looking for the list of changes will look first."""
+    for index, line in enumerate(body):
+        if set(line) == {"-"} and len(line) >= 10:
+            return index
+    return len(body)
+
+
+def contents_target(body, level, name):
+    """Which line of the finished body a heading is on, 1-based.
+
+    Headings are the only lines followed by a rule of = or -, so they are found
+    by that rather than by matching the title text, which can repeat.
+    """
+    rule = "=" if level == 0 else "-"
+    for index, line in enumerate(body):
+        if (line == name and index + 1 < len(body)
+                and body[index + 1] == rule * len(name)):
+            return index + 1
+    return 1
 
 
 def main(argv):

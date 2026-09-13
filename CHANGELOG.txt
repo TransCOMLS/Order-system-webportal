@@ -12,10 +12,62 @@ changed: Flask and PyJWT.
 CONTENTS
 --------
 
-  1. Where it started — 1,230 lines, no tests
-  2. Competitions, in depth
-  3. The service business
-  4. Running the tests
+  Where it started — 1,230 lines, no tests ................................ 74
+  Competitions, in depth .................................................. 88
+      Stop anybody having to read a password out .......................... 91
+      A record book that carries across meets ............................ 119
+      Load test and re-audit the whole thing ............................. 148
+      Run an open water race ............................................. 178
+      Put the medal ceremonies in the running order ...................... 205
+      Read the dive sheet, and do the diving arithmetic .................. 230
+      Say who swims which leg ............................................ 261
+      Keep the doping control log ........................................ 280
+      Give accommodation the detail the regulation gives it .............. 293
+      Read a flight off a boarding pass .................................. 302
+      Read the programme out of the regulation ........................... 313
+      Run a water polo tournament ........................................ 330
+      Have the file check its own shape .................................. 344
+      Minute the meetings, and record who was not at them ................ 356
+      Give the meet a timetable .......................................... 371
+      Print the certificates ............................................. 384
+      Type the times straight onto the start list ........................ 398
+      Track the judges each team owes, and charge for the ones they... ... 410
+      Work out the heats and lanes ....................................... 424
+      Tell a recognised record from a recorded one ....................... 443
+      Take protests properly, deposit and all ............................ 456
+      Charge withdrawals the way the regulation charges them ............. 474
+      Put the technical panel on the entry list .......................... 494
+      Learn from seven regulations, 2024 to 2026 ......................... 508
+      Take the card design as artwork, and print it properly ............. 523
+      Record what actually arrived, not just what was expected ........... 534
+      Add the report pack, in CSV, Excel and PDF ......................... 543
+      Stop losing half-filled forms ...................................... 552
+      Read a passport instead of retyping it ............................. 558
+      Make accreditation categories match how a championship issues... ... 567
+      Ask the customer what they came for, and stop showing them rates ... 577
+      Take registration in parts, each with its own window ............... 584
+      Build the programme as a grid, with age groups that mean some... ... 591
+      Record which edition of the rules a meet runs under ................ 601
+      Show a team its own results ........................................ 607
+      Bill each team for its competition on its own invoice .............. 612
+      Import results from the scoring systems, with medals and records ... 619
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 629
+      Add competitions: regulation, programme, prices, codes and te... ... 636
+  The service business ................................................... 645
+      Fix a startup failure when upgrading an older database ............. 648
+      Source each line to its own supplier ............................... 653
+      Add vendor booking requests, customer itineraries and back-of... ... 659
+      Send notifications by email, and add a day sheet for staff ......... 662
+      Add printable quotes, invoices and receipts, and files on an... .... 668
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 671
+      Make payments verifiable ........................................... 677
+      Use the real exchange rate of the day, and keep it updated ......... 684
+      Add the service price list, multi-item orders and role-gated... .... 690
+      Fix stale assignment dropdown and mislabelled audit-trail rows ..... 696
+      Build out the order portal: quotes, payments, vendors, invoic... ... 701
+  Running the tests ...................................................... 708
+
+------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
 
