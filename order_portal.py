@@ -2055,6 +2055,168 @@ def read_travel_document(filename, data):
 
 
 # --------------------------------------------------------------------------
+# Flights: reading a boarding pass, or an itinerary somebody pasted in
+#
+# A team's flights arrive as thirty forwarded emails, and every one of them is
+# retyped into the portal. Two of those shapes can be read instead.
+#
+# The first is the barcode on a boarding pass, which is a published fixed-width
+# format (IATA Resolution 792, "BCBP"):
+#
+#     M1LEE/JONAS           EABC123 BKKSINTG 0403 196Y012A0050 100
+#     ^^ ^ name             ^ PNR   ^from^to^carrier
+#                                            ^flight ^day-of-year
+#
+# Reading it is the same job as a passport's machine-readable zone, which this
+# file already does — fixed offsets and a couple of sanity checks.
+#
+# The second is a line out of an e-ticket or an itinerary email, which is not
+# a standard at all but is written the same way by most of them:
+#
+#     TG403  15 Jul 2026  BKK 08:25  SIN 11:50
+#
+# Both fill the form in and leave every field editable, because a boarding pass
+# is for one leg and a team's travel is rarely that tidy.
+# --------------------------------------------------------------------------
+
+# The barcode always starts M1 (one leg) through M4 (four), then the name.
+BCBP_LINE = re.compile(r"^M(\d)([A-Z][A-Z /'\-]{0,19})E?([A-Z0-9]{5,7})\s*"
+                       r"([A-Z]{3})([A-Z]{3})([A-Z0-9]{2,3})\s*([0-9]{1,4}[A-Z]?)\s*([0-9]{3})")
+
+_MONTHS = {m.upper(): i for i, m in enumerate(
+    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], start=1)}
+
+
+def julian_to_date(day_of_year, near=None):
+    """A boarding pass carries the day of the year and no year at all.
+
+    So it is read against the date we are reading it on: the nearest such day,
+    which for a championship being planned is always the right one.
+    """
+    try:
+        day = int(day_of_year)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= day <= 366:
+        return None
+    today = near or date.today()
+    best = None
+    for year in (today.year - 1, today.year, today.year + 1):
+        try:
+            candidate = date(year, 1, 1) + timedelta(days=day - 1)
+        except ValueError:
+            continue
+        if candidate.year != year:
+            continue
+        if best is None or abs((candidate - today).days) < abs((best - today).days):
+            best = candidate
+    return best.isoformat() if best else None
+
+
+def parse_boarding_pass(text):
+    """The barcode string off a boarding pass, or None if there isn't one."""
+    for line in str(text or "").upper().splitlines():
+        cleaned = re.sub(r"[^A-Z0-9 /'\-]", "", line).strip()
+        found = BCBP_LINE.match(cleaned)
+        if not found:
+            continue
+        legs, name, pnr, origin, destination, carrier, flight, day = found.groups()
+        surname, _, given = name.strip().partition("/")
+        # Airlines append a title to the given name; it is not part of it.
+        given = re.sub(r"\s+(MR|MRS|MS|MSTR|MISS|DR|PROF)$", "", given.strip())
+        number = re.sub(r"^0+", "", flight) or flight
+        return {
+            "legs": int(legs),
+            "family_name": surname.strip().title() or None,
+            "given_name": given.strip().title() or None,
+            "booking_reference": pnr,
+            "from_airport": origin,
+            "to_airport": destination,
+            "carrier": carrier,
+            "flight_number": f"{carrier}{number}",
+            "date": julian_to_date(day),
+            "source": "boarding pass barcode",
+        }
+    return None
+
+
+def parse_itinerary_line(text):
+    """A line out of an e-ticket: flight, date, and the two airports with times.
+
+    Not a standard — a best reading, offered for checking rather than trusted.
+    """
+    for line in str(text or "").splitlines():
+        raw = re.sub(r"\s+", " ", line).strip().upper()
+        if not raw or len(raw) > 160:
+            continue
+        flight = re.search(r"\b([A-Z]{2}[A-Z0-9]?)\s?(\d{1,4})\b", raw)
+        airports = re.findall(r"\b([A-Z]{3})\b", raw)
+        times = re.findall(r"\b([0-2]?\d[:.][0-5]\d)\b", raw)
+        iso = None
+        when = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", raw)
+        if when:
+            iso = f"{when.group(1)}-{when.group(2)}-{when.group(3)}"
+        else:
+            months = "|".join(_MONTHS)
+            when = re.search(rf"\b(\d{{1,2}})[ /\-]({months})[A-Z]*[ /\-](\d{{2,4}})\b", raw)
+            if when:
+                month = _MONTHS[when.group(2)]
+                year = int(when.group(3))
+                year += 2000 if year < 100 else 0
+                iso = f"{year:04d}-{month:02d}-{int(when.group(1)):02d}"
+        # Airport codes and the month abbreviation look alike; drop the month.
+        airports = [code for code in airports
+                    if code not in _MONTHS and (not flight or code != flight.group(1))]
+        if not flight or len(airports) < 2:
+            continue
+        return {
+            "flight_number": f"{flight.group(1)}{flight.group(2)}",
+            "from_airport": airports[0],
+            "to_airport": airports[1],
+            "date": iso,
+            "departs_at": times[0].replace(".", ":") if times else None,
+            "arrives_at": times[1].replace(".", ":") if len(times) > 1 else None,
+            "source": "itinerary line",
+        }
+    return None
+
+
+def read_flight_details(text=None, filename=None, data=None):
+    """Everything we can work out about a flight we were handed.
+
+    The barcode is read first because it is a standard and cannot be
+    misunderstood; a pasted itinerary line is a best reading offered for
+    checking. Either way nothing is saved until somebody accepts it.
+    """
+    sources, body_text = [], str(text or "")
+    if data:
+        if data[:4] == b"%PDF":
+            extracted = pdf_text(data)
+            if extracted.strip():
+                sources.append("pdf-text")
+                body_text = f"{body_text}\n{extracted}"
+        if not parse_boarding_pass(body_text):
+            extracted = run_external_ocr(data, os.path.splitext(filename or "")[1] or ".png")
+            if extracted:
+                sources.append("ocr")
+                body_text = f"{body_text}\n{extracted}"
+    pass_fields = parse_boarding_pass(body_text)
+    fields = pass_fields or parse_itinerary_line(body_text)
+    return {
+        "found": bool(fields),
+        "confident": bool(pass_fields),
+        "fields": fields or {},
+        "sources": sources,
+        "ocr_available": bool(OCR_COMMAND),
+        "message": (
+            "Read from the boarding pass barcode." if pass_fields else
+            ("Read from the itinerary — check it before saving." if fields else
+             "Nothing readable in that. Paste the barcode string from the boarding pass, or the "
+             "itinerary line, or type the flight in.")),
+    }
+
+
+# --------------------------------------------------------------------------
 # Writing spreadsheets and PDFs without a library
 #
 # Reports are wanted as CSV, Excel and PDF. Excel and PDF normally mean adding
@@ -12344,6 +12506,49 @@ def upload_member_document(delegation_id, participant_id, kind):
                     "roster": delegation_roster(conn, delegation_id)}), 201
 
 
+@app.post("/api/delegations/<int:delegation_id>/members/<int:participant_id>/read-flight")
+@require_auth
+def read_member_flight(delegation_id, participant_id):
+    """Read a boarding pass or an itinerary into the travel fields.
+
+    Which leg it is has to be said — arrival or departure — because a boarding
+    pass does not know why somebody is flying.
+    """
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, delegation)
+    person = conn.execute("SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+                          (participant_id, delegation_id)).fetchone()
+    if not person:
+        raise NotFound("That person isn't on this team")
+    upload = request.files.get("file") if request.files else None
+    text = (request.form.get("text") if request.form else None)
+    blob = None
+    if upload and upload.filename:
+        blob = upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(blob) > MAX_UPLOAD_BYTES:
+            raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+    if text is None and not blob:
+        text = (body() or {}).get("text")
+    if not text and not blob:
+        raise ApiError("Paste the boarding pass barcode or the itinerary line, or upload the pass")
+    read = read_flight_details(text, upload.filename if upload else None, blob)
+    leg = (request.args.get("leg") or (request.form.get("leg") if request.form else None)
+           or "arrival")
+    if leg not in ("arrival", "departure"):
+        raise ApiError("A flight is either an arrival or a departure")
+    fields = read["fields"]
+    read["leg"] = leg
+    # Offered as the fields the form actually has, so the page can fill it in.
+    read["suggested"] = {
+        f"{leg}_flight": fields.get("flight_number"),
+        f"{leg}_airport": fields.get("to_airport") if leg == "arrival" else fields.get("from_airport"),
+        f"{leg}_at": (f"{fields['date']} {fields.get('arrives_at' if leg == 'arrival' else 'departs_at') or ''}".strip()
+                      if fields.get("date") else None),
+    } if read["found"] else {}
+    return jsonify(read)
+
+
 @app.post("/api/delegations/<int:delegation_id>/members/<int:participant_id>/read-passport")
 @require_auth
 def read_passport_text(delegation_id, participant_id):
@@ -21531,6 +21736,27 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
           <div id="mrz-error" class="field-error" style="display:none"></div>
           <div id="mrz-result" style="display:none;"></div>
         </div>
+        <div class="subcard" id="flight-box">
+          <h3>Fill the flight in from the boarding pass</h3>
+          <p class="muted" style="margin-top:-6px;">Paste the long string under the barcode on a boarding
+            pass — it is a published format and reads exactly — or a line out of the itinerary email,
+            which is a best reading offered for checking. Or upload the pass and let it be read. Every
+            field stays editable either way.</p>
+          <div class="toolbar">
+            <select id="flight-leg"><option value="arrival">Arrival</option>
+              <option value="departure">Departure</option></select>
+            <input type="file" id="flight-file"
+                   accept="image/jpeg,image/png,image/webp,application/pdf" />
+            <button class="small" id="read-flight-file-btn">Read the pass</button>
+          </div>
+          <textarea id="flight-text" rows="2" spellcheck="false"
+            style="font-family:ui-monospace,Menlo,monospace;"
+            placeholder="M1LEE/JONAS           EABC123 BKKSINTG 0403 196Y012A0050 100&#10;…or: TG403  15 Jul 2026  BKK 08:25  SIN 11:50"></textarea>
+          <div class="actions"><button class="small" id="read-flight-btn">Read it</button></div>
+          <div id="flight-error" class="field-error" style="display:none"></div>
+          <div id="flight-result" style="display:none;"></div>
+        </div>
+
         <div class="actions"><button class="small primary" id="save-person-btn">Save</button></div>
         <div id="person-error" class="field-error" style="display:none"></div>
       </div>
@@ -22042,6 +22268,56 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       const read = await api(`/api/delegations/${delegationId}/members/${editingPerson.id}/read-passport`, {
         method: "POST", body: JSON.stringify({ text: $("mrz-text").value }) });
       showSuggestion(read);
+    }));
+
+    function showFlight(read) {
+      const box = $("flight-result");
+      show("flight-result", true);
+      if (!read.found) {
+        box.innerHTML = `<p class="muted">${esc(read.message)}</p>`;
+        return;
+      }
+      const f = read.fields;
+      box.innerHTML = `<p class="${read.confident ? "field-ok" : "muted"}">${esc(read.message)}</p>
+        <table class="data"><tbody>
+          <tr><td>Flight</td><td><strong>${esc(f.flight_number || "")}</strong></td></tr>
+          <tr><td>Route</td><td>${esc(f.from_airport || "?")} &rarr; ${esc(f.to_airport || "?")}</td></tr>
+          <tr><td>Date</td><td>${esc(f.date || "not on the pass")}</td></tr>
+          ${f.departs_at ? `<tr><td>Departs</td><td>${esc(f.departs_at)}</td></tr>` : ""}
+          ${f.arrives_at ? `<tr><td>Arrives</td><td>${esc(f.arrives_at)}</td></tr>` : ""}
+          ${f.booking_reference ? `<tr><td>Booking</td><td>${esc(f.booking_reference)}</td></tr>` : ""}
+        </tbody></table>
+        <div class="actions"><button class="small primary" id="use-flight-btn">Use these</button></div>`;
+      const use = $("use-flight-btn");
+      if (use) use.addEventListener("click", () => {
+        Object.entries(read.suggested || {}).forEach(([key, value]) => {
+          const field = $(`f-${key}`);
+          if (field && value) field.value = value;
+        });
+        box.innerHTML = `<p class="field-ok">Filled in — check it and save.</p>`;
+      });
+    }
+
+    $("read-flight-btn").addEventListener("click", () => guard("flight-error", async () => {
+      if (!editingPerson) return;
+      const read = await api(
+        `/api/delegations/${delegationId}/members/${editingPerson.id}/read-flight`
+          + `?leg=${$("flight-leg").value}`,
+        { method: "POST", body: JSON.stringify({ text: $("flight-text").value }) });
+      showFlight(read);
+    }));
+
+    $("read-flight-file-btn").addEventListener("click", () => guard("flight-error", async () => {
+      if (!editingPerson) return;
+      const file = $("flight-file").files[0];
+      if (!file) { showError("flight-error", "Pick the boarding pass first."); return; }
+      const form = new FormData();
+      form.append("file", file);
+      form.append("leg", $("flight-leg").value);
+      const read = await api(
+        `/api/delegations/${delegationId}/members/${editingPerson.id}/read-flight`
+          + `?leg=${$("flight-leg").value}`, { method: "POST", body: form });
+      showFlight(read);
     }));
 
     $("save-person-btn").addEventListener("click", () => guard("person-error", async () => {
@@ -25892,6 +26168,74 @@ def run_selftest():
         check("a lane that isn't on the start list is reported, not silently dropped",
               nonsense["problems"] and "not on this start list" in nonsense["problems"][0],
               nonsense.get("problems"))
+
+        # --- reading a flight off a boarding pass ----------------------------------------
+        # The barcode is IATA Resolution 792, a published fixed-width format —
+        # the same kind of job as a passport's machine-readable zone.
+        pass_string = "M1LEE/JONAS           EABC123 BKKSINTG 0403 196Y012A0050 100"
+        parsed = parse_boarding_pass(pass_string)
+        check("a boarding pass barcode reads exactly",
+              parsed["flight_number"] == "TG403" and parsed["from_airport"] == "BKK"
+              and parsed["to_airport"] == "SIN" and parsed["booking_reference"] == "ABC123",
+              parsed)
+        check("including the name, with the airline's title taken back off",
+              parse_boarding_pass("M1RAHMAN/SITI MS      EQWE456 SINBKKTG 0404 200Y003C0012 35")
+              ["given_name"] == "Siti", parse_boarding_pass(
+                  "M1RAHMAN/SITI MS      EQWE456 SINBKKTG 0404 200Y003C0012 35"))
+        check("a pass carries the day of the year and no year, so it reads against today",
+              parsed["date"] and parsed["date"].endswith("-07-15"), parsed["date"])
+        check("and anything that isn't a boarding pass reads as nothing",
+              parse_boarding_pass("Dear team, our flights are attached") is None)
+
+        check("an itinerary line is read as a best effort, in the formats they use",
+              parse_itinerary_line("TG403  15 Jul 2026  BKK 08:25  SIN 11:50")
+              == {"flight_number": "TG403", "from_airport": "BKK", "to_airport": "SIN",
+                  "date": "2026-07-15", "departs_at": "08:25", "arrives_at": "11:50",
+                  "source": "itinerary line"},
+              parse_itinerary_line("TG403  15 Jul 2026  BKK 08:25  SIN 11:50"))
+        check("an ISO date is read, and a three-letter airport code is not mistaken for a month",
+              parse_itinerary_line("SQ973 2026-07-15 SIN 09:30 BKK 11:00")["date"] == "2026-07-15",
+              parse_itinerary_line("SQ973 2026-07-15 SIN 09:30 BKK 11:00"))
+        check("and prose is not a flight",
+              parse_itinerary_line("Dear team, please find the tickets attached") is None)
+
+        status, flight = call("POST",
+                              f"/api/delegations/{delegation_id}/members/{swimmer['id']}"
+                              f"/read-flight?leg=arrival", biz_admin_token,
+                              {"text": pass_string})
+        check("a team reads its own swimmer's boarding pass into the arrival fields",
+              status == 200 and flight["found"] and flight["confident"]
+              and flight["suggested"]["arrival_flight"] == "TG403"
+              and flight["suggested"]["arrival_airport"] == "SIN", flight.get("suggested"))
+        status, leaving = call("POST",
+                               f"/api/delegations/{delegation_id}/members/{swimmer['id']}"
+                               f"/read-flight?leg=departure", biz_admin_token,
+                               {"text": pass_string})
+        check("and the same pass read as a departure takes the airport it left from",
+              leaving["suggested"]["departure_airport"] == "BKK", leaving["suggested"])
+        status, guessed = call("POST",
+                               f"/api/delegations/{delegation_id}/members/{swimmer['id']}"
+                               f"/read-flight?leg=arrival", biz_admin_token,
+                               {"text": "TG403  15 Jul 2026  BKK 08:25  SIN 11:50"})
+        check("an itinerary line is offered but marked as needing a look",
+              guessed["found"] and guessed["confident"] is False
+              and "check it" in guessed["message"], guessed["message"])
+        status, nothing = call("POST",
+                               f"/api/delegations/{delegation_id}/members/{swimmer['id']}"
+                               f"/read-flight?leg=arrival", biz_admin_token,
+                               {"text": "Dear team, tickets attached"})
+        check("and when nothing reads, it says to type it in rather than guessing",
+              nothing["found"] is False and "type the flight in" in nothing["message"],
+              nothing["message"])
+        status, wrong_leg = call("POST",
+                                 f"/api/delegations/{delegation_id}/members/{swimmer['id']}"
+                                 f"/read-flight?leg=sideways", biz_admin_token,
+                                 {"text": pass_string})
+        check("a flight is either an arrival or a departure", status == 400, wrong_leg)
+        status, _ = call("POST",
+                         f"/api/delegations/{delegation_id}/members/{swimmer['id']}/read-flight",
+                         customer_token, {"text": pass_string})
+        check("and somebody else's team is not theirs to read", status == 403, status)
 
         # --- reading the programme out of the regulation ---------------------------------
         # Both shapes the real documents use, in the wording they use.

@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **27,195**. The dependency list
+The file started at **1,230 lines** and is now **27,539**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,15 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Read a flight off a boarding pass — 772 checks
+The last of the three auto-fill items from the original list. A team's travel
+arrives as thirty forwarded emails and every one is retyped. The string under
+the barcode on a boarding pass is a published fixed-width format and reads
+exactly, the same job as a passport's machine-readable zone; a line out of an
+itinerary email is not a standard, so it is offered as a best reading to check
+rather than trusted. Which leg it is has to be said, because a boarding pass
+does not know why somebody is flying.
 
 ### Read the programme out of the regulation — 759 checks
 The last outstanding item from the original list, and the one that saves the

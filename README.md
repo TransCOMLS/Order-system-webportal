@@ -136,6 +136,16 @@ separately and carries what a sanctioned event needs:
   and PyJWT and it should stay that way. Set `PORTAL_OCR_CMD` (e.g.
   `tesseract {input} stdout --psm 6`) and photographed passports are read too;
   without it, typing the two lines works just as exactly.
+- **Flights read off a boarding pass.** A team's travel arrives as thirty
+  forwarded emails, each one retyped. Two of those shapes can be read instead.
+  The string under the barcode on a boarding pass is a published fixed-width
+  format (IATA Resolution 792) and reads exactly — the same job as a passport's
+  machine-readable zone, which is already done here — giving the flight, the
+  route, the booking reference and the date. A line out of an itinerary email
+  ("TG403  15 Jul 2026  BKK 08:25  SIN 11:50") is not a standard at all, so it
+  is offered as a best reading to check rather than trusted. Say whether it is
+  the arrival or the departure, because a boarding pass does not know why
+  somebody is flying, and every field stays editable.
 - **Teams register themselves.** Athletes and officials by accreditation
   category (pasted in as a list, then filled out), accreditation photos and
   passport copies, dates of birth, arrival and departure flights, entries —
@@ -795,7 +805,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 759 checks: signup for both account types (and that signup
+database and runs 772 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
