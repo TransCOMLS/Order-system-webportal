@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (336 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (813 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -463,6 +463,30 @@ official entry form for lane allocation purposes" — so it does the arithmetic.
 - **A whole session seeds in one go**, and the result prints as a start list in
   CSV, Excel or PDF — one sheet per session, the sheet the referee holds.
 
+### Relay squads
+
+A relay entry is not one swimmer, it is four in an order, and the order is what
+the start list prints. Until now the portal knew a team was in the 4 × 100 m
+medley relay and nothing about who swam which leg.
+
+- **Legs are set on the entry**, either straight from the entry form or from
+  the squad card on the team page, where the whole squad is reordered at once —
+  because swapping two swimmers is one change to a team and two rows here.
+- **Two swimmers cannot hold the same leg**, and a leg the relay does not have
+  is refused: a four-person relay has legs 1 to 4.
+- **Reserves are on the squad without a leg.** Most of the week that is the
+  state a squad is in — everybody entered, the order not yet decided — and a
+  half-filled squad is kept, just not called ready.
+- **A mixed relay's makeup is checked where the regulation fixes it.** "2 Male
+  and 2 Female" is a rule, not a preference, so three men and one woman is
+  flagged on the card rather than accepted quietly. Only the codes the
+  regulations actually use are enforced; a relay with no stated makeup is left
+  alone.
+- **The order reaches the pool.** The start list carries the four names in leg
+  order in the lane, and so does the race card, so the referee has them at the
+  blocks. The squad can be reordered up to the start, which is what teams
+  actually do.
+
 ### Water polo, and the other team sports
 
 The portal handled individual events well and had nothing at all for a
@@ -861,7 +885,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 798 checks: signup for both account types (and that signup
+database and runs 813 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -880,7 +904,8 @@ place. The meet-day half is covered too: seeding heats and lanes in all three
 styles, the foreign-swimmer cap on a final, filing a race card and the ranking
 that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
-deadlines that hang off it, and the certificates. It makes no network calls.
+deadlines that hang off it, relay squads and the legs they swim, and the
+certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

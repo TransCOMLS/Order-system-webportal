@@ -507,6 +507,8 @@ CREATE TABLE IF NOT EXISTS athlete_entries (
     entry_time           TEXT,
     entry_course         TEXT,
     entry_note           TEXT,
+    relay_leg            INTEGER,
+    is_reserve           INTEGER NOT NULL DEFAULT 0,
     status               TEXT NOT NULL DEFAULT 'entered'
                          CHECK (status IN ('entered','accepted','withdrawn','rejected')),
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
@@ -1248,6 +1250,10 @@ COLUMN_ADDITIONS = {
         ("assignable_by", "TEXT NOT NULL DEFAULT 'team'"),
         ("disciplines", "TEXT"),
         ("about", "TEXT"),
+    ],
+    "athlete_entries": [
+        ("relay_leg", "INTEGER"),
+        ("is_reserve", "INTEGER NOT NULL DEFAULT 0"),
     ],
     "competition_results": [
         ("component", "TEXT"),
@@ -9360,17 +9366,23 @@ def apply_standard_programme(competition_id):
                     continue
                 order += 1
                 added += 1
+                # gender_mix and relay_mode come across too: a mixed relay that
+                # forgets it is two men and two women is just a relay, and a
+                # combined-age relay that forgets it is banded on the sum of the
+                # ages lands everybody in the wrong group.
                 conn.execute(
                     """INSERT INTO competition_events (competition_id, discipline, code, name, gender, distance,
-                                                       stroke, relay_count, course, age_group, entry_fee, sort_order)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                                       stroke, relay_count, course, age_group, gender_mix,
+                                                       relay_mode, entry_fee, sort_order)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (competition_id, discipline, code,
                      f"{event['name']}{' ' + age_group if age_group else ''}",
                      event["gender"], event.get("distance"), event.get("stroke"),
                      event.get("relay_count", 1),
                      row["course"] if discipline in ("swimming", "masters") else
                      ("OPEN" if discipline == "open_water" else None),
-                     age_group or None, entry_fee, order))
+                     age_group or None, event.get("gender_mix"), event.get("relay_mode"),
+                     entry_fee, order))
     audit(conn, "competition.programme", "competition", competition_id,
           f"{added} event(s) from {', '.join(disciplines)}")
     conn.commit()
@@ -11321,15 +11333,22 @@ def entries_for_seeding(conn, event):
            WHERE a.competition_event_id = ? AND a.status != 'withdrawn'
            ORDER BY a.id""", (event["id"],)).fetchall()
     relay = (event["relay_count"] or 1) > 1
-    entries, seen = [], set()
+    entries, seen = [], {}
     for row in rows:
-        if relay:
-            # A relay swims one line per team, seeded on the team's entry.
-            if row["delegation_id"] in seen:
-                continue
-            seen.add(row["delegation_id"])
         seconds = swim_time_to_seconds(row["entry_time"]) if row["entry_time"] else None
-        entries.append({
+        if relay:
+            # A relay swims one line per team. It is seeded on the fastest time
+            # the team entered — a relay entry time is the team's, not one
+            # swimmer's, so whichever row carries it is the team's seed.
+            existing = seen.get(row["delegation_id"])
+            if existing is not None:
+                if seconds is not None and (existing["seed_seconds"] is None
+                                            or seconds < existing["seed_seconds"]):
+                    existing["seed_time"] = row["entry_time"]
+                    existing["seed_seconds"] = seconds
+                    existing["seed_source"] = "entry"
+                continue
+        entry = {
             "entry_id": row["entry_id"],
             "delegation_id": row["delegation_id"],
             "participant_id": None if relay else row["participant_id"],
@@ -11339,7 +11358,10 @@ def entries_for_seeding(conn, event):
             "seed_time": row["entry_time"],
             "seed_seconds": seconds,
             "seed_source": "entry" if seconds is not None else "no time",
-        })
+        }
+        if relay:
+            seen[row["delegation_id"]] = entry
+        entries.append(entry)
     return entries
 
 
@@ -11394,8 +11416,22 @@ def list_start_lists(competition_id):
         if not heats or heats[-1]["heat"] != row["heat"]:
             heats.append({"heat": row["heat"], "lanes": []})
         heats[-1]["lanes"].append(heat_to_json(row))
+    # A relay lane is four names, so the start list prints them under the team.
     for event in events:
         event.pop("key")
+        relay_event = conn.execute(
+            "SELECT * FROM competition_events WHERE id = ? AND relay_count > 1",
+            (event["competition_event_id"],)).fetchone()
+        if not relay_event:
+            continue
+        for heat in event["heats"]:
+            for lane in heat["lanes"]:
+                if not lane["delegation_id"]:
+                    continue
+                state = relay_squad_state(conn, relay_event, lane["delegation_id"])
+                lane["squad"] = state["ordered"]
+                lane["squad_names"] = state["names"]
+                lane["squad_ready"] = state["ready"]
     return jsonify({"items": events, "lanes": competition["lanes"],
                     "styles": SEEDING_STYLES, "seeding_style": competition["seeding_style"]})
 
@@ -12650,7 +12686,9 @@ def delegation_roster(conn, delegation_id):
         entries.setdefault(row["participant_id"], []).append({
             "id": row["id"], "competition_event_id": row["competition_event_id"], "code": row["code"],
             "name": row["name"], "discipline": row["discipline"], "entry_time": row["entry_time"],
-            "entry_course": row["entry_course"], "status": row["status"], "age_group": row["age_group"]})
+            "entry_course": row["entry_course"], "status": row["status"],
+            "age_group": row["age_group"], "relay_count": row["relay_count"],
+            "relay_leg": row["relay_leg"], "is_reserve": bool(row["is_reserve"])})
 
     people = []
     for row in rows:
@@ -13234,13 +13272,18 @@ def add_entry(delegation_id):
 
     entry_time = normalise_swim_time(data.get("entry_time")) if data.get("entry_time") else None
     course = (data.get("entry_course") or event["course"] or "").upper() or None
+    reserve = bool(data.get("is_reserve"))
+    leg = data.get("relay_leg")
+    leg = None if reserve or leg in (None, "") else int(leg)
+    check_relay_squad(conn, event, delegation_id, leg=leg, reserve=reserve)
     try:
         cur = conn.execute(
             """INSERT INTO athlete_entries (delegation_id, participant_id, competition_event_id, entry_time,
-                                            entry_course, entry_note)
-               VALUES (?,?,?,?,?,?)""",
+                                            entry_course, entry_note, relay_leg, is_reserve)
+               VALUES (?,?,?,?,?,?,?,?)""",
             (delegation_id, person["id"], event["id"], entry_time, course,
-             clean_text(data.get("entry_note"), max_length=200) or None))
+             clean_text(data.get("entry_note"), max_length=200) or None,
+             leg, 1 if reserve else 0))
     except sqlite3.IntegrityError:
         raise ApiError(f"{person['full_name']} is already entered in {event['name']}")
     conn.commit()
@@ -13283,6 +13326,161 @@ def delete_entry(entry_id):
     conn.execute("DELETE FROM athlete_entries WHERE id = ?", (entry_id,))
     conn.commit()
     return jsonify({"ok": True, "roster": delegation_roster(conn, entry["delegation_id"])})
+
+
+# ---- relay squads: who swims which leg ---------------------------------------
+#
+# A relay entry is not one swimmer, it is four in an order — and the order is
+# what the start list prints and what the referee checks off as they touch. The
+# portal could put four swimmers into a relay event but not say which leg any
+# of them swam, so a relay start list showed the team name and nothing else.
+#
+# Reserves are part of it too. World Aquatics lets a team swim different
+# swimmers in the heats and the final, and the artistic regulations here are
+# explicit: "Reserves are allowed, 1 for Duet, 2 for Mixed Duet (1 Woman and
+# 1 Man). 2 reserves are allowed per team for Team Free, Free Combination, and
+# Acrobatic."
+
+
+def relay_squad(conn, delegation_id, event_id):
+    """The team's squad for one relay, legs in order then reserves.
+
+    Everybody entered is listed: a swimmer with no leg yet is on the squad but
+    not yet in the order, which is the state a team is in most of the week.
+    """
+    rows = conn.execute(
+        """SELECT a.*, p.full_name, p.gender, p.date_of_birth
+           FROM athlete_entries a JOIN participants p ON p.id = a.participant_id
+           WHERE a.delegation_id = ? AND a.competition_event_id = ? AND a.status != 'withdrawn'
+           ORDER BY a.is_reserve, a.relay_leg IS NULL, a.relay_leg, p.full_name""",
+        (delegation_id, event_id)).fetchall()
+    return [{
+        "entry_id": row["id"], "participant_id": row["participant_id"],
+        "full_name": row["full_name"], "gender": row["gender"],
+        "relay_leg": row["relay_leg"], "is_reserve": bool(row["is_reserve"]),
+        "entry_time": row["entry_time"],
+    } for row in rows]
+
+
+def check_relay_squad(conn, event, delegation_id, leg=None, entry_id=None, reserve=False):
+    """Refuse a squad that could not actually swim.
+
+    Two swimmers cannot have the same leg, there are only as many legs as the
+    relay has, and a mixed relay's makeup is checked where the regulation fixes
+    it — "2 Male and 2 Female" is a rule, not a preference.
+    """
+    legs = int(event["relay_count"] or 1)
+    if legs <= 1:
+        if leg:
+            raise ApiError(f"{event['name']} is not a relay")
+        return
+    if leg is not None and not reserve:
+        if not 1 <= int(leg) <= legs:
+            raise ApiError(f"{event['name']} has {legs} legs, so a leg is 1 to {legs}")
+        taken = conn.execute(
+            """SELECT p.full_name FROM athlete_entries a JOIN participants p ON p.id = a.participant_id
+               WHERE a.delegation_id = ? AND a.competition_event_id = ? AND a.relay_leg = ?
+                 AND a.is_reserve = 0 AND a.status != 'withdrawn' AND a.id != IFNULL(?, -1)""",
+            (delegation_id, event["id"], int(leg), entry_id)).fetchone()
+        if taken:
+            raise ApiError(f"{taken['full_name']} is already swimming leg {leg}")
+
+
+def relay_squad_state(conn, event, delegation_id):
+    """Whether the squad is ready to swim, and what is missing if not."""
+    legs = int(event["relay_count"] or 1)
+    squad = relay_squad(conn, delegation_id, event["id"])
+    ordered = [m for m in squad if m["relay_leg"] and not m["is_reserve"]]
+    reserves = [m for m in squad if m["is_reserve"]]
+    missing = sorted(set(range(1, legs + 1)) - {m["relay_leg"] for m in ordered})
+    problems = []
+    if missing:
+        problems.append("no swimmer on leg " + ", ".join(str(n) for n in missing))
+    if event["gender_mix"] == "2M2F" and not missing:
+        men = sum(1 for m in ordered if m["gender"] == "M")
+        women = sum(1 for m in ordered if m["gender"] == "F")
+        if men != 2 or women != 2:
+            problems.append(f"a mixed relay is two men and two women; this is {men} and {women}")
+    return {
+        "event_id": event["id"], "event_name": event["name"], "legs": legs,
+        "squad": squad, "ordered": ordered, "reserves": reserves,
+        "ready": not problems, "problems": problems,
+        "names": " · ".join(m["full_name"] for m in ordered) or None,
+    }
+
+
+@app.get("/api/delegations/<int:delegation_id>/relays")
+@require_auth
+def list_relay_squads(delegation_id):
+    """Every relay this team is in, and whether each squad could swim."""
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, delegation)
+    events = conn.execute(
+        """SELECT DISTINCT e.* FROM competition_events e
+           JOIN athlete_entries a ON a.competition_event_id = e.id
+           WHERE a.delegation_id = ? AND e.relay_count > 1 AND a.status != 'withdrawn'
+           ORDER BY e.sort_order, e.id""", (delegation_id,)).fetchall()
+    return jsonify({"items": [relay_squad_state(conn, event, delegation_id) for event in events]})
+
+
+@app.put("/api/delegations/<int:delegation_id>/relays/<int:event_id>")
+@require_auth
+def set_relay_squad(delegation_id, event_id):
+    """Put the squad in order — and reorder it, which teams do all week.
+
+    Sent as the whole squad at once, because swapping two swimmers is one
+    change to a team and two rows here.
+    """
+    data = body()
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, delegation)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, delegation["competition_id"])).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if int(event["relay_count"] or 1) <= 1:
+        raise ApiError(f"{event['name']} is not a relay")
+    assert_phase_open(conn, delegation["competition_id"], "final_entry", delegation_id,
+                      g.current_user)
+
+    squad = data.get("squad")
+    if not isinstance(squad, list):
+        raise ApiError("Send the squad as a list, one entry per swimmer")
+    # Swapping two swimmers means both rows change, so the legs of everybody in
+    # this submission come off first. What is left to clash with is a swimmer
+    # who is not in it — which is a real clash and still refused.
+    submitted = [m.get("entry_id") for m in squad if m.get("entry_id")]
+    if submitted:
+        conn.execute(
+            f"""UPDATE athlete_entries SET relay_leg = NULL
+                WHERE id IN ({','.join('?' * len(submitted))}) AND delegation_id = ?
+                  AND competition_event_id = ?""",
+            (*submitted, delegation_id, event_id))
+    seen_legs = set()
+    for member in squad:
+        entry = conn.execute(
+            """SELECT * FROM athlete_entries WHERE id = ? AND delegation_id = ?
+               AND competition_event_id = ?""",
+            (member.get("entry_id"), delegation_id, event_id)).fetchone()
+        if not entry:
+            raise ApiError("One of those swimmers is not entered in that relay")
+        reserve = bool(member.get("is_reserve"))
+        leg = member.get("relay_leg")
+        leg = None if reserve or leg in (None, "") else int(leg)
+        if leg is not None:
+            if leg in seen_legs:
+                raise ApiError(f"Two swimmers are down for leg {leg}")
+            seen_legs.add(leg)
+        check_relay_squad(conn, event, delegation_id, leg=leg, entry_id=entry["id"],
+                          reserve=reserve)
+        conn.execute("UPDATE athlete_entries SET relay_leg = ?, is_reserve = ? WHERE id = ?",
+                     (leg, 1 if reserve else 0, entry["id"]))
+    audit(conn, "relay.squad", "delegation", delegation_id,
+          f"{event['name']}: {len(seen_legs)} of {event['relay_count']} legs")
+    conn.commit()
+    return jsonify(relay_squad_state(conn, event, delegation_id))
 
 
 # ---- submitting and reviewing --------------------------------------------------
@@ -15402,7 +15600,13 @@ def race_card(competition_id, event_id):
         result = existing.get((lane["heat"], lane["lane"]))
         if not heats or heats[-1]["heat"] != lane["heat"]:
             heats.append({"heat": lane["heat"], "lanes": []})
+        squad = None
+        if (event["relay_count"] or 1) > 1 and lane["delegation_id"]:
+            squad = relay_squad_state(conn, event, lane["delegation_id"])
         heats[-1]["lanes"].append({
+            "squad": squad["ordered"] if squad else None,
+            "squad_names": squad["names"] if squad else None,
+            "squad_ready": squad["ready"] if squad else None,
             "assignment_id": lane["id"], "heat": lane["heat"], "lane": lane["lane"],
             "participant_id": lane["participant_id"], "delegation_id": lane["delegation_id"],
             "athlete_name": lane["athlete_name"], "team_name": lane["team_name"],
@@ -22484,6 +22688,15 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         <div id="entries-note" class="muted" style="font-size:12.5px;margin-top:10px;"></div></div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Relay squads</h2>
+          <span class="muted">Who swims which leg</span></div>
+        <p class="muted" style="margin-top:-6px;">A relay entry is four swimmers in an order, and the
+          order is what the start list prints. Enter them in the relay as you would any event, then
+          put them in order here — and reorder them as often as you like up to the start.</p>
+        <div id="relay-list"></div>
+        <div id="relay-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card section-title">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pt-note"></span></div>
         <p class="muted" style="margin-top:-6px;">A protest comes from the team manager or chef de mission,
           in writing, with the supporting facts, within the window after the event ends. No protest is
@@ -22742,6 +22955,54 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
            ${rules.scope === "day" ? "<strong>Withdrawing from one event withdraws that athlete from every "
              + "event on the same day.</strong>" : ""}`
         : "";
+    }
+
+    /* ---------- relay squads ---------- */
+    async function loadRelays() {
+      try {
+        const data = await api(`/api/delegations/${delegationId}/relays`);
+        $("relay-list").innerHTML = data.items.length === 0
+          ? `<p class="muted">You are not in any relay yet. Enter your swimmers in a relay event
+             above and the squad appears here.</p>`
+          : data.items.map((r) => `<div style="margin-bottom:16px;">
+              <div class="card-head" style="margin-bottom:4px;">
+                <h3 style="margin:0;">${esc(r.event_name)}</h3>
+                <span class="${r.ready ? "field-ok" : "muted"}">${r.ready
+                  ? "ready to swim" : esc(r.problems.join("; "))}</span></div>
+              <table class="data"><thead><tr><th style="width:110px;">Leg</th><th>Swimmer</th>
+                <th style="width:90px;">Reserve</th><th class="num">Entry time</th></tr></thead>
+                <tbody>${r.squad.map((m) => `<tr>
+                  <td><select data-leg="${r.event_id}:${m.entry_id}">
+                    <option value="">—</option>
+                    ${Array.from({ length: r.legs }, (_, i) => i + 1).map((n) =>
+                      `<option value="${n}">Leg ${n}</option>`).join("")}</select></td>
+                  <td>${esc(m.full_name)}${m.gender ? ` <span class="muted">${esc(m.gender)}</span>` : ""}</td>
+                  <td><input type="checkbox" data-reserve="${r.event_id}:${m.entry_id}"
+                       ${m.is_reserve ? "checked" : ""} /></td>
+                  <td class="num muted nowrap">${esc(shortTime(m.entry_time))}</td>
+                </tr>`).join("")}</tbody></table>
+              <div class="actions"><button class="small primary" data-relay-save="${r.event_id}">
+                Save the order</button></div>
+            </div>`).join("");
+        data.items.forEach((r) => r.squad.forEach((m) => {
+          const sel = document.querySelector(`[data-leg="${r.event_id}:${m.entry_id}"]`);
+          if (sel) sel.value = m.relay_leg || "";
+        }));
+        $("relay-list").querySelectorAll("[data-relay-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("relay-error", async () => {
+            const eventId = b.dataset.relaySave;
+            const squad = [...document.querySelectorAll(`[data-leg^="${eventId}:"]`)].map((sel) => {
+              const entryId = Number(sel.dataset.leg.split(":")[1]);
+              const reserve = document.querySelector(`[data-reserve="${eventId}:${entryId}"]`);
+              return { entry_id: entryId, relay_leg: sel.value || null,
+                       is_reserve: reserve ? reserve.checked : false };
+            });
+            const saved = await api(`/api/delegations/${delegationId}/relays/${eventId}`,
+              { method: "PUT", body: JSON.stringify({ squad }) });
+            await loadRelays();
+            if (!saved.ready) showError("relay-error", saved.problems.join("; "));
+          })));
+      } catch (e) { showError("relay-error", e.message); }
     }
 
     /* ---------- protests ---------- */
@@ -23095,7 +23356,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
-      renderProtestForm(); loadProtests();
+      renderProtestForm(); loadProtests(); loadRelays();
       loadTeamResults(); loadPhases(); loadTeamReports();
       if (!window.__draftsWatched) {
         window.__draftsWatched = true;
@@ -25659,6 +25920,11 @@ def run_selftest():
               [codes["SW-50FR-M"]["name"], codes["SW-4X100IM-X"]["name"]])
         check("relays know how many swimmers they take",
               codes["SW-4X100IM-X"]["relay_count"] == 4 and codes["SW-4X100IM-X"]["is_relay"], codes.get("SW-4X100IM-X"))
+        check("and a mixed relay keeps its makeup rule and its banding when copied in",
+              codes["SW-4X100IM-X"]["gender_mix"] == "2M2F"
+              and codes["SW-4X100IM-X"]["relay_mode"] == "age_group"
+              and codes["SW-4X100FR-M"]["gender_mix"] is None,
+              [codes["SW-4X100IM-X"].get("gender_mix"), codes["SW-4X100IM-X"].get("relay_mode")])
         check("the artistic programme matches the current one",
               codes["AS-TEAM-ACRO-X"]["name"] == "Team acrobatic" and codes["AS-SOLO-TEC-M"]["gender"] == "M",  # noqa: E501
               codes.get("AS-TEAM-ACRO-X"))
@@ -27679,6 +27945,114 @@ def run_selftest():
         check("so the top three of a single group take gold, silver and bronze",
               [m["medal"] for m in women["medals"]] == ["gold", "silver", "bronze"],
               [(m["team"], m["medal"]) for m in women["medals"]])
+
+        # --- relay squads ----------------------------------------------------------------
+        # A relay entry is four swimmers in an order, and the order is what the
+        # start list prints.
+        relay_event = codes["SW-4X100IM-X"]["id"]
+        relay_people = []
+        for index, gender in enumerate(("M", "M", "F", "F", "M")):
+            status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                 {"designation_code": "AT", "full_name": f"Relay Swimmer {index}"})
+            who = [p for p in added["roster"] if p["full_name"] == f"Relay Swimmer {index}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 {"gender": gender, "date_of_birth": "2006-02-02", "nationality": "Singapore"})
+            relay_people.append(who)
+        for index, who in enumerate(relay_people[:4]):
+            status, entered = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                   {"participant_id": who["id"],
+                                    "competition_event_id": relay_event,
+                                    "relay_leg": index + 1,
+                                    "entry_time": "4:10.00" if index == 0 else None})
+            who["entry_id"] = entered["id"]
+        check("a swimmer can be entered straight onto a leg", status == 201, entered)
+        status, clash = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                             {"participant_id": relay_people[4]["id"],
+                              "competition_event_id": relay_event, "relay_leg": 2})
+        check("but two swimmers cannot have the same leg",
+              status == 400 and "already swimming leg 2" in clash.get("error", ""), clash)
+        status, over = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                            {"participant_id": relay_people[4]["id"],
+                             "competition_event_id": relay_event, "relay_leg": 9})
+        check("nor a leg the relay does not have",
+              status == 400 and "4 legs" in over.get("error", ""), over)
+        status, reserve = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                               {"participant_id": relay_people[4]["id"],
+                                "competition_event_id": relay_event, "is_reserve": True})
+        check("a reserve is entered without a leg", status == 201, reserve)
+        relay_people[4]["entry_id"] = reserve["id"]
+
+        status, squads = call("GET", f"/api/delegations/{delegation_id}/relays", biz_admin_token)
+        squad = [r for r in squads["items"] if r["event_id"] == relay_event][0]
+        check("the squad reads back in leg order, reserves after",
+              [m["relay_leg"] for m in squad["ordered"]] == [1, 2, 3, 4]
+              and len(squad["reserves"]) == 1, [(m["full_name"], m["relay_leg"])
+                                                for m in squad["squad"]])
+        check("and a full squad is ready to swim",
+              squad["ready"] and squad["names"].count("·") == 3, squad["names"])
+
+        # "4 × 100 m Medley Relay (Mixed)" is two men and two women, which is a
+        # rule and not a preference.
+        status, reordered = call("PUT", f"/api/delegations/{delegation_id}/relays/{relay_event}",
+                                 biz_admin_token,
+                                 {"squad": [{"entry_id": relay_people[0]["entry_id"], "relay_leg": 4},
+                                            {"entry_id": relay_people[1]["entry_id"], "relay_leg": 3},
+                                            {"entry_id": relay_people[2]["entry_id"], "relay_leg": 2},
+                                            {"entry_id": relay_people[3]["entry_id"], "relay_leg": 1},
+                                            {"entry_id": relay_people[4]["entry_id"],
+                                             "is_reserve": True}]})
+        check("a team reorders its own squad, which it does all week",
+              status == 200 and [m["full_name"] for m in reordered["ordered"]]
+              == ["Relay Swimmer 3", "Relay Swimmer 2", "Relay Swimmer 1", "Relay Swimmer 0"],
+              [(m["relay_leg"], m["full_name"]) for m in reordered["ordered"]])
+        status, doubled = call("PUT", f"/api/delegations/{delegation_id}/relays/{relay_event}",
+                               biz_admin_token,
+                               {"squad": [{"entry_id": relay_people[0]["entry_id"], "relay_leg": 1},
+                                          {"entry_id": relay_people[1]["entry_id"], "relay_leg": 1}]})
+        check("two swimmers on one leg is refused", status == 400, doubled)
+        status, short = call("PUT", f"/api/delegations/{delegation_id}/relays/{relay_event}",
+                             biz_admin_token,
+                             {"squad": [{"entry_id": relay_people[0]["entry_id"], "relay_leg": 1},
+                                        {"entry_id": relay_people[1]["entry_id"], "relay_leg": 2},
+                                        {"entry_id": relay_people[2]["entry_id"], "relay_leg": None},
+                                        {"entry_id": relay_people[3]["entry_id"], "relay_leg": None}]})
+        check("a squad with empty legs is kept but not called ready",
+              short["ready"] is False and "leg 3, 4" in short["problems"][0], short["problems"])
+        status, mixed = call("PUT", f"/api/delegations/{delegation_id}/relays/{relay_event}",
+                             biz_admin_token,
+                             {"squad": [{"entry_id": relay_people[0]["entry_id"], "relay_leg": 1},
+                                        {"entry_id": relay_people[1]["entry_id"], "relay_leg": 2},
+                                        {"entry_id": relay_people[4]["entry_id"], "relay_leg": 3},
+                                        {"entry_id": relay_people[3]["entry_id"], "relay_leg": 4}]})
+        check("and a mixed relay of three men and one woman is flagged, not accepted quietly",
+              mixed["ready"] is False and "two men and two women" in mixed["problems"][0],
+              mixed["problems"])
+        call("PUT", f"/api/delegations/{delegation_id}/relays/{relay_event}", biz_admin_token,
+             {"squad": [{"entry_id": p["entry_id"], "relay_leg": i + 1}
+                        for i, p in enumerate(relay_people[:4])]
+                       + [{"entry_id": relay_people[4]["entry_id"], "is_reserve": True}]})
+
+        status, not_a_relay = call("PUT",
+                                   f"/api/delegations/{delegation_id}/relays/{codes['SW-50FR-M']['id']}",
+                                   biz_admin_token, {"squad": []})
+        check("an individual event has no squad to order", status == 400, not_a_relay)
+        status, _ = call("GET", f"/api/delegations/{delegation_id}/relays", customer_token)
+        check("and somebody else's squad is not theirs to see", status == 403, status)
+
+        # The start list is where the order actually matters.
+        call("POST", f"/api/competitions/{comp_id}/events/{relay_event}/seed", staff_token, {})
+        status, lists = call("GET",
+                             f"/api/competitions/{comp_id}/start-lists?event_id={relay_event}",
+                             staff_token)
+        lane = lists["items"][0]["heats"][0]["lanes"][0]
+        check("a relay lane on the start list carries the four names in order",
+              lane["squad_names"] and lane["squad_ready"] is True
+              and [m["relay_leg"] for m in lane["squad"]] == [1, 2, 3, 4], lane["squad_names"])
+        status, card = call("GET", f"/api/competitions/{comp_id}/events/{relay_event}/card",
+                            staff_token)
+        check("and so does the race card, so the referee has them at the blocks",
+              card["heats"][0]["lanes"][0]["squad_names"] == lane["squad_names"],
+              card["heats"][0]["lanes"][0]["squad_names"])
 
         # --- doping control, the organising committee's half ------------------------------
         # "The Test Distribution Plan and criteria for athlete selection for

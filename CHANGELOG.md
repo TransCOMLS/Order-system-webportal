@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **28,393**. The dependency list
+The file started at **1,230 lines** and is now **28,767**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,23 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Say who swims which leg — 813 checks
+A relay entry was one row per swimmer and nothing about the order, so the
+order lived on a piece of paper by the blocks. Now a leg sits on the entry,
+the squad is reordered as a whole from the team page (swapping two swimmers
+is one change to a team and two rows here), reserves sit on the squad without
+a leg, and a half-filled squad is kept but not called ready. Where a
+regulation fixes a mixed relay's makeup — "2 Male and 2 Female" — three men
+and one woman is flagged rather than accepted quietly. The start list and the
+race card both carry the four names in leg order, so the referee has them at
+the blocks, and the order can change up to the start.
+
+Found while testing it: copying the standard World Aquatics programme into a
+competition dropped `gender_mix` and `relay_mode`, so every mixed relay
+copied in had forgotten it was two men and two women, and every relay had
+forgotten it was banded on the sum of the ages. Both now come across, with a
+check of their own so it cannot come back quietly.
 
 ### Keep the doping control log — 798 checks
 Every regulation here has the same paragraph about it, and the organising
