@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (890 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (895 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -1006,7 +1006,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 890 checks: signup for both account types (and that signup
+database and runs 895 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1032,19 +1032,23 @@ the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
-looks for the three mistakes that have actually been made in here and that
-nothing else catches: a dict literal with the same key twice (`COLUMN_ADDITIONS`
-once had two `"orders"` entries, and the second silently shadowed the first, so
+looks for the mistakes that have actually been made in here and that nothing
+else catches: a dict literal with the same key twice (`COLUMN_ADDITIONS` once
+had two `"orders"` entries, and the second silently shadowed the first, so
 three columns were never added to existing databases), two routes registered on
 the same method and path (Flask keeps the first and the second quietly never
-runs), and a column listed in `COLUMN_ADDITIONS` that is not in the
-`CREATE TABLE` (a fresh database and an upgraded one then end up different
-shapes). None of them fail at import. All of them fail in production.
+runs), a column listed in `COLUMN_ADDITIONS` that is not in the `CREATE TABLE`
+(a fresh database and an upgraded one then end up different shapes), an index
+naming a column that does not exist, and a function nothing calls — a helper
+replaced rather than removed reads as live code to whoever comes next. None of
+them fail at import. All of them fail in production. The suite also hands the
+checker a scrap of source with one of each planted in it, because a check that
+never fires is indistinguishable from one that is broken.
 
 ### Speed
 
 Measured against a full championship — 30 federations, 750 people, 1,064
-entries, 118 events, the whole meet seeded into 96 start lists:
+entries, 118 events, the whole meet seeded into 96 start lists and then raced:
 
 | | |
 |---|---|
@@ -1052,8 +1056,19 @@ entries, 118 events, the whole meet seeded into 96 start lists:
 | Entries CSV, athletes report (CSV/Excel) | 12–27 ms |
 | Seeding every event in the meet | under 100 ms |
 | The whole meet's start lists (367 KB of JSON) | 18 ms |
-| Filing a race card — times, ranking, records, medal tally | 8 ms |
-| A 750-page PDF of certificates | 32 ms |
+| Filing a race card — times, ranking, records, medal tally | 11 ms |
+| Racing all 96 events, card by card | 1.6 s |
+| Planning a medal ceremony for every decided event (95 of them) | 20 ms |
+| The whole ceremony running order, with every podium | 13 ms |
+| Changing the podium rule, which redoes every medal in the meet | 16 ms |
+| 60 dive sheets (360 dives) read back | 7 ms |
+| Scoring one dive — strike, multiply, re-place the event | 5 ms |
+| Any of the eleven reports, in any of the three formats | 2–34 ms |
+| A 750-page PDF of certificates | 29 ms |
+
+Pages are built once at import, so each is gzipped once and given an ETag: the
+heaviest page is 183 KB of HTML and 41 KB over the wire, and a second visit is
+a 304 with no body at all.
 
 SQLite on one file, and nothing in the read paths grows worse than linearly
 with the number of teams.

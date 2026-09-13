@@ -43,6 +43,7 @@ Demo accounts (password shown) — see seed_demo_data() below for the full list:
 
 import ast
 import csv
+import gzip
 import hashlib
 import hmac
 import io
@@ -18176,9 +18177,10 @@ def _ceremony_report(conn, competition, _delegation_ids):
         (competition["id"],)).fetchall()
     headers = ["When", "Ceremony", "Session", "Event", "Place", "Medal", "Athlete", "Team",
                "Result", "Presenter", "Status"]
-    table, pending = [], []
+    table, pending, built = [], [], []
     for row in rows:
         item = ceremony_to_json(conn, row, competition)
+        built.append(item)
         presenter = " · ".join(x for x in (item["presenter"], item["presenter_title"]) if x)
         for block in item["events"]:
             for spot in block["podium"]:
@@ -18196,8 +18198,7 @@ def _ceremony_report(conn, competition, _delegation_ids):
         if not item["ready"]:
             pending.append([item["name"], "; ".join(item["problems"])])
     summary = [["Ceremonies", len(rows)],
-               ["Ready to run", sum(1 for r in rows
-                                    if ceremony_to_json(conn, r, competition)["ready"])],
+               ["Ready to run", sum(1 for i in built if i["ready"])],
                ["Held", sum(1 for r in rows if r["status"] == "held")],
                ["Podium cap per federation", competition["podium_per_team"] or "none"]]
     sheets = [("Running order", headers, table),
@@ -26889,8 +26890,29 @@ PAGES = {
 
 
 def _page_view(html):
+    """Serve one page. The pages are built once at import and never change
+    after that, so each is compressed once and tagged once, and a browser that
+    already has it gets 304 rather than 180 KB. There is no build step and no
+    assumption of a reverse proxy in front, so this belongs here.
+    """
+    body = html.encode("utf-8")
+    packed = gzip.compress(body, 9)
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+
     def view():
-        return Response(html, mimetype="text/html")
+        if request.headers.get("If-None-Match") == etag:
+            return Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+        wants_gzip = "gzip" in (request.headers.get("Accept-Encoding") or "")
+        payload = packed if wants_gzip else body
+        headers = {"ETag": etag,
+                   # no-cache is "revalidate every time", not "never cache":
+                   # a deployed fix has to reach an open tab on its next load.
+                   "Cache-Control": "no-cache",
+                   "Content-Length": str(len(payload))}
+        if wants_gzip:
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
+        return Response(payload, mimetype="text/html", headers=headers)
     return view
 
 
@@ -26899,9 +26921,8 @@ for _path, _html in PAGES.items():
                      view_func=_page_view(_html), methods=["GET"])
 
 
-@app.get("/")
-def root():
-    return Response(PAGES["/login.html"], mimetype="text/html")
+app.add_url_rule("/", endpoint="root", view_func=_page_view(PAGES["/login.html"]),
+                 methods=["GET"])
 
 
 @app.get("/favicon.svg")
@@ -26995,6 +27016,31 @@ def schema_self_check(source=None):
         for column in (c.strip() for c in columns.split(",")):
             if column not in declared[table]:
                 problems.append(f"index names {table}.{column}, which is not a column")
+
+    # A function nothing calls. This file grows by accretion and a helper that
+    # was replaced rather than removed reads as live code to whoever comes next.
+    # Anything Flask calls counts as called — a route, an error handler, a
+    # teardown — and those are decorated on `app`, whether as a call
+    # (@app.get("/x")) or bare (@app.teardown_appcontext).
+    def flask_hooked(function):
+        for decorator in function.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                    and target.value.id == "app"):
+                return True
+        return False
+
+    referenced = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            referenced.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced.add(node.attr)
+    for node in tree.body:
+        if (isinstance(node, ast.FunctionDef) and not flask_hooked(node)
+                and not node.name.startswith("_") and node.name not in referenced):
+            problems.append(f"{node.name}() on line {node.lineno} is defined but never called "
+                            "or referenced")
     return problems
 
 
@@ -29156,12 +29202,51 @@ def run_selftest():
         # "Certificate of participation will be given to all swimmers."
         # "Certificate of Recognition will be awarded to all new record holders."
         # --- the file's own shape --------------------------------------------------------
-        # Three bug classes this file has actually had, none of which fail at
-        # import: a shadowed dict key, a route registered twice, and a column
-        # added to old databases but missing from the CREATE TABLE.
+        # Bug classes this file has actually had, none of which fail at import:
+        # a shadowed dict key, a route registered twice, a column added to old
+        # databases but missing from the CREATE TABLE, and a helper left behind
+        # after whatever called it was rewritten.
         structural = schema_self_check()
         check("the file's own structure holds together", not structural,
               structural[:5])
+        # A check that never fires is indistinguishable from one that is broken,
+        # so it is shown to fire.
+        planted = schema_self_check("\n".join([
+            "SHADOW = {'a': 1, 'a': 2}",
+            "@app.get('/x')",
+            "def one(): pass",
+            "@app.get('/x')",
+            "def two(): pass",
+            "def orphan(): pass",
+            "def called(): pass",
+            "print(called())",
+        ]))
+        # Pages are built once and never change, so they are compressed once and
+        # tagged once — the biggest page is 180 KB of HTML nobody should fetch
+        # twice.
+        page = client.get("/competition.html", headers={"Accept-Encoding": "gzip"})
+        plain = client.get("/competition.html", headers={"Accept-Encoding": ""})
+        check("a page is served gzipped to a browser that takes it",
+              page.status_code == 200 and page.headers.get("Content-Encoding") == "gzip"
+              and page.headers.get("Vary") == "Accept-Encoding"
+              and len(page.data) < len(plain.data) / 3
+              and b"<title>" in gzip.decompress(page.data),
+              (len(page.data), len(plain.data)))
+        check("and uncompressed to one that does not, with the same page in it",
+              plain.status_code == 200 and "Content-Encoding" not in plain.headers
+              and gzip.decompress(page.data) == plain.data, plain.headers.get("Content-Encoding"))
+        tag = page.headers.get("ETag")
+        again = client.get("/competition.html", headers={"If-None-Match": tag})
+        check("a browser that already has the page is told so rather than sent it again",
+              tag and again.status_code == 304 and not again.data, (tag, again.status_code))
+        check("every page is tagged, and no two pages share a tag",
+              len({client.get(path).headers.get("ETag") for path in PAGES}) == len(PAGES),
+              len(PAGES))
+        check("and the checks that say so would fire if it did not",
+              any("appears 2 times" in p for p in planted)
+              and any("GET /x is registered 2 times" in p for p in planted)
+              and any("orphan() on line 6" in p for p in planted)
+              and not any("called()" in p for p in planted), planted)
 
         check("a number reads as an ordinal, including the teens",
               [ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 101)]

@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **31,439**. The dependency list
+The file started at **1,230 lines** and is now **31,524**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,31 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Load test and re-audit the whole thing — 895 checks
+No new feature: a pass over everything built so far, at championship scale.
+
+Thirty federations, 750 people, 1,064 entries, 118 events, the whole meet
+seeded into 96 start lists and then raced card by card. Everything holds:
+racing all 96 events takes 1.6 s, planning a ceremony for each of the 95
+decided events takes 20 ms, the whole ceremony running order with every podium
+reads in 13 ms, changing the podium rule and redoing every medal in the meet
+takes 16 ms, and every one of the eleven reports builds in all three formats in
+between 2 and 34 ms.
+
+Three things came out of it:
+
+- The medal ceremony report built every ceremony twice — once for the table and
+  again for the summary line. Now once.
+- The file's own structural check learned a fifth mistake: a function nothing
+  calls. It had been living in a throwaway script beside the repository, which
+  is no use to anyone who comes later. It is also now shown to fire, by handing
+  it a scrap of source with a shadowed dict key, a duplicated route and an
+  orphan function planted in it — a check that never fires is
+  indistinguishable from one that is broken.
+- Pages are built once at import and never change, so each is now gzipped once
+  and given an ETag. The heaviest page was 183 KB over the wire every time it
+  loaded; it is 41 KB now, and a second visit is a 304 with no body at all.
 
 ### Run an open water race — 890 checks
 Open water was on the programme as an event code and nothing else, and a sea
