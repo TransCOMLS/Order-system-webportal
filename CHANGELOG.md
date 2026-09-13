@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **23,541**. The dependency list
+The file started at **1,230 lines** and is now **23,913**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,16 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Type the times straight onto the start list — 666 checks
+The other half of seeding. The start list comes back as a race card with the
+swimmer already in every lane and one box beside each, so only the mark is
+typed — on a small meet there is no scoring software to export from, and
+everything else was being typed twice. Saving the card files the times, ranks
+the race (dead heats share a place, a DSQ never gets one), checks every swim
+against the records on file and redoes the medal tally, which closes the loop
+from entries to the board. A blank lane is one nobody has typed yet, not a swim
+that did not happen.
 
 ### Track the judges each team owes, and charge for the ones they don't send — 653 checks
 "Each team must send a minimum of one and a maximum of two judges to

@@ -313,6 +313,26 @@ official entry form for lane allocation purposes" — so it does the arithmetic.
 - **A whole session seeds in one go**, and the result prints as a start list in
   CSV, Excel or PDF — one sheet per session, the sheet the referee holds.
 
+### The race card
+
+Seeding puts a name in every lane. What happened in that lane is the next thing
+anybody writes down — and on a small meet there is no scoring software to
+export it from.
+
+So `/results.html` hands the start list back as a card with the swimmers
+already on it and one box per lane. Only the mark is typed; the athlete, team,
+event, round, heat and lane are already known. Saving it does the three things
+that used to happen separately and sometimes not at all: **files the times,
+ranks the race** (fastest first, or highest score for the judged sports, with a
+dead heat sharing the place and a DNS, DNF or DSQ never getting one), and
+**checks every swim against the records on file** before redoing the medal
+tally.
+
+A lane left blank is a lane nobody has typed yet, not a swim that did not
+happen — clearing one takes the result away rather than filing an empty one.
+Typing over a lane corrects it instead of doubling it, and a lane that is not
+on the start list is reported rather than silently dropped.
+
 ### Results, medals and records
 
 `/results.html` is the scoreboard, and the place staff load results from

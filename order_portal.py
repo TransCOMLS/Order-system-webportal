@@ -12564,6 +12564,198 @@ def fill_missing_places(conn, competition_id, import_id):
             conn.execute("UPDATE competition_results SET place = ? WHERE id = ?", (place, member["id"]))
 
 
+# ---- the race card: times typed straight onto the start list -----------------
+#
+# Seeding puts a name in every lane. What happened in that lane is the next
+# thing anybody writes down, and until now it had to be typed again from
+# scratch — athlete, team, event, round, heat, lane — or wait for an export
+# from the scoring software. On a small meet there is no scoring software.
+#
+# So the start list comes back as a card with the swimmers already on it and
+# one box per lane, and posting it back files the results, ranks the race,
+# checks the records and redoes the medal tally in one go.
+
+
+def rank_event_round(conn, competition_id, event_id, round_code):
+    """Order one race — fastest time, or highest score for the judged sports.
+
+    A dead heat shares the place, and a DNS, DNF or DSQ never gets one. This is
+    the same arithmetic an import does, applied to a race that was typed in
+    rather than imported.
+    """
+    rows = conn.execute(
+        """SELECT * FROM competition_results
+           WHERE competition_id = ? AND competition_event_id = ? AND round = ?""",
+        (competition_id, event_id, round_code)).fetchall()
+    if not rows:
+        return 0
+    judged = is_judged(rows[0]["discipline"])
+    members = [r for r in rows if not r["component"]] or rows
+    rankable = [r for r in members if r["status"] in RANKED_STATUSES
+                and (r["score"] is not None if judged else r["result_seconds"] is not None)]
+    for row in members:
+        if row not in rankable and row["place"] is not None:
+            conn.execute("UPDATE competition_results SET place = NULL WHERE id = ?", (row["id"],))
+    rankable.sort(key=lambda r: -r["score"] if judged else r["result_seconds"])
+    place, previous, shown = 0, None, 0
+    for index, member in enumerate(rankable, start=1):
+        value = member["score"] if judged else member["result_seconds"]
+        if previous is not None and abs(value - previous) < 1e-9:
+            place = shown                      # a dead heat shares the place
+        else:
+            place, shown = index, index
+        previous = value
+        conn.execute("UPDATE competition_results SET place = ? WHERE id = ?", (place, member["id"]))
+    return len(rankable)
+
+
+@app.get("/api/competitions/<int:competition_id>/events/<int:event_id>/card")
+@require_auth
+@require_role(*STAFF_ROLES)
+def race_card(competition_id, event_id):
+    """The start list with a box beside every lane, and whatever is already in it."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    round_code = request.args.get("round") or result_round(event["round"] or "TIM") or "TIM"
+    lanes = conn.execute(
+        """SELECT * FROM heat_assignments WHERE competition_event_id = ? AND round = ?
+           ORDER BY heat, lane""", (event_id, round_code)).fetchall()
+    if not lanes:
+        raise ApiError(f"{event['name']} has not been seeded for {RESULT_ROUNDS.get(round_code, round_code)} yet")
+    existing = {}
+    for row in conn.execute(
+            """SELECT * FROM competition_results WHERE competition_event_id = ? AND round = ?""",
+            (event_id, round_code)):
+        existing[(row["heat"], row["lane"])] = row
+    heats = []
+    for lane in lanes:
+        result = existing.get((lane["heat"], lane["lane"]))
+        if not heats or heats[-1]["heat"] != lane["heat"]:
+            heats.append({"heat": lane["heat"], "lanes": []})
+        heats[-1]["lanes"].append({
+            "assignment_id": lane["id"], "heat": lane["heat"], "lane": lane["lane"],
+            "participant_id": lane["participant_id"], "delegation_id": lane["delegation_id"],
+            "athlete_name": lane["athlete_name"], "team_name": lane["team_name"],
+            "country": lane["country"], "seed_time": lane["seed_time"],
+            "seed_rank": lane["seed_rank"],
+            "result_id": result["id"] if result else None,
+            "result_time": result["result_time"] if result else None,
+            "score": result["score"] if result else None,
+            "status": result["status"] if result else "OK",
+            "place": result["place"] if result else None,
+            "note": result["note"] if result else None,
+        })
+    return jsonify({
+        "event": {"id": event["id"], "name": event["name"], "code": event["code"],
+                  "event_no": event["event_no"], "discipline": event["discipline"],
+                  "age_group": event["age_group"], "session_date": event["session_date"],
+                  "judged": is_judged(event["discipline"])},
+        "round": round_code, "round_label": RESULT_ROUNDS.get(round_code, round_code),
+        "heats": heats,
+        "statuses": RESULT_STATUS_LABELS,
+        "filled": sum(1 for h in heats for a in h["lanes"] if a["result_id"]),
+        "lanes": sum(len(h["lanes"]) for h in heats),
+        "course": competition["course"],
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/events/<int:event_id>/card")
+@require_auth
+@require_role(*STAFF_ROLES)
+def save_race_card(competition_id, event_id):
+    """File the times. One call per heat, or the whole event at once.
+
+    Every lane already knows who is in it, so only the mark is typed. Saving
+    ranks the race, checks it against the records on file and redoes the medal
+    tally — the three things that used to happen separately and sometimes not
+    at all.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    round_code = result_round(data.get("round") or event["round"] or "TIM") or "TIM"
+    entries = data.get("lanes")
+    if not isinstance(entries, list) or not entries:
+        raise ApiError("Send the lanes, each with a time or a status")
+    judged = is_judged(event["discipline"])
+
+    saved, cleared, problems = 0, 0, []
+    for item in entries:
+        lane = conn.execute("SELECT * FROM heat_assignments WHERE id = ? AND competition_event_id = ?",
+                            (item.get("assignment_id"), event_id)).fetchone()
+        if not lane:
+            problems.append(f"Lane {item.get('lane', '?')} is not on this start list")
+            continue
+        status = result_status(item.get("status") or "OK")
+        time_text, seconds = parse_result_time(item.get("result_time"))
+        score = parse_number(item.get("score"))
+        blank = time_text is None and score is None
+        if blank and status in RANKED_STATUSES:
+            # Nothing typed yet — leave the lane alone rather than filing an
+            # empty result that would rank as a non-swim.
+            row = conn.execute(
+                """SELECT id FROM competition_results WHERE competition_event_id = ? AND round = ?
+                   AND heat = ? AND lane = ?""",
+                (event_id, round_code, lane["heat"], lane["lane"])).fetchone()
+            if row:
+                conn.execute("DELETE FROM competition_results WHERE id = ?", (row["id"],))
+                cleared += 1
+            continue
+        if status in RANKED_STATUSES and judged and score is None:
+            problems.append(f"Heat {lane['heat']} lane {lane['lane']}: a judged event needs a score")
+            continue
+        existing = conn.execute(
+            """SELECT id FROM competition_results WHERE competition_event_id = ? AND round = ?
+               AND heat = ? AND lane = ?""",
+            (event_id, round_code, lane["heat"], lane["lane"])).fetchone()
+        values = (competition_id, event_id, lane["delegation_id"], lane["participant_id"],
+                  event["discipline"], event["code"], event["name"], event["age_group"],
+                  lane["athlete_name"], lane["team_name"], lane["country"], round_code,
+                  lane["heat"], lane["lane"], time_text, seconds, score, status,
+                  clean_text(item.get("note"), max_length=400) or None)
+        if existing:
+            conn.execute(
+                """UPDATE competition_results SET competition_id = ?, competition_event_id = ?,
+                       delegation_id = ?, participant_id = ?, discipline = ?, event_code = ?,
+                       event_name = ?, age_group = ?, athlete_name = ?, team_name = ?, country = ?,
+                       round = ?, heat = ?, lane = ?, result_time = ?, result_seconds = ?, score = ?,
+                       status = ?, note = ?, source = 'card' WHERE id = ?""",
+                (*values, existing["id"]))
+        else:
+            conn.execute(
+                """INSERT INTO competition_results
+                   (competition_id, competition_event_id, delegation_id, participant_id, discipline,
+                    event_code, event_name, age_group, athlete_name, team_name, country, round,
+                    heat, lane, result_time, result_seconds, score, status, note, source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'card')""", values)
+        saved += 1
+
+    ranked = rank_event_round(conn, competition_id, event_id, round_code)
+    recompute_medals(conn, competition_id)
+    broken = flag_records(conn, competition_id)
+    audit(conn, "results.card", "event", event_id,
+          f"{saved} lane(s) in {RESULT_ROUNDS.get(round_code, round_code)}")
+    conn.commit()
+    rows = conn.execute(
+        """SELECT * FROM competition_results WHERE competition_event_id = ? AND round = ?
+           ORDER BY place IS NULL, place, heat, lane""", (event_id, round_code)).fetchall()
+    return jsonify({
+        "saved": saved, "cleared": cleared, "ranked": ranked, "problems": problems,
+        "round": round_code,
+        "results": [result_to_json(r) for r in rows],
+        "records_broken": [b for b in broken
+                           if b["result_id"] in {r["id"] for r in rows}],
+    })
+
+
 def medals_available(starters, minus_one):
     """How many medals this event pays out.
 
@@ -19697,6 +19889,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
       <div class="tabs" id="tabs">
         <button data-pane="results" class="active">Results</button>
         <button data-pane="medals">Medal tally</button>
+        <button data-pane="card" id="tab-card" style="display:none;">Race card</button>
         <button data-pane="records">Records</button>
         <button data-pane="imports" id="tab-imports" style="display:none;">Imports</button>
       </div>
@@ -19762,6 +19955,32 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
           <div id="tally">Loading&hellip;</div></div>
         <div class="card section-title"><h2>Record highlights</h2><div id="record-highlights"></div></div>
         <div class="card section-title"><h2>Medallists</h2><div id="medallists"></div></div>
+      </div>
+
+      <div id="pane-card" style="display:none;">
+        <div class="card">
+          <div class="card-head"><h2>Race card</h2>
+            <span class="muted">The start list, with a box for every lane</span></div>
+          <p class="muted" style="margin-top:-6px;">Every lane already knows who is in it, so only the
+            mark is typed. Saving files the times, ranks the race, checks it against the records on
+            file and redoes the medal tally.</p>
+          <div class="toolbar">
+            <select id="card-event" class="grow"></select>
+            <select id="card-round"></select>
+            <button class="small" id="card-load-btn">Open the card</button>
+          </div>
+          <div id="card-note" class="muted" style="font-size:12.5px;"></div>
+          <div id="card-error" class="field-error" style="display:none"></div>
+        </div>
+        <div class="card" id="card-body-card" style="display:none;">
+          <div class="card-head"><h2 id="card-title"></h2><span class="muted" id="card-filled"></span></div>
+          <div id="card-body"></div>
+          <div class="actions">
+            <button class="small primary" id="card-save-btn">Save the times</button>
+          </div>
+          <div id="card-result" class="field-ok" style="display:none"></div>
+          <div id="card-save-error" class="field-error" style="display:none"></div>
+        </div>
       </div>
 
       <div id="pane-records" style="display:none;">
@@ -20009,6 +20228,48 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <td>${medalDot(m.medal)}${esc(m.medal_label || "")}</td></tr>`).join("") + `</tbody></table>`;
     }
 
+    /* ---------- the race card ---------- */
+    let card = null;
+
+    function renderCard() {
+      if (!card) { show("card-body-card", false); return; }
+      show("card-body-card", true);
+      $("card-title").textContent =
+        `${card.event.event_no ? card.event.event_no + " " : ""}${card.event.name} — ${card.round_label}`;
+      $("card-filled").textContent = `${card.filled} of ${card.lanes} lanes filled`;
+      const judged = card.event.judged;
+      const statuses = Object.entries(card.statuses)
+        .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+      $("card-body").innerHTML = card.heats.map((h) => `
+        <table class="data" style="margin-bottom:12px;"><thead>
+          <tr><th colspan="6">Heat ${h.heat} of ${card.heats.length}</th></tr>
+          <tr><th style="width:56px;">Lane</th><th>Name</th><th>Team</th><th class="num">Seed</th>
+              <th style="width:150px;">${judged ? "Score" : "Time"}</th><th style="width:140px;">Status</th></tr>
+        </thead><tbody>${h.lanes.map((l) => `<tr>
+          <td><strong>${l.lane}</strong></td>
+          <td>${esc(l.athlete_name || "")}</td>
+          <td class="muted">${esc(l.team_name || "")}</td>
+          <td class="num muted nowrap">${esc(shortTime(l.seed_time))}</td>
+          <td><input type="${judged ? "number" : "text"}" ${judged ? 'step="0.01"' : ""}
+                 data-card="${l.assignment_id}" data-kind="${judged ? "score" : "time"}"
+                 value="${esc(judged ? (l.score ?? "") : shortTime(l.result_time, ""))}"
+                 placeholder="${judged ? "0.00" : "25.10 or 1:52.40"}" style="width:100%;" /></td>
+          <td><select data-status="${l.assignment_id}">${statuses}</select></td>
+        </tr>`).join("")}</tbody></table>`).join("");
+      card.heats.forEach((h) => h.lanes.forEach((l) => {
+        const sel = document.querySelector(`[data-status="${l.assignment_id}"]`);
+        if (sel) sel.value = l.status || "OK";
+      }));
+    }
+
+    async function loadCard() {
+      const eventId = $("card-event").value;
+      if (!eventId) { showError("card-error", "Pick an event first."); return; }
+      card = await api(`/api/competitions/${competitionId}/events/${eventId}/card`
+        + `?round=${encodeURIComponent($("card-round").value)}`);
+      renderCard();
+    }
+
     async function loadRecords() {
       try { records = await api(`/api/competitions/${competitionId}/records`); }
       catch (e) { $("records-list").innerHTML = `<div class="empty-state">${esc(e.message)}</div>`; return; }
@@ -20100,7 +20361,8 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         const data = await api(`/api/competitions/${competitionId}/events`);
         events = (data && data.items) || [];
       } catch (e) { events = []; }  // teams can't read the programme; the page still works
-      [["m-event", "— not on the programme —"], ["rec-event", "— by distance and stroke —"]].forEach(([id, blank]) => {
+      [["m-event", "— not on the programme —"], ["rec-event", "— by distance and stroke —"],
+       ["card-event", "— pick an event —"]].forEach(([id, blank]) => {
         const select = $(id);
         if (!select) return;
         select.innerHTML = `<option value="">${blank}</option>`;
@@ -20124,12 +20386,40 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["results", "medals", "records", "imports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        ["results", "medals", "card", "records", "imports"]
+          .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "medals") await loadMedals();
         if (btn.dataset.pane === "records" && !records) await loadRecords();
         if (btn.dataset.pane === "imports") await loadImports();
       });
     });
+
+    $("card-load-btn").addEventListener("click", () => guard("card-error", loadCard));
+    $("card-event").addEventListener("change", () => guard("card-error", loadCard));
+    $("card-round").addEventListener("change", () => guard("card-error", loadCard));
+
+    $("card-save-btn").addEventListener("click", () => guard("card-save-error", async () => {
+      if (!card) return;
+      const lanes = [...document.querySelectorAll("[data-card]")].map((input) => {
+        const id = Number(input.dataset.card);
+        const status = (document.querySelector(`[data-status="${id}"]`) || {}).value || "OK";
+        const entry = { assignment_id: id, status };
+        if (input.dataset.kind === "score") entry.score = input.value === "" ? null : Number(input.value);
+        else entry.result_time = input.value || null;
+        return entry;
+      });
+      const saved = await api(
+        `/api/competitions/${competitionId}/events/${card.event.id}/card`,
+        { method: "POST", body: JSON.stringify({ round: card.round, lanes }) });
+      const broke = saved.records_broken.length
+        ? ` ${saved.records_broken.length} record(s) broken.` : "";
+      const gone = saved.cleared ? ` ${saved.cleared} lane(s) cleared.` : "";
+      $("card-result").textContent = `${saved.saved} lane(s) filed, ${saved.ranked} ranked.`
+        + gone + broke + (saved.problems.length ? ` ${saved.problems.join("; ")}` : "");
+      show("card-result", true);
+      await loadCard();
+      await guard("error", loadResults);
+    }));
 
     ["discipline-filter", "medals-only", "mine-only"].forEach((id) =>
       $(id).addEventListener("change", () => guard("error", loadResults)));
@@ -20148,6 +20438,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       show("import-card", isStaff(user));
       show("record-form-card", isStaff(user));
       $("tab-imports").style.display = isStaff(user) ? "" : "none";
+      $("tab-card").style.display = isStaff(user) ? "" : "none";
       downloadOnClick("results-csv", `/api/competitions/${competitionId}/results.csv`,
                       `competition-${competitionId}-results.csv`);
       try {
@@ -20155,7 +20446,11 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         $("import-help").textContent = meta.hytek_advice;
         $("scoring-note").textContent = Object.values(meta.scoring_systems)
           .filter((v, i, all) => all.indexOf(v) === i).join(" · ");
-        meta.rounds.forEach((r) => $("m-round").add(new Option(r.label, r.code)));
+        meta.rounds.forEach((r) => {
+          $("m-round").add(new Option(r.label, r.code));
+          $("card-round").add(new Option(r.label, r.code));
+        });
+        $("card-round").value = "TIM";
         meta.statuses.forEach((s) => $("m-status").add(new Option(s.label, s.code)));
         meta.record_types.forEach((r) => $("rec-type").add(new Option(r.label, r.code)));
         $("m-round").value = "FIN";
@@ -22674,6 +22969,83 @@ def run_selftest():
               delegate["designation_code"] == "TD"
               and {o["designation_code"] for o in after["items"] if o["function"] == "REF"} == {"NTO"},
               [(o["function"], o["designation_code"]) for o in after["items"][:4]])
+
+        # --- the race card ---------------------------------------------------------------
+        # Seeding put a name in every lane; the card is where what happened in
+        # that lane gets written down, without typing any of it again.
+        card_event = codes["SW-200BR-M"]["id"]
+        for index in range(6):
+            status, person = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                  {"designation_code": "AT", "full_name": f"Card Swimmer {index}"})
+            who = [p for p in person["roster"] if p["full_name"] == f"Card Swimmer {index}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 {"gender": "M", "date_of_birth": "2005-06-01", "nationality": "Singapore"})
+            call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                 {"participant_id": who["id"], "competition_event_id": card_event,
+                  "entry_time": f"2:3{index}.00"})
+        status, data = call("GET", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                            staff_token)
+        check("a card can't be opened before the event is seeded",
+              status == 400 and "seeded" in data.get("error", ""), data)
+
+        call("POST", f"/api/competitions/{comp_id}/events/{card_event}/seed", staff_token, {})
+        status, race = call("GET", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                            staff_token)
+        check("the card comes back as the start list with a box per lane",
+              status == 200 and race["lanes"] == 6 and race["filled"] == 0
+              and len(race["heats"]) == 1, {"lanes": race["lanes"], "filled": race["filled"]})
+        check("with the swimmer already named, so only the mark is typed",
+              all(l["athlete_name"] and l["participant_id"] for l in race["heats"][0]["lanes"]),
+              [l["athlete_name"] for l in race["heats"][0]["lanes"]])
+
+        lanes = race["heats"][0]["lanes"]
+        times = ["2:28.10", "2:29.40", "2:30.00", "2:30.00", "", "2:35.90"]
+        payload = [{"assignment_id": l["assignment_id"], "result_time": t,
+                    "status": "DSQ" if index == 4 else "OK"}
+                   for index, (l, t) in enumerate(zip(lanes, times))]
+        payload[4]["result_time"] = None
+        status, filed = call("POST", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                             staff_token, {"round": race["round"], "lanes": payload})
+        check("filing the card files the times and ranks the race in one go",
+              status == 200 and filed["saved"] == 6 and filed["ranked"] == 5, filed)
+        placed = {r["athlete_name"]: r["place"] for r in filed["results"]}
+        winner = [r for r in filed["results"] if r["place"] == 1][0]
+        check("fastest first", winner["result_time"] == "00:02:28.10", winner)
+        dead_heat = sorted(r["place"] for r in filed["results"]
+                           if r["result_time"] == "00:02:30.00")
+        check("a dead heat shares the place", dead_heat == [3, 3], dead_heat)
+        check("and a disqualification never gets one",
+              [r["place"] for r in filed["results"] if r["status"] == "DSQ"] == [None],
+              [(r["athlete_name"], r["status"], r["place"]) for r in filed["results"]])
+        check("the fifth place is skipped after the dead heat",
+              sorted(p for p in placed.values() if p) == [1, 2, 3, 3, 5],
+              sorted(p for p in placed.values() if p))
+
+        # A lane left blank is not a result — it is a lane nobody has typed yet.
+        blank = [dict(p, result_time=None, status="OK") for p in payload[:1]]
+        status, cleared = call("POST", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                               staff_token, {"round": race["round"], "lanes": blank})
+        check("clearing a lane takes the result away rather than filing an empty one",
+              cleared["cleared"] == 1 and cleared["saved"] == 0, cleared)
+        status, reopened = call("GET", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                                staff_token)
+        check("and the card reopens with what is already filled",
+              reopened["filled"] == 5, reopened["filled"])
+
+        status, again = call("POST", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                             staff_token, {"round": race["round"], "lanes": payload})
+        check("typing over a lane corrects it rather than doubling it",
+              again["saved"] == 6 and len(again["results"]) == 6, len(again["results"]))
+        status, _ = call("POST", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                         biz_admin_token, {"round": race["round"], "lanes": payload})
+        check("and a team never files results", status == 403, status)
+        status, nonsense = call("POST", f"/api/competitions/{comp_id}/events/{card_event}/card",
+                                staff_token,
+                                {"round": race["round"],
+                                 "lanes": [{"assignment_id": 999999, "result_time": "2:00.00"}]})
+        check("a lane that isn't on the start list is reported, not silently dropped",
+              nonsense["problems"] and "not on this start list" in nonsense["problems"][0],
+              nonsense.get("problems"))
 
         # --- judges each team owes -------------------------------------------------------
         # "Each team must send a minimum of one and a maximum of two judges to
