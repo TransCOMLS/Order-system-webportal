@@ -9192,6 +9192,218 @@ def set_dive_rules(competition_id, event_id):
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
 
 
+# ---- the public scoreboard ----------------------------------------------------
+#
+# A championship exists to produce a result, and the result is public: it goes
+# on a board by the pool, into a press pack, onto a screen, and to families in
+# another country watching a stream. Until now it was behind a login, which
+# meant the one thing everybody wants was the one thing only registered users
+# could read.
+#
+# So: a signed-out scoreboard, for competitions whose results have been
+# published and only those. What it shows is what a scoreboard shows — a name,
+# a team, a time, a place — and deliberately nothing else. Every other thing
+# this portal holds about a person (their date of birth, their passport, their
+# room, their flight, what their federation was invoiced) stays behind the
+# login it has always been behind.
+#
+# These are the only routes in the file with no @require_auth, so they are kept
+# together, and each one starts by proving the competition is published.
+
+# What a scoreboard says about a person. Anything not on this list does not
+# leave the building, and the list is short on purpose.
+PUBLIC_RESULT_FIELDS = ("athlete_name", "team_name", "country", "round", "round_label",
+                        "heat", "lane", "place", "result_time", "score", "points",
+                        "status", "status_label", "medal", "medal_label", "records",
+                        "component_label", "event_code", "event_name", "age_group",
+                        "competition_event_id", "discipline")
+
+
+def public_result(row):
+    """One result, cut down to what belongs on a board."""
+    full = result_to_json(row)
+    return {key: full[key] for key in PUBLIC_RESULT_FIELDS}
+
+
+def load_published_competition(competition_id):
+    """A competition anybody may read, or a 404.
+
+    Not a 403: whether an unpublished competition exists is not something an
+    anonymous caller needs to be able to find out.
+    """
+    conn = db()
+    row = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
+    if not row or not row["results_published"]:
+        raise NotFound("No published results for that competition")
+    return conn, row
+
+
+def public_competition_json(row):
+    return {
+        "id": row["id"], "name": row["name"], "short_name": row["short_name"],
+        "start_date": row["start_date"], "end_date": row["end_date"],
+        "city": row["city"], "country": row["country"], "venue": row["venue"],
+        "course": row["course"], "rules_edition": row["rules_edition"],
+        "team_scoring": row["team_scoring"],
+    }
+
+
+@app.get("/api/public/competitions")
+def public_competitions():
+    """Every meet with published results, newest first."""
+    conn = db()
+    rows = conn.execute(
+        """SELECT * FROM competitions WHERE results_published = 1
+           ORDER BY COALESCE(start_date, created_at) DESC, id DESC LIMIT 100""").fetchall()
+    return jsonify({"items": [public_competition_json(r) for r in rows], "count": len(rows)})
+
+
+@app.get("/api/public/competitions/<int:competition_id>")
+def public_scoreboard(competition_id):
+    """The board: results by event, the medal tally, and the records broken."""
+    conn, competition = load_published_competition(competition_id)
+    discipline = request.args.get("discipline")
+    search = (request.args.get("q") or "").strip().lower()
+    clauses, params = ["r.competition_id = ?"], [competition_id]
+    if discipline:
+        clauses.append("r.discipline = ?")
+        params.append(discipline)
+    rows = conn.execute(
+        f"""SELECT r.*, e.event_no, e.sort_order FROM competition_results r
+            LEFT JOIN competition_events e ON e.id = r.competition_event_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY e.sort_order, r.event_name, r.round, r.place IS NULL, r.place""",
+        params).fetchall()
+    if search:
+        rows = [r for r in rows
+                if search in (r["athlete_name"] or "").lower()
+                or search in (r["team_name"] or "").lower()
+                or search in (r["event_name"] or "").lower()]
+    events, order = {}, []
+    for row in rows:
+        key = (row["competition_event_id"], row["event_name"], row["age_group"])
+        if key not in events:
+            order.append(key)
+            events[key] = {"competition_event_id": row["competition_event_id"],
+                           "event_no": row["event_no"], "event_name": row["event_name"],
+                           "age_group": row["age_group"], "discipline": row["discipline"],
+                           "results": []}
+        events[key]["results"].append(public_result(row))
+    return jsonify({
+        "competition": public_competition_json(competition),
+        "events": [events[k] for k in order],
+        "count": len(rows),
+        "disciplines": sorted({r["discipline"] for r in rows if r["discipline"]}),
+    })
+
+
+@app.get("/api/public/competitions/<int:competition_id>/medals")
+def public_medals(competition_id):
+    """The table everyone looks at, without having to sign in to look."""
+    conn, competition = load_published_competition(competition_id)
+    scheme = competition["team_scoring"] or "medals"
+    rows = conn.execute(
+        """SELECT r.*, d.name AS delegation_name, d.noc_code, e.relay_count
+           FROM competition_results r
+           LEFT JOIN delegations d ON d.id = r.delegation_id
+           LEFT JOIN competition_events e ON e.id = r.competition_event_id
+           WHERE r.competition_id = ? AND r.status = 'OK'""", (competition_id,)).fetchall()
+    tally = {}
+    for row in rows:
+        team = row["delegation_name"] or row["team_name"] or row["country"] or "Unattached"
+        entry = tally.setdefault(team, {"team": team, "noc_code": row["noc_code"] or row["country"],
+                                        "gold": 0, "silver": 0, "bronze": 0, "total": 0,
+                                        "records": 0, "points": 0})
+        if row["medal"]:
+            entry[row["medal"]] += 1
+            entry["total"] += 1
+        if row["record_flag"]:
+            entry["records"] += 1
+        entry["points"] += team_points(scheme, row["place"], (row["relay_count"] or 1) > 1,
+                                       bool(row["record_flag"]))
+    by_points = TEAM_SCORING_SCHEMES.get(scheme, {}).get("points")
+    table = sorted(tally.values(),
+                   key=(lambda e: (-e["points"], -e["gold"], -e["silver"], -e["bronze"], e["team"]))
+                   if by_points else
+                   (lambda e: (-e["gold"], -e["silver"], -e["bronze"], -e["records"], e["team"])))
+    for index, entry in enumerate(table, start=1):
+        entry["rank"] = index
+    records = [{"athlete_name": r["athlete_name"] or r["team_name"], "team_name": r["team_name"],
+                "event_name": r["event_name"], "result_time": r["result_time"],
+                "score": r["score"],
+                "records": [{"code": c, "label": RECORD_TYPES.get(c, c)}
+                            for c in (r["record_flag"] or "").split(",") if c]}
+               for r in rows if r["record_flag"]]
+    medallists = [public_result(r) for r in rows if r["medal"]]
+    return jsonify({"competition": public_competition_json(competition), "tally": table,
+                    "records": records, "medallists": medallists,
+                    "scheme": TEAM_SCORING_SCHEMES.get(scheme, {}).get("label", scheme)})
+
+
+@app.get("/api/public/competitions/<int:competition_id>/start-lists")
+def public_start_lists(competition_id):
+    """Heats and lanes, which is what a spectator reads before a race."""
+    conn, competition = load_published_competition(competition_id)
+    clauses, params = ["h.competition_id = ?"], [competition_id]
+    if request.args.get("event_id", "").isdigit():
+        clauses.append("h.competition_event_id = ?")
+        params.append(int(request.args["event_id"]))
+    rows = conn.execute(
+        f"""SELECT h.*, e.name AS event_name, e.event_no, e.code AS event_code, e.sort_order,
+                   e.relay_count, d.name AS team_name, d.noc_code, p.full_name
+            FROM heat_assignments h
+            JOIN competition_events e ON e.id = h.competition_event_id
+            LEFT JOIN delegations d ON d.id = h.delegation_id
+            LEFT JOIN participants p ON p.id = h.participant_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY e.sort_order, e.id, h.round, h.heat, h.lane""", params).fetchall()
+    out, seen = [], {}
+    for row in rows:
+        key = (row["competition_event_id"], row["round"])
+        if key not in seen:
+            seen[key] = {"competition_event_id": row["competition_event_id"],
+                         "event_no": row["event_no"], "event_code": row["event_code"],
+                         "event_name": row["event_name"], "round": row["round"],
+                         "round_label": RESULT_ROUNDS.get(row["round"], row["round"]),
+                         "heats": {}}
+            out.append(seen[key])
+        heats = seen[key]["heats"]
+        heats.setdefault(row["heat"], []).append({
+            "lane": row["lane"], "athlete_name": row["full_name"],
+            "team_name": row["team_name"], "noc_code": row["noc_code"],
+            "seed_time": short_time(row["seed_time"], "") if "seed_time" in row.keys() else None,
+        })
+    for item in out:
+        item["heats"] = [{"heat": number, "lanes": lanes}
+                         for number, lanes in sorted(item["heats"].items())]
+    return jsonify({"competition": public_competition_json(competition), "items": out,
+                    "count": len(rows)})
+
+
+@app.get("/api/public/competitions/<int:competition_id>/timetable")
+def public_timetable(competition_id):
+    """When each session starts and what is in it."""
+    conn, competition = load_published_competition(competition_id)
+    sessions = load_sessions(conn, competition_id)
+    by_session = {}
+    for row in conn.execute(
+            """SELECT id, name, event_no, session_id, session_date, session_start, cancelled
+               FROM competition_events WHERE competition_id = ? ORDER BY sort_order, id""",
+            (competition_id,)):
+        by_session.setdefault(row["session_id"], []).append({
+            "event_no": row["event_no"], "name": row["name"],
+            "starts_at": row["session_start"], "cancelled": bool(row["cancelled"])})
+    return jsonify({
+        "competition": public_competition_json(competition),
+        "sessions": [{"id": s["id"], "name": s["name"], "session_date": s["session_date"],
+                      "session_no": s["session_no"], "day_no": s["day_no"],
+                      "warm_up_at": s["warmup_from"], "warm_up_to": s["warmup_to"],
+                      "starts_at": s["starts_at"], "venue": s["venue"],
+                      "events": by_session.get(s["id"], [])} for s in sessions],
+        "unscheduled": by_session.get(None, []),
+    })
+
+
 # ---- artistic swimming: the coach card ----------------------------------------
 #
 #   "The Coach Card must be submitted for every event. […] The Coach card can
@@ -20583,6 +20795,212 @@ function renderPager(containerId, state, onChange) {
 '''
 
 
+SCOREBOARD_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Scoreboard — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">Order Portal</div>
+    <div class="nav"><a href="/login.html">Sign in</a></div></div>
+  <div class="page">
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div id="picker" style="display:none;">
+      <div class="page-head"><h1>Results</h1></div>
+      <p class="muted" style="margin-top:-12px;">Every championship whose results have been
+        published. No sign-in needed.</p>
+      <div class="card"><div id="picker-list">Loading&hellip;</div></div>
+    </div>
+
+    <div id="board" style="display:none;">
+      <p><a href="/scoreboard.html">&larr; All results</a></p>
+      <div class="page-head"><h1 id="title"></h1></div>
+      <p class="muted" style="margin-top:-12px;" id="subtitle"></p>
+      <div class="tabs" id="tabs">
+        <button data-pane="results" class="active">Results</button>
+        <button data-pane="medals">Medal tally</button>
+        <button data-pane="startlists">Start lists</button>
+        <button data-pane="timetable">Timetable</button>
+      </div>
+
+      <div id="pane-results">
+        <div class="card">
+          <div class="toolbar">
+            <input id="q" type="search" class="grow" placeholder="A swimmer, a team, an event…" />
+            <select id="discipline"><option value="">Every sport</option></select>
+          </div>
+          <div class="muted" style="font-size:12.5px;" id="results-note"></div>
+        </div>
+        <div id="results-list">Loading&hellip;</div>
+      </div>
+
+      <div id="pane-medals" style="display:none;"><div class="card">
+        <div class="card-head"><h2>Medal tally</h2><span class="muted" id="scheme"></span></div>
+        <div id="medals-list">Loading&hellip;</div></div>
+        <div class="card" id="records-card" style="display:none;">
+          <h2>Records broken</h2><div id="records-list"></div></div>
+      </div>
+
+      <div id="pane-startlists" style="display:none;"><div id="lists-list">Loading&hellip;</div></div>
+      <div id="pane-timetable" style="display:none;"><div id="time-list">Loading&hellip;</div></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    // Nothing here signs in. Every call is to /api/public, which answers for a
+    // competition whose results have been published and 404s for one that has
+    // not — so this page never has a token and never needs one.
+    const competitionId = new URLSearchParams(window.location.search).get("id");
+    let board = null, searchTimer = null;
+
+    async function publicGet(path) {
+      const res = await fetch(path);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "That is not on the board");
+      return data;
+    }
+
+    function place(result) {
+      if (result.status && result.status !== "OK") return esc(result.status_label);
+      return result.place ? String(result.place) : "";
+    }
+    function mark(result) {
+      if (result.result_time) return esc(shortTime(result.result_time));
+      return result.score === null || result.score === undefined ? "" : Number(result.score).toFixed(2);
+    }
+
+    async function loadResults() {
+      const params = new URLSearchParams();
+      if ($("q").value.trim()) params.set("q", $("q").value.trim());
+      if ($("discipline").value) params.set("discipline", $("discipline").value);
+      const data = await publicGet(`/api/public/competitions/${competitionId}?${params}`);
+      $("results-note").textContent = `${data.count} result(s) over ${data.events.length} event(s)`;
+      if (!$("discipline").options.length || $("discipline").options.length === 1) {
+        data.disciplines.forEach((d) => $("discipline").add(new Option(fieldLabel(d), d)));
+      }
+      $("results-list").innerHTML = data.events.length === 0
+        ? `<div class="card"><div class="empty-state">Nothing matches that.</div></div>`
+        : data.events.map((e) => `<div class="card">
+            <div class="card-head"><h2>${e.event_no ? e.event_no + " · " : ""}${esc(e.event_name)}</h2>
+              <span class="muted">${esc(e.age_group || "")}</span></div>
+            <table class="data"><thead><tr><th style="width:60px;">Place</th><th>Swimmer</th>
+              <th>Team</th><th style="width:110px;" class="num">Mark</th>
+              <th style="width:150px;"></th></tr></thead>
+              <tbody>${e.results.map((r) => `<tr>
+                <td>${r.medal ? `<span class="badge">${esc(r.medal_label)}</span>` : place(r)}</td>
+                <td>${esc(r.athlete_name || "")}</td>
+                <td class="muted">${esc(r.team_name || r.country || "")}</td>
+                <td class="num">${mark(r)}</td>
+                <td>${(r.records || []).map((x) =>
+                  `<span class="badge">${esc(x.code)}</span>`).join(" ")}
+                  ${r.component_label ? `<span class="muted">${esc(r.component_label)}</span>` : ""}</td>
+              </tr>`).join("")}</tbody></table></div>`).join("");
+    }
+
+    async function loadMedals() {
+      const data = await publicGet(`/api/public/competitions/${competitionId}/medals`);
+      $("scheme").textContent = data.scheme || "";
+      $("medals-list").innerHTML = data.tally.length === 0
+        ? `<div class="empty-state">No medals awarded yet.</div>`
+        : `<table class="data"><thead><tr><th style="width:50px;">#</th><th>Team</th>
+             <th class="num">Gold</th><th class="num">Silver</th><th class="num">Bronze</th>
+             <th class="num">Total</th><th class="num">Records</th><th class="num">Points</th>
+           </tr></thead><tbody>${data.tally.map((t) => `<tr>
+             <td class="muted">${t.rank}</td>
+             <td><strong>${esc(t.team)}</strong>${t.noc_code
+               ? ` <span class="muted">${esc(t.noc_code)}</span>` : ""}</td>
+             <td class="num">${t.gold}</td><td class="num">${t.silver}</td>
+             <td class="num">${t.bronze}</td><td class="num"><strong>${t.total}</strong></td>
+             <td class="num muted">${t.records}</td><td class="num muted">${t.points}</td>
+           </tr>`).join("")}</tbody></table>`;
+      show("records-card", data.records.length > 0);
+      $("records-list").innerHTML = data.records.map((r) => `<div class="order-row"><div>
+          <strong>${esc(r.athlete_name || "")}</strong> — ${esc(r.event_name || "")}
+          ${r.result_time ? esc(shortTime(r.result_time)) : ""}</div>
+          <div>${r.records.map((x) => `<span class="badge">${esc(x.label)}</span>`).join(" ")}</div>
+        </div>`).join("");
+    }
+
+    async function loadStartLists() {
+      const data = await publicGet(`/api/public/competitions/${competitionId}/start-lists`);
+      $("lists-list").innerHTML = data.items.length === 0
+        ? `<div class="card"><div class="empty-state">Nothing has been seeded yet.</div></div>`
+        : data.items.map((item) => `<div class="card">
+            <div class="card-head"><h2>${item.event_no ? item.event_no + " · " : ""}${esc(item.event_name)}</h2>
+              <span class="muted">${esc(item.round_label || "")}</span></div>
+            ${item.heats.map((h) => `<h3 style="margin:10px 0 4px;">Heat ${h.heat}</h3>
+              <table class="data"><thead><tr><th style="width:60px;">Lane</th><th>Swimmer</th>
+                <th>Team</th><th style="width:110px;" class="num">Seed</th></tr></thead>
+                <tbody>${h.lanes.map((l) => `<tr><td class="muted">${l.lane}</td>
+                  <td>${esc(l.athlete_name || "")}</td>
+                  <td class="muted">${esc(l.team_name || "")}</td>
+                  <td class="num muted">${esc(l.seed_time || "")}</td></tr>`).join("")}</tbody>
+              </table>`).join("")}</div>`).join("");
+    }
+
+    async function loadTimetable() {
+      const data = await publicGet(`/api/public/competitions/${competitionId}/timetable`);
+      const sessions = data.sessions.filter((s) => s.events.length);
+      $("time-list").innerHTML = sessions.length === 0
+        ? `<div class="card"><div class="empty-state">No timetable published yet.</div></div>`
+        : sessions.map((s) => `<div class="card">
+            <div class="card-head"><h2>${esc(s.name || "Session " + (s.session_no || ""))}</h2>
+              <span class="muted">${s.session_date ? esc(formatDate(s.session_date)) : ""}</span></div>
+            <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+              ${s.warm_up_at ? `Warm-up ${esc(s.warm_up_at)} · ` : ""}
+              ${s.starts_at ? `Starts ${esc(s.starts_at)}` : ""}
+              ${s.venue ? ` · ${esc(s.venue)}` : ""}</div>
+            <table class="data"><tbody>${s.events.map((e) => `<tr>
+              <td style="width:70px;" class="muted">${e.event_no || ""}</td>
+              <td${e.cancelled ? ' class="muted"' : ""}>${esc(e.name)}
+                ${e.cancelled ? " — cancelled" : ""}</td>
+              <td style="width:90px;" class="num muted">${esc(e.starts_at || "")}</td>
+            </tr>`).join("")}</tbody></table></div>`).join("");
+    }
+
+    document.querySelectorAll("#tabs button").forEach((btn) => {
+      btn.addEventListener("click", () => guard("error", async () => {
+        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        ["results", "medals", "startlists", "timetable"]
+          .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+        if (btn.dataset.pane === "medals") await loadMedals();
+        if (btn.dataset.pane === "startlists") await loadStartLists();
+        if (btn.dataset.pane === "timetable") await loadTimetable();
+      }));
+    });
+    $("q").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => guard("error", loadResults), 250);
+    });
+    $("discipline").addEventListener("change", () => guard("error", loadResults));
+
+    (async () => {
+      if (!competitionId) {
+        show("picker", true);
+        const data = await publicGet("/api/public/competitions");
+        $("picker-list").innerHTML = data.items.length === 0
+          ? `<div class="empty-state">No results have been published yet.</div>`
+          : data.items.map((c) => `<div class="order-row">
+              <div><a href="/scoreboard.html?id=${c.id}"><strong>${esc(c.name)}</strong></a>
+                <div class="muted">${[c.city, c.country].filter(Boolean).map(esc).join(", ")}</div></div>
+              <div class="muted">${c.start_date ? esc(formatDate(c.start_date)) : ""}</div>
+            </div>`).join("");
+        return;
+      }
+      try {
+        board = await publicGet(`/api/public/competitions/${competitionId}`);
+      } catch (e) { showError("error", e.message); return; }
+      show("board", true);
+      $("title").textContent = board.competition.name;
+      $("subtitle").textContent = [board.competition.venue, board.competition.city,
+                                   board.competition.country].filter(Boolean).join(" · ")
+        + (board.competition.rules_edition ? ` · ${board.competition.rules_edition}` : "");
+      await guard("error", loadResults);
+    })();
+  </script>
+</body></html>'''
+
+
 SET_PASSWORD_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Set your password — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -20666,7 +21084,8 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">Sign in</button>
       </form>
       <p id="forgot-row" style="margin:12px 0 0;text-align:center;">
-        <button class="link" id="forgot-btn" type="button">Forgotten your password?</button></p>
+        <button class="link" id="forgot-btn" type="button">Forgotten your password?</button>
+        <span class="muted"> · </span><a href="/scoreboard.html">Results &amp; medals</a></p>
       <div id="forgot-box" style="display:none;margin-top:12px;">
         <label for="forgot-email">The email your account is under</label>
         <input id="forgot-email" type="email" autocomplete="username" />
@@ -27131,7 +27550,10 @@ RESULTS_TEMPLATE = r'''<!doctype html>
   <div class="page">
     <p id="back"><a href="/competitions.html">&larr; All competitions</a></p>
     <div class="page-head"><div><h1 id="title">Results</h1><div class="muted" id="subtitle"></div></div>
-      <div id="publish-box"></div></div>
+      <div id="publish-box"></div>
+      <p class="muted" style="font-size:12.5px;margin:6px 0 0;">
+        <a id="public-link" href="/scoreboard.html">What the public sees</a> — the same results
+        with no sign-in, once they are published.</p></div>
     <div id="error" class="error-banner" style="display:none"></div>
 
     <div class="card" id="picker-card" style="display:none;">
@@ -27956,6 +28378,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       if (!competitionId) { await pickCompetition(); return; }
       show("main", true);
       show("import-card", isStaff(user));
+      $("public-link").href = `/scoreboard.html?id=${competitionId}`;
       show("record-form-card", isStaff(user));
       $("tab-imports").style.display = isStaff(user) ? "" : "none";
       $("tab-card").style.display = isStaff(user) ? "" : "none";
@@ -28281,6 +28704,7 @@ def render_page(template):
 PAGES = {
     "/login.html": render_page(LOGIN_TEMPLATE),
     "/set-password.html": render_page(SET_PASSWORD_TEMPLATE),
+    "/scoreboard.html": render_page(SCOREBOARD_TEMPLATE),
     "/orders.html": render_page(ORDERS_TEMPLATE),
     "/staff.html": render_page(STAFF_TEMPLATE),
     "/order.html": render_page(ORDER_TEMPLATE),
@@ -32733,6 +33157,84 @@ def run_selftest():
         status, gone = call("DELETE", f"/api/sessions/{evening['id']}", staff_token)
         check("removing a session leaves its events alone, just unscheduled",
               status == 200 and gone["deleted"], gone)
+
+        # --- the public scoreboard --------------------------------------------------------
+        # A championship exists to produce a result, and the result is public.
+        # What is public is a name, a team, a time and a place — and nothing
+        # else this portal holds about anybody.
+        status, boards = call("GET", "/api/public/competitions")
+        check("the list of meets with published results needs no sign-in",
+              status == 200 and any(c["id"] == comp_id for c in boards["items"]),
+              [c["short_name"] for c in boards["items"]])
+        check("and it carries only what a scoreboard header carries",
+              all(set(c) == {"id", "name", "short_name", "start_date", "end_date", "city",
+                             "country", "venue", "course", "rules_edition", "team_scoring"}
+                  for c in boards["items"]), list(boards["items"][0]))
+
+        status, board = call("GET", f"/api/public/competitions/{comp_id}")
+        check("the board reads back by event, signed out",
+              status == 200 and board["count"] > 0 and board["events"][0]["results"],
+              board["count"])
+        every = [r for e in board["events"] for r in e["results"]]
+        check("a result on it says who, for whom, in what and how fast",
+              all({"athlete_name", "team_name", "place", "result_time"} <= set(r) for r in every),
+              list(every[0]))
+        # The important half: what is NOT there.
+        leaked = {key for r in every for key in r} - set(PUBLIC_RESULT_FIELDS)
+        check("and carries nothing else at all — no ids, no notes, no import trail",
+              not leaked, sorted(leaked))
+        check("in particular nothing that identifies a person beyond their name",
+              not any(k in every[0] for k in ("participant_id", "delegation_id", "date_of_birth",
+                                              "passport_number", "note", "id")), list(every[0]))
+
+        status, public_tally = call("GET", f"/api/public/competitions/{comp_id}/medals")
+        # Fetched fresh rather than compared against an earlier read: the point
+        # is that the two agree right now, not that they once did.
+        _, signed_in_tally = call("GET", f"/api/competitions/{comp_id}/medals", staff_token)
+        check("the medal tally is public too, and agrees with the signed-in one",
+              status == 200
+              and [(t["team"], t["gold"], t["silver"], t["bronze"]) for t in public_tally["tally"]]
+              == [(t["team"], t["gold"], t["silver"], t["bronze"]) for t in signed_in_tally["tally"]],
+              (public_tally["tally"][:2], signed_in_tally["tally"][:2]))
+        check("with the records broken beside it",
+              any(r["athlete_name"] == "Jonas Lee" for r in public_tally["records"]),
+              public_tally["records"])
+        status, public_lists = call("GET", f"/api/public/competitions/{comp_id}/start-lists")
+        check("so are the start lists, which is what a spectator reads before a race",
+              status == 200 and public_lists["count"] > 0
+              and public_lists["items"][0]["heats"][0]["lanes"][0]["athlete_name"],
+              public_lists["count"])
+        status, public_time = call("GET", f"/api/public/competitions/{comp_id}/timetable")
+        check("and the timetable, with the warm-up and the start of each session",
+              status == 200 and public_time["sessions"]
+              and all({"session_date", "warm_up_at", "starts_at", "events"} <= set(s)
+                      for s in public_time["sessions"])
+              and any(s["events"] for s in public_time["sessions"]),
+              [(s["name"], s["warm_up_at"], s["starts_at"], len(s["events"]))
+               for s in public_time.get("sessions", [])])
+        status, searched = call("GET", f"/api/public/competitions/{comp_id}?q=jonas")
+        check("a spectator can look for one swimmer",
+              status == 200 and searched["count"] > 0
+              and all("Jonas" in r["athlete_name"]
+                      or "Jonas" in (r["team_name"] or "") or "Jonas" in r["event_name"]
+                      for e in searched["events"] for r in e["results"]),
+              searched["count"])
+
+        # An unpublished meet is not on the board, and does not say it exists.
+        status, hidden = call("POST", "/api/competitions", admin_token,
+                              {"name": "Unpublished Trials 2027", "short_name": "UNP",
+                               "start_date": "2027-11-01", "end_date": "2027-11-02"})
+        status, missing = call("GET", f"/api/public/competitions/{hidden['id']}")
+        check("a meet whose results are not published is not on the public board",
+              status == 404 and "No published results" in missing.get("error", ""), missing)
+        check("and it is a 404, not a 403 — an anonymous caller learns nothing either way",
+              status == 404, status)
+        status, listed = call("GET", "/api/public/competitions")
+        check("nor is it in the list",
+              all(c["id"] != hidden["id"] for c in listed["items"]),
+              [c["short_name"] for c in listed["items"]])
+        status, no_medals = call("GET", f"/api/public/competitions/{hidden['id']}/medals")
+        check("and none of its other boards answer either", status == 404, no_medals)
 
         # --- protests, appeals and the deposit --------------------------------------------
         # The SEA Games handbook's own numbers: 30 minutes, 200 USD, an appeal

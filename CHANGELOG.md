@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **33,212**. The dependency list
+The file started at **1,230 lines** and is now **33,714**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,31 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Put the results on a board anybody can read — 957 checks
+A championship exists to produce a result, and the result is public — it goes
+on a board by the pool, into a press pack, onto a screen, and to families in
+another country watching a stream. It was behind a login, which made the one
+thing everybody wants the one thing only registered users could read.
+
+/scoreboard.html now needs no sign-in: every meet whose results are published,
+and for one of them the results by event, the medal tally, the records broken,
+the start lists and the timetable, with a search so a parent can find one
+swimmer.
+
+What it shows is what a scoreboard shows — a name, a team, a time, a place —
+and deliberately nothing else. The public result is cut to a named list of
+fields and the suite checks it carries no key outside that list, so adding a
+field to the internal result can never quietly publish it. A meet whose results
+are not published answers 404 rather than 403: whether it exists is not
+something an anonymous caller needs to be able to find out.
+
+Signed out, at championship scale: the whole board of 1,064 results across 96
+events is 19 ms, the medal tally 11 ms, every start list 9 ms.
+
+Found while building it: the public timetable read three session columns by the
+wrong names and 500ed. The suite now asks for the warm-up and start time of
+each session by name rather than checking the key exists.
 
 ### Read the coach card, and score the routine off it — 941 checks
 Artistic swimming's routines already summed into one event score, but nothing

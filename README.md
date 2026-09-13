@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (941 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (957 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -346,6 +346,33 @@ clipboard on a beach.
   the classification rather than being overwritten by it.
 - **It all prints**: the races with their courses and cover, every water reading
   with what it meant, and the classification beside the finish order.
+
+### The public scoreboard
+
+A championship exists to produce a result, and the result is public: it goes on
+a board by the pool, into a press pack, onto a screen, and to families in
+another country watching a stream. Until now it was behind a login, which meant
+the one thing everybody wants was the one thing only registered users could
+read.
+
+`/scoreboard.html` needs no sign-in. It lists every meet whose results have been
+published and, for one of them, the results by event, the medal tally, the
+records broken, the start lists and the timetable. There is a search, so a
+parent can find one swimmer.
+
+What it shows is what a scoreboard shows — **a name, a team, a time, a place** —
+and deliberately nothing else. Every other thing the portal holds about a person
+(their date of birth, their passport, their room, their flight, what their
+federation was invoiced) stays behind the login it has always been behind; the
+test suite checks the public result carries no key outside that list, so adding
+a field to the internal result never quietly publishes it.
+
+A competition whose results are not published answers **404, not 403** — whether
+an unpublished meet exists is not something an anonymous caller needs to be able
+to find out.
+
+At championship scale, signed out: the whole board of 1,064 results across 96
+events is 19 ms, the medal tally 11 ms, every start list 9 ms.
 
 ### The record book
 
@@ -1087,7 +1114,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 941 checks: signup for both account types (and that signup
+database and runs 957 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1110,7 +1137,8 @@ deadlines that hang off it, relay squads and the legs they swim, dive sheets
 and the judges' panels that score them, coach cards and the difficulty they
 declare, medal ceremonies and the podium the
 minus one rule leaves, open water from the course to the classification, the
-record book and what a meet does to it, and the certificates. It makes no network calls.
+record book and what a meet does to it, the public scoreboard and what it must
+not leak, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
