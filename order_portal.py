@@ -239,6 +239,8 @@ CREATE TABLE IF NOT EXISTS competitions (
     min_entries_per_event INTEGER,
     cancellation_grace_days INTEGER NOT NULL DEFAULT 3,
     minus_one_rule    INTEGER NOT NULL DEFAULT 0,
+    podium_per_team   INTEGER,
+    ceremony_venue    TEXT,
     withdrawal_notice_hours REAL NOT NULL DEFAULT 1,
     withdrawal_free_until TEXT,
     withdrawal_fee    REAL NOT NULL DEFAULT 0,
@@ -625,6 +627,33 @@ CREATE TABLE IF NOT EXISTS doping_selections (
     note           TEXT
 );
 
+CREATE TABLE IF NOT EXISTS medal_ceremonies (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    session_id     INTEGER REFERENCES competition_sessions(id),
+    ceremony_no    INTEGER,
+    name           TEXT,
+    scheduled_at   TEXT,
+    venue          TEXT,
+    presenter      TEXT,
+    presenter_title TEXT,
+    escort         TEXT,
+    anthem         TEXT,
+    status         TEXT NOT NULL DEFAULT 'scheduled'
+                   CHECK (status IN ('scheduled','held','cancelled')),
+    held_at        TEXT,
+    notes          TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ceremony_events (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    ceremony_id    INTEGER NOT NULL REFERENCES medal_ceremonies(id) ON DELETE CASCADE,
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (ceremony_id, competition_event_id)
+);
+
 CREATE TABLE IF NOT EXISTS dives (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -787,6 +816,7 @@ CREATE TABLE IF NOT EXISTS competition_results (
     points               REAL,
     status               TEXT NOT NULL DEFAULT 'OK',
     medal                TEXT,
+    medal_note           TEXT,
     record_flag          TEXT,
     record_recorded      TEXT,
     record_note          TEXT,
@@ -1115,6 +1145,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(comp
 CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
 CREATE INDEX IF NOT EXISTS idx_doping_competition ON doping_selections(competition_id);
 CREATE INDEX IF NOT EXISTS idx_dives_event ON dives(competition_event_id, round);
+CREATE INDEX IF NOT EXISTS idx_ceremonies_competition ON medal_ceremonies(competition_id);
+CREATE INDEX IF NOT EXISTS idx_ceremony_events ON ceremony_events(ceremony_id);
 CREATE INDEX IF NOT EXISTS idx_dives_competition ON dives(competition_id);
 CREATE INDEX IF NOT EXISTS idx_dives_delegation ON dives(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_groups_competition ON tournament_groups(competition_id);
@@ -1221,6 +1253,8 @@ COLUMN_ADDITIONS = {
         ("min_entries_per_event", "INTEGER"),
         ("cancellation_grace_days", "INTEGER NOT NULL DEFAULT 3"),
         ("minus_one_rule", "INTEGER NOT NULL DEFAULT 0"),
+        ("podium_per_team", "INTEGER"),
+        ("ceremony_venue", "TEXT"),
         ("withdrawal_notice_hours", "REAL NOT NULL DEFAULT 1"),
         ("withdrawal_free_until", "TEXT"),
         ("withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
@@ -1293,6 +1327,7 @@ COLUMN_ADDITIONS = {
         ("component", "TEXT"),
         ("record_recorded", "TEXT"),
         ("record_note", "TEXT"),
+        ("medal_note", "TEXT"),
     ],
     "competition_records": [
         ("eligibility", "TEXT NOT NULL DEFAULT 'open'"),
@@ -6870,9 +6905,13 @@ def update_competition(competition_id):
         fields["currency"] = (data.get("currency") or CATALOGUE_CURRENCY).upper()[:3]
     # Withdrawal and cancellation settings — every regulation sets these
     # differently, so none of them is hard-coded.
-    for key in ("min_entries_per_event", "cancellation_grace_days"):
+    for key in ("min_entries_per_event", "cancellation_grace_days", "podium_per_team"):
         if key in data:
             fields[key] = int(data[key]) if str(data[key]).strip() not in ("", "None") else None
+    if fields.get("podium_per_team") is not None and not 1 <= fields["podium_per_team"] <= 3:
+        raise ApiError("A podium has three places, so a cap per federation is 1, 2 or 3")
+    if "ceremony_venue" in data:
+        fields["ceremony_venue"] = clean_text(data.get("ceremony_venue"), max_length=200) or None
     for key in ("minus_one_rule", "medical_waiver"):
         if key in data:
             fields[key] = 1 if data[key] else 0
@@ -6934,6 +6973,10 @@ def update_competition(competition_id):
         conn.execute(f"UPDATE competitions SET {assignments}, updated_at = datetime('now') WHERE id = ?",
                      list(fields.values()) + [competition_id])
         audit(conn, "competition.updated", "competition", competition_id, ", ".join(fields))
+        # Changing a rule that decides medals redoes them: a tally that still
+        # reflects the old rule is worse than no tally.
+        if {"minus_one_rule", "podium_per_team"} & set(fields):
+            recompute_medals(conn, competition_id)
     conn.commit()
     return jsonify(competition_to_json(conn, load_competition(conn, competition_id), detail=True))
 
@@ -8797,6 +8840,338 @@ def set_dive_rules(competition_id, event_id):
                     "rules": dive_sheet_rules(event),
                     "panels": [{"code": k, "label": v["label"], "judges": v["judges"],
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
+
+
+# ---- medal ceremonies ---------------------------------------------------------
+#
+#   "14.00 Men's 1M Springboard / 16.00 Medal Ceremony"
+#                                   — SEA Games diving technical handbook
+#
+#   " 101 200M Individual Medley M
+#     102 200M Butterfly W
+#       Medal Ceremony 101
+#     103 100M Freestyle M
+#       Medal Ceremony 102 ..."
+#                                   — SEA Games swimming technical handbook
+#
+# A ceremony is an item in the running order of a session, sitting between
+# events and identified by the event it awards — and sometimes by two or three
+# of them ("Medal Ceremony 212 & 213"). The protocol team runs it off a sheet
+# saying who stands where and who presents, and that sheet was being retyped
+# from the results every evening.
+#
+# The podium is not retyped here: it is read off the medals already on the
+# results, so the tally and the ceremony cannot disagree. Where a regulation
+# caps how many of one federation may take a medal, that cap is applied when
+# the medals are decided, not here.
+
+CEREMONY_STATUSES = {
+    "scheduled": "Scheduled",
+    "held": "Held",
+    "cancelled": "Cancelled",
+}
+PODIUM_PLACES = [("gold", "First"), ("silver", "Second"), ("bronze", "Third")]
+
+
+def ceremony_podium(conn, competition_id, event):
+    """Who stands on the podium for one event, and who was kept off it.
+
+    Read from the medals on the results rather than recomputed, so a ceremony
+    sheet and the medal tally can never say different things.
+    """
+    rows = conn.execute(
+        """SELECT * FROM competition_results
+           WHERE competition_id = ? AND competition_event_id = ? AND component IS NULL
+           ORDER BY place IS NULL, place, id""",
+        (competition_id, event["id"])).fetchall()
+    by_medal = {}
+    for row in rows:
+        if row["medal"] and row["medal"] not in by_medal:
+            by_medal[row["medal"]] = row
+    podium = []
+    for medal, place_word in PODIUM_PLACES:
+        row = by_medal.get(medal)
+        podium.append({
+            "medal": medal, "medal_label": MEDAL_LABELS.get(medal, medal), "place": place_word,
+            "athlete_name": row["athlete_name"] if row else None,
+            "team_name": row["team_name"] if row else None,
+            "country": row["country"] if row else None,
+            "delegation_id": row["delegation_id"] if row else None,
+            "result": (row["result_time"] or (f"{row['score']:g}" if row["score"] is not None else None))
+                      if row else None,
+            "record_flag": row["record_flag"] if row else None,
+        })
+    kept_off = [{"athlete_name": r["athlete_name"], "team_name": r["team_name"],
+                 "place": r["place"], "reason": r["medal_note"]}
+                for r in rows if r["medal_note"] and not r["medal"]]
+    return podium, kept_off, rows
+
+
+def ceremony_to_json(conn, row, competition=None):
+    """One ceremony with everything the protocol team reads off it."""
+    competition = competition or conn.execute(
+        "SELECT * FROM competitions WHERE id = ?", (row["competition_id"],)).fetchone()
+    events = conn.execute(
+        """SELECT e.* FROM ceremony_events c JOIN competition_events e ON e.id = c.competition_event_id
+           WHERE c.ceremony_id = ? ORDER BY c.sort_order, e.sort_order, e.id""",
+        (row["id"],)).fetchall()
+    blocks, problems = [], []
+    for event in events:
+        podium, kept_off, results = ceremony_podium(conn, row["competition_id"], event)
+        filled = [p for p in podium if p["athlete_name"]]
+        if event["cancelled"]:
+            problems.append(f"{event['name']} was cancelled")
+        elif not results:
+            problems.append(f"{event['name']} has no result yet")
+        elif not filled:
+            problems.append(f"{event['name']} has a result but no medals decided yet")
+        blocks.append({
+            "event_id": event["id"], "event_no": event["event_no"], "event_code": event["code"],
+            "event_name": event["name"], "cancelled": bool(event["cancelled"]),
+            "podium": podium, "kept_off": kept_off,
+            "medals": len(filled),
+        })
+    if not events:
+        problems.append("no event is attached to this ceremony")
+    session = conn.execute("SELECT * FROM competition_sessions WHERE id = ?",
+                           (row["session_id"],)).fetchone() if row["session_id"] else None
+    return {
+        "id": row["id"], "competition_id": row["competition_id"],
+        "ceremony_no": row["ceremony_no"],
+        "name": row["name"] or ceremony_name(row["ceremony_no"], events),
+        "session_id": row["session_id"],
+        "session_name": session["name"] if session else None,
+        "session_date": session["session_date"] if session else None,
+        "scheduled_at": row["scheduled_at"],
+        "venue": row["venue"] or (competition["ceremony_venue"] if competition else None),
+        "presenter": row["presenter"], "presenter_title": row["presenter_title"],
+        "escort": row["escort"], "anthem": row["anthem"],
+        "status": row["status"], "status_label": CEREMONY_STATUSES.get(row["status"], row["status"]),
+        "held_at": row["held_at"], "notes": row["notes"],
+        "events": blocks, "problems": problems, "ready": not problems,
+        "medals": sum(b["medals"] for b in blocks),
+    }
+
+
+def ceremony_name(number, events):
+    """'Medal Ceremony 212 & 213' — the handbook's own way of writing it."""
+    numbers = [str(e["event_no"]) for e in events if e["event_no"]]
+    if numbers:
+        return "Medal Ceremony " + " & ".join(numbers)
+    if number:
+        return f"Medal Ceremony {number}"
+    return "Medal Ceremony"
+
+
+def set_ceremony_events(conn, ceremony_id, competition_id, event_ids):
+    """Attach the events this ceremony awards, in the order it awards them."""
+    wanted = []
+    for event_id in event_ids or []:
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (event_id, competition_id)).fetchone()
+        if not event:
+            raise ApiError("One of those events isn't on this competition's programme")
+        if event["id"] not in wanted:
+            wanted.append(event["id"])
+    if not wanted:
+        raise ApiError("A ceremony awards at least one event")
+    taken = conn.execute(
+        f"""SELECT e.name, c.ceremony_id FROM ceremony_events c
+            JOIN competition_events e ON e.id = c.competition_event_id
+            WHERE c.competition_event_id IN ({','.join('?' * len(wanted))})
+              AND c.ceremony_id != ?""", (*wanted, ceremony_id)).fetchone()
+    if taken:
+        raise ApiError(f"{taken['name']} already has a ceremony — "
+                       "an event is awarded once, at one of them")
+    conn.execute("DELETE FROM ceremony_events WHERE ceremony_id = ?", (ceremony_id,))
+    for order, event_id in enumerate(wanted, start=1):
+        conn.execute(
+            """INSERT INTO ceremony_events (ceremony_id, competition_event_id, sort_order)
+               VALUES (?,?,?)""", (ceremony_id, event_id, order))
+    return wanted
+
+
+def next_ceremony_no(conn, competition_id):
+    row = conn.execute(
+        "SELECT COALESCE(MAX(ceremony_no), 0) AS n FROM medal_ceremonies WHERE competition_id = ?",
+        (competition_id,)).fetchone()
+    return int(row["n"]) + 1
+
+
+@app.get("/api/competitions/<int:competition_id>/ceremonies")
+@require_auth
+def list_ceremonies(competition_id):
+    """The running order the protocol team holds."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    clauses, params = ["competition_id = ?"], [competition_id]
+    session_id = request.args.get("session_id")
+    if session_id and session_id.isdigit():
+        clauses.append("session_id = ?")
+        params.append(int(session_id))
+    rows = conn.execute(
+        f"""SELECT * FROM medal_ceremonies WHERE {' AND '.join(clauses)}
+            ORDER BY scheduled_at IS NULL, scheduled_at, ceremony_no, id""", params).fetchall()
+    items = [ceremony_to_json(conn, row, competition) for row in rows]
+    return jsonify({
+        "items": items,
+        "statuses": [{"code": k, "label": v} for k, v in CEREMONY_STATUSES.items()],
+        "podium_per_team": competition["podium_per_team"],
+        "ceremony_venue": competition["ceremony_venue"],
+        "ready": sum(1 for i in items if i["ready"]),
+        "medals": sum(i["medals"] for i in items),
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/ceremonies")
+@require_auth
+@require_role(*STAFF_ROLES)
+def create_ceremony(competition_id):
+    """Put a ceremony in the running order."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    session_id = data.get("session_id")
+    if session_id and not conn.execute(
+            "SELECT 1 FROM competition_sessions WHERE id = ? AND competition_id = ?",
+            (session_id, competition_id)).fetchone():
+        raise ApiError("That session isn't on this competition")
+    number = data.get("ceremony_no")
+    number = int(number) if str(number or "").strip().isdigit() else next_ceremony_no(conn, competition_id)
+    cursor = conn.execute(
+        """INSERT INTO medal_ceremonies (competition_id, session_id, ceremony_no, name,
+               scheduled_at, venue, presenter, presenter_title, escort, anthem, notes)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, session_id or None, number,
+         clean_text(data.get("name"), max_length=120) or None,
+         clean_text(data.get("scheduled_at"), max_length=32) or None,
+         clean_text(data.get("venue"), max_length=200) or None,
+         clean_text(data.get("presenter"), max_length=160) or None,
+         clean_text(data.get("presenter_title"), max_length=160) or None,
+         clean_text(data.get("escort"), max_length=160) or None,
+         clean_text(data.get("anthem"), max_length=160) or None,
+         clean_text(data.get("notes"), max_length=500) or None))
+    ceremony_id = cursor.lastrowid
+    set_ceremony_events(conn, ceremony_id, competition_id, data.get("event_ids") or [])
+    row = conn.execute("SELECT * FROM medal_ceremonies WHERE id = ?", (ceremony_id,)).fetchone()
+    audit(conn, "ceremony.create", "competition", competition_id,
+          ceremony_name(number, []) + f" ({len(data.get('event_ids') or [])} event(s))")
+    conn.commit()
+    return jsonify(ceremony_to_json(conn, row)), 201
+
+
+@app.patch("/api/ceremonies/<int:ceremony_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_ceremony(ceremony_id):
+    """Move it, staff it, or mark it held once the medals are round the necks."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM medal_ceremonies WHERE id = ?", (ceremony_id,)).fetchone()
+    if not row:
+        raise NotFound("Ceremony not found")
+    fields = {}
+    for key, length in (("name", 120), ("scheduled_at", 32), ("venue", 200), ("presenter", 160),
+                        ("presenter_title", 160), ("escort", 160), ("anthem", 160), ("notes", 500)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), max_length=length) or None
+    if "session_id" in data:
+        session_id = data.get("session_id")
+        if session_id and not conn.execute(
+                "SELECT 1 FROM competition_sessions WHERE id = ? AND competition_id = ?",
+                (session_id, row["competition_id"])).fetchone():
+            raise ApiError("That session isn't on this competition")
+        fields["session_id"] = session_id or None
+    if "ceremony_no" in data:
+        fields["ceremony_no"] = int(data["ceremony_no"]) if str(data["ceremony_no"]).strip() else None
+    if "status" in data:
+        status = str(data.get("status") or "").strip().lower()
+        if status not in CEREMONY_STATUSES:
+            raise ApiError(f"A ceremony is {', '.join(CEREMONY_STATUSES)}")
+        # Marking one held is the protocol team saying it happened, so it stamps
+        # the time rather than asking anyone to type it.
+        fields["status"] = status
+        fields["held_at"] = utc_now().isoformat(timespec="seconds") if status == "held" else None
+    if fields:
+        conn.execute(f"UPDATE medal_ceremonies SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     (*fields.values(), ceremony_id))
+    if "event_ids" in data:
+        set_ceremony_events(conn, ceremony_id, row["competition_id"], data.get("event_ids") or [])
+    row = conn.execute("SELECT * FROM medal_ceremonies WHERE id = ?", (ceremony_id,)).fetchone()
+    audit(conn, "ceremony.update", "competition", row["competition_id"],
+          f"{ceremony_name(row['ceremony_no'], [])}: {', '.join(fields) or 'events'}")
+    conn.commit()
+    return jsonify(ceremony_to_json(conn, row))
+
+
+@app.delete("/api/ceremonies/<int:ceremony_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_ceremony(ceremony_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM medal_ceremonies WHERE id = ?", (ceremony_id,)).fetchone()
+    if not row:
+        raise NotFound("Ceremony not found")
+    conn.execute("DELETE FROM ceremony_events WHERE ceremony_id = ?", (ceremony_id,))
+    conn.execute("DELETE FROM medal_ceremonies WHERE id = ?", (ceremony_id,))
+    audit(conn, "ceremony.delete", "competition", row["competition_id"],
+          ceremony_name(row["ceremony_no"], []))
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/competitions/<int:competition_id>/ceremonies/plan")
+@require_auth
+@require_role(*STAFF_ROLES)
+def plan_ceremonies(competition_id):
+    """One ceremony per decided event, in event order, slotted into its session.
+
+    The handbook writes them interleaved with the finals — 101, 102, Medal
+    Ceremony 101, 103, Medal Ceremony 102 — so this builds the same list rather
+    than asking anyone to type forty of them. Events that already have a
+    ceremony are left alone, so it can be run again as more events finish.
+    """
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    have = {r["competition_event_id"] for r in conn.execute(
+        """SELECT c.competition_event_id FROM ceremony_events c
+           JOIN medal_ceremonies m ON m.id = c.ceremony_id WHERE m.competition_id = ?""",
+        (competition_id,))}
+    session_id = data.get("session_id")
+    clauses, params = ["e.competition_id = ?", "e.cancelled = 0"], [competition_id]
+    if session_id:
+        clauses.append("e.session_id = ?")
+        params.append(session_id)
+    events = conn.execute(
+        f"""SELECT e.*, (SELECT COUNT(*) FROM competition_results r
+                         WHERE r.competition_event_id = e.id AND r.medal IS NOT NULL) AS medals
+            FROM competition_events e WHERE {' AND '.join(clauses)}
+            ORDER BY e.sort_order, e.id""", params).fetchall()
+    decided = [e for e in events if e["medals"] and e["id"] not in have]
+    if not decided:
+        raise ApiError("No event is waiting for a ceremony — either they all have one, "
+                       "or no medals have been decided yet")
+    number = next_ceremony_no(conn, competition_id)
+    made = []
+    for event in decided:
+        cursor = conn.execute(
+            """INSERT INTO medal_ceremonies (competition_id, session_id, ceremony_no, venue)
+               VALUES (?,?,?,?)""",
+            (competition_id, event["session_id"], number,
+             clean_text(data.get("venue"), max_length=200) or None))
+        conn.execute(
+            """INSERT INTO ceremony_events (ceremony_id, competition_event_id, sort_order)
+               VALUES (?,?,1)""", (cursor.lastrowid, event["id"]))
+        made.append(cursor.lastrowid)
+        number += 1
+    audit(conn, "ceremony.plan", "competition", competition_id, f"{len(made)} ceremony(s)")
+    conn.commit()
+    rows = conn.execute(
+        f"""SELECT * FROM medal_ceremonies WHERE id IN ({','.join('?' * len(made))})
+            ORDER BY ceremony_no""", made).fetchall()
+    return jsonify({"created": len(made),
+                    "items": [ceremony_to_json(conn, row) for row in rows]}), 201
 
 
 # ---- the meetings a championship runs on ------------------------------------
@@ -16438,13 +16813,14 @@ def medals_available(starters, minus_one):
 def recompute_medals(conn, competition_id):
     """Medals come from the deciding round of each event — the final if there
     was one, otherwise whatever round decided it."""
-    competition = conn.execute("SELECT minus_one_rule FROM competitions WHERE id = ?",
+    competition = conn.execute("SELECT minus_one_rule, podium_per_team FROM competitions WHERE id = ?",
                                (competition_id,)).fetchone()
     minus_one = bool(competition and competition["minus_one_rule"])
+    cap = competition["podium_per_team"] if competition else None
     rows = conn.execute(
         "SELECT * FROM competition_results WHERE competition_id = ?", (competition_id,)).fetchall()
-    conn.execute("UPDATE competition_results SET medal = NULL WHERE competition_id = ? AND place IS NOT NULL",
-                 (competition_id,))
+    conn.execute("""UPDATE competition_results SET medal = NULL, medal_note = NULL
+                    WHERE competition_id = ? AND place IS NOT NULL""", (competition_id,))
     groups = {}
     for row in rows:
         key = (row["competition_event_id"], row["event_name"], row["age_group"])
@@ -16457,11 +16833,29 @@ def recompute_medals(conn, competition_id):
         contenders = [m for m in members if m["round"] == deciding
                       and m["status"] in RANKED_STATUSES and not m["component"]]
         available = medals_available(len(contenders), minus_one)
-        for member in contenders:            # a routine is part of an event, not the event
-            place = member["place"] or 0
-            medal = MEDAL_BY_PLACE.get(place) if place <= available else None
-            if medal:
-                conn.execute("UPDATE competition_results SET medal = ? WHERE id = ?", (medal, member["id"]))
+        # "Only 3 entries for each event per country. However, only the top 2
+        # ranked swimmers per Federation are allowed to the award podium (a
+        # minus one rule)." The third-placed swimmer of a country that already
+        # has two on the podium does not take the medal; it moves down to the
+        # next swimmer, and the one it passed is told why.
+        awarded, per_team = 0, {}
+        for member in sorted(contenders, key=lambda m: (m["place"] or 10**6, m["id"])):
+            if not member["place"] or awarded >= available:
+                continue
+            team = member["delegation_id"] or normalise_key(member["team_name"] or member["country"])
+            if cap and team and per_team.get(team, 0) >= cap:
+                # Only somebody the cap actually cost a medal is told about it:
+                # a swimmer who finished outside the medals was never on the
+                # podium to be kept off it.
+                if member["place"] <= available:
+                    conn.execute(
+                        "UPDATE competition_results SET medal_note = ? WHERE id = ?",
+                        (f"kept off the podium: no more than {cap} per federation", member["id"]))
+                continue
+            awarded += 1
+            per_team[team] = per_team.get(team, 0) + 1
+            conn.execute("UPDATE competition_results SET medal = ?, medal_note = NULL WHERE id = ?",
+                         (MEDAL_BY_PLACE[awarded], member["id"]))
 
 
 def record_matches(record, result, event, course):
@@ -17108,6 +17502,9 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "ceremonies": {"label": "Medal ceremonies", "scope": "all",
+                   "about": "The running order the protocol team holds: who stands where, who "
+                            "presents, and which ceremonies are not ready yet."},
     "dives": {"label": "Dive sheets", "scope": "own",
               "about": "Every dive listed, what it reads as, its degree of difficulty, the judges' "
                        "marks and what they came to."},
@@ -17193,7 +17590,7 @@ def competition_report(competition_id, kind):
                "financial": _financial_report, "accommodation": _accommodation_report,
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
                "timetable": _timetable_report, "doping": _doping_report,
-               "dives": _dives_report}[kind]
+               "dives": _dives_report, "ceremonies": _ceremony_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -17268,6 +17665,44 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _ceremony_report(conn, competition, _delegation_ids):
+    """The sheet the protocol team runs the ceremony off."""
+    rows = conn.execute(
+        """SELECT * FROM medal_ceremonies WHERE competition_id = ?
+           ORDER BY scheduled_at IS NULL, scheduled_at, ceremony_no, id""",
+        (competition["id"],)).fetchall()
+    headers = ["When", "Ceremony", "Session", "Event", "Place", "Medal", "Athlete", "Team",
+               "Result", "Presenter", "Status"]
+    table, pending = [], []
+    for row in rows:
+        item = ceremony_to_json(conn, row, competition)
+        presenter = " · ".join(x for x in (item["presenter"], item["presenter_title"]) if x)
+        for block in item["events"]:
+            for spot in block["podium"]:
+                table.append([(item["scheduled_at"] or "").replace("T", " "), item["name"],
+                              item["session_name"] or "", block["event_name"], spot["place"],
+                              spot["medal_label"], spot["athlete_name"] or "— not decided —",
+                              spot["team_name"] or "", spot["result"] or "", presenter,
+                              item["status_label"]])
+            for kept in block["kept_off"]:
+                table.append([(item["scheduled_at"] or "").replace("T", " "), item["name"],
+                              item["session_name"] or "", block["event_name"],
+                              ordinal(kept["place"]) if kept["place"] else "",
+                              "no medal", kept["athlete_name"] or "", kept["team_name"] or "",
+                              kept["reason"] or "", presenter, item["status_label"]])
+        if not item["ready"]:
+            pending.append([item["name"], "; ".join(item["problems"])])
+    summary = [["Ceremonies", len(rows)],
+               ["Ready to run", sum(1 for r in rows
+                                    if ceremony_to_json(conn, r, competition)["ready"])],
+               ["Held", sum(1 for r in rows if r["status"] == "held")],
+               ["Podium cap per federation", competition["podium_per_team"] or "none"]]
+    sheets = [("Running order", headers, table),
+              ("Not ready yet", ["Ceremony", "What is missing"], pending),
+              ("Summary", ["", ""], summary)]
+    return "Medal ceremonies", headers, table, sheets
 
 
 def _dives_report(conn, competition, delegation_ids):
@@ -21311,6 +21746,40 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Medal ceremonies</h2>
+          <span class="muted" id="cer-note">Who stands where, and when</span></div>
+        <p class="muted" style="margin-top:-6px;">A handbook writes them into the running order between
+          events &mdash; "102 200M Butterfly W, Medal Ceremony 101, 103 100M Freestyle M" &mdash; and
+          sometimes two or three share one. The podium is read off the medals already awarded, so this
+          sheet and the medal tally cannot disagree.</p>
+        <div class="grid-3">
+          <div><label for="cer-events">Event(s) it awards</label><select id="cer-events" multiple
+            size="4"></select></div>
+          <div><label for="cer-when">When</label><input id="cer-when" type="datetime-local" /></div>
+          <div><label for="cer-venue">Where</label><input id="cer-venue" type="text"
+            placeholder="Poolside podium" /></div>
+          <div><label for="cer-presenter">Presented by</label><input id="cer-presenter" type="text" /></div>
+          <div><label for="cer-title">Their title</label><input id="cer-title" type="text"
+            placeholder="Vice-President, Thailand Aquatics" /></div>
+          <div style="display:flex;align-items:flex-end;gap:8px;">
+            <button class="small primary" id="cer-add-btn">Add the ceremony</button>
+            <button class="small" id="cer-plan-btn">Plan the rest</button></div>
+        </div>
+        <div class="grid-2" style="margin-top:8px;">
+          <div><label for="cer-cap">Medals per federation <span class="muted">(the minus one
+            rule)</span></label><select id="cer-cap">
+            <option value="">No cap — all three places take a medal</option>
+            <option value="2">Two — the third of one federation is kept off the podium</option>
+            <option value="1">One</option>
+            <option value="3">Three</option></select></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small" id="cer-cap-btn">Save the rule</button></div>
+        </div>
+        <div id="cer-error" class="field-error" style="display:none"></div>
+        <div id="cer-list" style="margin-top:14px;">Loading&hellip;</div>
+      </div>
+
+      <div class="card section-title">
         <div class="card-head"><h2>Requests to reopen</h2><span class="muted">Injury replacements, changed flights</span></div>
         <p class="muted" style="margin-top:-6px;">Granting one puts that team — and only that team — back into a
           form that has closed.</p>
@@ -22271,6 +22740,65 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     /* ---------- meetings ---------- */
     let meetings = null;
 
+    /* ---------- medal ceremonies ---------- */
+    async function loadCeremonies() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/ceremonies`);
+        $("cer-note").textContent = data.items.length === 0 ? "Who stands where, and when"
+          : `${data.items.length} ceremony(s) · ${data.ready} ready · ${data.medals} medals`;
+        $("cer-cap").value = data.podium_per_team === null ? "" : String(data.podium_per_team);
+        const taken = new Set();
+        data.items.forEach((c) => c.events.forEach((e) => taken.add(e.event_id)));
+        $("cer-events").innerHTML = (events || [])
+          .filter((e) => !taken.has(e.id) && !e.cancelled)
+          .map((e) => `<option value="${e.id}">${e.event_no ? e.event_no + " · " : ""}`
+            + `${esc(e.code)} — ${esc(e.name)}</option>`).join("")
+          || `<option value="">— every event already has a ceremony —</option>`;
+        $("cer-list").innerHTML = data.items.length === 0
+          ? `<p class="muted">No ceremonies in the running order yet. Add one, or plan them all
+             once the medals are decided.</p>`
+          : data.items.map((c) => `<div class="card section-title" style="margin-bottom:12px;">
+              <div class="card-head"><h3 style="margin:0;">${esc(c.name)}</h3>
+                <span class="${c.ready ? "field-ok" : "muted"}">${c.ready
+                  ? esc(c.status_label) : esc(c.problems.join("; "))}</span></div>
+              <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+                ${c.scheduled_at ? esc(formatDateTime(c.scheduled_at)) : "not timed yet"}
+                ${c.venue ? " · " + esc(c.venue) : ""}
+                ${c.presenter ? " · presented by " + esc(c.presenter)
+                  + (c.presenter_title ? `, ${esc(c.presenter_title)}` : "") : ""}</div>
+              ${c.events.map((e) => `<table class="data" style="margin-bottom:8px;">
+                <thead><tr><th colspan="4">${e.event_no ? e.event_no + " · " : ""}${esc(e.event_name)}</th></tr>
+                  <tr><th style="width:80px;">Place</th><th style="width:90px;">Medal</th>
+                    <th>Athlete</th><th style="width:220px;">Team</th></tr></thead>
+                <tbody>${e.podium.map((p) => `<tr>
+                  <td class="muted">${esc(p.place)}</td><td>${esc(p.medal_label)}</td>
+                  <td>${p.athlete_name ? esc(p.athlete_name) : `<span class="muted">not decided</span>`}
+                    ${p.result ? ` <span class="muted">${esc(p.result)}</span>` : ""}
+                    ${p.record_flag ? ` <span class="field-ok">${esc(p.record_flag)}</span>` : ""}</td>
+                  <td class="muted">${esc(p.team_name || "")}</td></tr>`).join("")}
+                  ${e.kept_off.map((k) => `<tr><td class="muted">${k.place ? k.place : ""}</td>
+                    <td class="muted">—</td><td class="muted">${esc(k.athlete_name || "")}
+                      — ${esc(k.reason || "")}</td><td class="muted">${esc(k.team_name || "")}</td>
+                  </tr>`).join("")}</tbody></table>`).join("")}
+              <div class="actions">
+                ${c.status === "held" ? `<span class="muted">Held ${esc(formatDateTime(c.held_at))}</span>`
+                  : `<button class="small primary" data-cer-held="${c.id}">Mark it held</button>`}
+                <button class="small danger" data-cer-del="${c.id}">Remove</button></div>
+            </div>`).join("");
+        $("cer-list").querySelectorAll("[data-cer-held]").forEach((b) =>
+          b.addEventListener("click", () => guard("cer-error", async () => {
+            await api(`/api/ceremonies/${b.dataset.cerHeld}`,
+              { method: "PATCH", body: JSON.stringify({ status: "held" }) });
+            await loadCeremonies();
+          })));
+        $("cer-list").querySelectorAll("[data-cer-del]").forEach((b) =>
+          b.addEventListener("click", () => guard("cer-error", async () => {
+            await api(`/api/ceremonies/${b.dataset.cerDel}`, { method: "DELETE" });
+            await loadCeremonies();
+          })));
+      } catch (e) { showError("cer-error", e.message); }
+    }
+
     async function loadMeetings() {
       try {
         const data = await api(`/api/competitions/${competitionId}/meetings`);
@@ -22830,7 +23358,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
          "timetable", "tournament", "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
-        if (btn.dataset.pane === "schedule") { await loadPhases(); await loadMeetings(); }
+        if (btn.dataset.pane === "schedule") {
+          await loadPhases(); await loadMeetings(); await loadCeremonies();
+        }
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
           await loadDesignations();
@@ -22944,6 +23474,28 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       ["mt-venue", "mt-link", "mt-language"].forEach((id) => { $(id).value = ""; });
       await loadMeetings();
       await loadCompetition();
+    }));
+
+    $("cer-add-btn").addEventListener("click", () => guard("cer-error", async () => {
+      const chosen = [...$("cer-events").selectedOptions].map((o) => Number(o.value)).filter(Boolean);
+      await api(`/api/competitions/${competitionId}/ceremonies`, { method: "POST", body: JSON.stringify({
+        event_ids: chosen, scheduled_at: $("cer-when").value || null,
+        venue: $("cer-venue").value || null, presenter: $("cer-presenter").value || null,
+        presenter_title: $("cer-title").value || null,
+      }) });
+      ["cer-presenter", "cer-title"].forEach((id) => { $(id).value = ""; });
+      await loadCeremonies();
+    }));
+    $("cer-plan-btn").addEventListener("click", () => guard("cer-error", async () => {
+      const made = await api(`/api/competitions/${competitionId}/ceremonies/plan`,
+        { method: "POST", body: JSON.stringify({ venue: $("cer-venue").value || null }) });
+      await loadCeremonies();
+      showError("cer-error", `${made.created} ceremony(s) added, one per event with medals decided.`);
+    }));
+    $("cer-cap-btn").addEventListener("click", () => guard("cer-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        podium_per_team: $("cer-cap").value === "" ? null : Number($("cer-cap").value) }) });
+      await loadCeremonies();
     }));
 
     $("to-fill-btn").addEventListener("click", () => guard("to-error", async () => {
@@ -29025,6 +29577,117 @@ def run_selftest():
         check("and so does the race card, so the referee has them at the blocks",
               card["heats"][0]["lanes"][0]["squad_names"] == lane["squad_names"],
               card["heats"][0]["lanes"][0]["squad_names"])
+
+        # --- medal ceremonies -------------------------------------------------------------
+        # "101 200M Individual Medley M / 102 200M Butterfly W / Medal Ceremony 101 /
+        #  103 100M Freestyle M / Medal Ceremony 102" — the handbook interleaves them.
+        status, no_events = call("POST", f"/api/competitions/{comp_id}/ceremonies", staff_token,
+                                 {"event_ids": []})
+        check("a ceremony with nothing to award is refused",
+              status == 400 and "at least one event" in no_events.get("error", ""), no_events)
+        ceremony_event = codes["SW-200BR-M"]["id"]
+        status, ceremony = call("POST", f"/api/competitions/{comp_id}/ceremonies", staff_token,
+                                {"event_ids": [ceremony_event], "scheduled_at": "2026-07-04T16:00",
+                                 "presenter": "Khun Somsak Phuangphet",
+                                 "presenter_title": "Vice-President, Thailand Aquatics",
+                                 "venue": "Poolside podium"})
+        check("a ceremony takes its name from the event number the handbook uses",
+              status == 201 and ceremony["name"].startswith("Medal Ceremony"), ceremony.get("name"))
+        check("and it carries the podium read off the medals already awarded",
+              [p["medal"] for p in ceremony["events"][0]["podium"]] == ["gold", "silver", "bronze"]
+              and ceremony["events"][0]["podium"][0]["athlete_name"],
+              [(p["medal"], p["athlete_name"]) for p in ceremony["events"][0]["podium"]])
+        check("a ceremony whose medals are all decided is ready to run",
+              ceremony["ready"] and ceremony["medals"] == 3, ceremony["problems"])
+        status, twice = call("POST", f"/api/competitions/{comp_id}/ceremonies", staff_token,
+                             {"event_ids": [ceremony_event]})
+        check("and an event is awarded once, at one ceremony",
+              status == 400 and "already has a ceremony" in twice.get("error", ""), twice)
+
+        no_result_event = codes["SW-200BA-M"]["id"]
+        status, early = call("POST", f"/api/competitions/{comp_id}/ceremonies", staff_token,
+                             {"event_ids": [no_result_event]})
+        check("a ceremony for an event that has not been raced says so rather than pretending",
+              early["ready"] is False and "no result yet" in early["problems"][0], early["problems"])
+
+        status, combined = call("PATCH", f"/api/ceremonies/{early['id']}", staff_token,
+                                {"event_ids": [no_result_event, codes["SW-100BA-M"]["id"]],
+                                 "name": "Medal Ceremony 212 & 213"})
+        check("two events share one ceremony, the way the handbook writes them",
+              status == 200 and len(combined["events"]) == 2
+              and combined["name"] == "Medal Ceremony 212 & 213", combined["name"])
+        status, held = call("PATCH", f"/api/ceremonies/{ceremony['id']}", staff_token,
+                            {"status": "held"})
+        check("marking one held stamps the time rather than asking for it",
+              held["status"] == "held" and held["held_at"], held.get("held_at"))
+        status, bad_status = call("PATCH", f"/api/ceremonies/{ceremony['id']}", staff_token,
+                                  {"status": "postponed"})
+        check("and a status it does not have is refused", status == 400, bad_status)
+
+        status, listed = call("GET", f"/api/competitions/{comp_id}/ceremonies", biz_admin_token)
+        check("the running order reads back in time order, with the ready count",
+              status == 200 and len(listed["items"]) == 2 and listed["ready"] == 1,
+              [(c["name"], c["ready"]) for c in listed["items"]])
+        status, refused = call("POST", f"/api/competitions/{comp_id}/ceremonies", biz_admin_token,
+                               {"event_ids": [codes["SW-50BR-M"]["id"]]})
+        check("a team does not put ceremonies in the programme", status == 403, refused)
+
+        status, planned = call("POST", f"/api/competitions/{comp_id}/ceremonies/plan", staff_token, {})
+        check("and the rest are planned in one go, one per decided event",
+              status == 201 and planned["created"] > 0
+              and all(c["ready"] for c in planned["items"]),
+              [(c["name"], c["problems"]) for c in planned["items"]])
+        status, again = call("POST", f"/api/competitions/{comp_id}/ceremonies/plan", staff_token, {})
+        check("running it again does nothing, because every event already has one",
+              status == 400 and "waiting for a ceremony" in again.get("error", ""), again)
+        call("DELETE", f"/api/ceremonies/{combined['id']}", staff_token)
+        status, after = call("GET", f"/api/competitions/{comp_id}/ceremonies", staff_token)
+        check("a ceremony can be taken out of the running order again",
+              all(c["id"] != combined["id"] for c in after["items"]), len(after["items"]))
+        # "Only 3 entries for each event per country. However, only the top 2
+        # ranked swimmers per Federation are allowed to the award podium (a
+        # minus one rule)." The 200 breaststroke was a one-country race, so the
+        # cap is what decides whether a bronze is awarded at all.
+        status, capped = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                              {"podium_per_team": 2})
+        check("a cap on how many of one federation may take a medal is a setting",
+              status == 200 and capped["podium_per_team"] == 2, capped.get("podium_per_team"))
+        status, after_cap = call("GET",
+                                 f"/api/competitions/{comp_id}/ceremonies", staff_token)
+        breast = [c for c in after_cap["items"]
+                  if any(b["event_id"] == ceremony_event for b in c["events"])][0]["events"][0]
+        check("so the third swimmer of a country that already has two is kept off the podium",
+              [p["athlete_name"] for p in breast["podium"]][2] is None
+              and len(breast["kept_off"]) >= 1
+              and "no more than 2 per federation" in breast["kept_off"][0]["reason"],
+              {"podium": [p["athlete_name"] for p in breast["podium"]],
+               "kept_off": breast["kept_off"]})
+        check("and only a swimmer the cap actually cost a medal is told about it",
+              all(k["place"] and k["place"] <= 3 for k in breast["kept_off"]),
+              breast["kept_off"])
+        status, tally_capped = call("GET", f"/api/competitions/{comp_id}/medals", staff_token)
+        singapore_capped = [t for t in tally_capped["tally"]
+                            if t["team"] == "Singapore Aquatics"][0]
+        check("and the medal tally says the same thing, because it is the same medals",
+              singapore_capped["bronze"] == 0, singapore_capped)
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"podium_per_team": None})
+        status, restored = call("GET", f"/api/competitions/{comp_id}/ceremonies", staff_token)
+        breast_again = [c for c in restored["items"]
+                        if any(b["event_id"] == ceremony_event for b in c["events"])][0]["events"][0]
+        check("lifting the cap puts the bronze back, without anything being re-entered",
+              breast_again["podium"][2]["athlete_name"] and not breast_again["kept_off"],
+              [p["athlete_name"] for p in breast_again["podium"]])
+        status, silly_cap = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                                 {"podium_per_team": 9})
+        check("a cap larger than the podium is refused",
+              status == 400 and "1, 2 or 3" in silly_cap.get("error", ""), silly_cap)
+
+        response = client.get(f"/api/competitions/{comp_id}/reports/ceremonies?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        ceremony_csv = response.get_data(as_text=True)
+        check("and the protocol team gets the whole running order as a sheet",
+              response.status_code == 200 and "Khun Somsak Phuangphet" in ceremony_csv
+              and "Gold" in ceremony_csv, ceremony_csv[:200])
 
         # --- diving: the dive sheet and what the judges make of it ------------------------
         # "The Diving competition will be held in accordance with the current

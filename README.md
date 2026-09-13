@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (842 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (863 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -287,6 +287,42 @@ separately and carries what a sanctioned event needs:
   not it exists here as an organisation. Their own page shows the invoice, the
   receipts issued against it and the check code on each; paying the booking
   settles the invoice.
+
+### Medal ceremonies
+
+A technical handbook writes ceremonies into the running order between events —
+"102 200M Butterfly W / Medal Ceremony 101 / 103 100M Freestyle M" — and
+sometimes two or three share one ("Medal Ceremony 212 & 213"). The protocol
+team runs each off a sheet saying who stands where and who presents, and that
+sheet was being retyped from the results every evening.
+
+- **The podium is read off the medals already awarded**, never recomputed, so
+  the ceremony sheet and the medal tally cannot say different things.
+- **A ceremony can cover more than one event**, the way the handbooks write
+  them, and an event is awarded once — attaching it to a second ceremony is
+  refused.
+- **A ceremony for an event that has not been raced says so** rather than
+  printing an empty podium: "has no result yet", "was cancelled", "has a result
+  but no medals decided yet".
+- **The whole running order plans itself**: one ceremony per event whose medals
+  are decided, in event order, slotted into that event's session. Run it again
+  as more events finish and it only adds the new ones.
+- **Marking one held stamps the time**, so the log of what actually happened
+  does not depend on anyone typing it.
+- **The minus one rule.** "Only 3 entries for each event per country. However,
+  only the top 2 ranked swimmers per Federation are allowed to the award podium
+  (a minus one rule)." That is a cap on how many of one federation may take a
+  medal, and it is applied where medals are decided rather than on the ceremony
+  sheet — so the tally moves with it. The swimmer it costs a medal is listed
+  with the reason; a swimmer who finished outside the medals anyway is not,
+  because the cap did not cost them anything. The other reading of the same
+  rule — "for event with 3 entries, the event will proceed with a minus one
+  rule for the award of medals", meaning one fewer medal than there were
+  starters — is a separate setting, because the same document says both and a
+  meet uses one or the other.
+- **The protocol team's sheet prints** with the running order, the podium for
+  each event, who presents, and a second page of every ceremony that is not
+  ready yet and why.
 
 ### Certificates
 
@@ -932,7 +968,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 842 checks: signup for both account types (and that signup
+database and runs 863 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -952,7 +988,8 @@ styles, the foreign-swimmer cap on a final, filing a race card and the ranking
 that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
 deadlines that hang off it, relay squads and the legs they swim, dive sheets
-and the judges' panels that score them, and the certificates. It makes no network calls.
+and the judges' panels that score them, medal ceremonies and the podium the
+minus one rule leaves, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

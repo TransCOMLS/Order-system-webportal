@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 29,950. The dependency list has not
+The file started at 1,230 lines and is now 30,613. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,31 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Put the medal ceremonies in the running order — 863 checks
+----------------------------------------------------------
+
+Every technical handbook schedules them as items between events — "102 200M
+Butterfly W, Medal Ceremony 101, 103 100M Freestyle M" — and sometimes two or
+three share one. The protocol team was retyping the podium out of the results
+every evening.
+
+A ceremony now sits in the running order with its events, its time, its venue
+and who presents; the podium is read off the medals already awarded rather
+than recomputed, so the sheet and the medal tally cannot disagree. A ceremony
+for an event that has not been raced says so instead of printing an empty
+podium. The whole order plans itself — one ceremony per event whose medals are
+decided, slotted into that event's session — and can be re-run as more events
+finish. Marking one held stamps the time. It all prints as the sheet the
+protocol team holds, with a second page of everything not ready and why.
+
+With it, the other half of the minus one rule: "only the top 2 ranked swimmers
+per Federation are allowed to the award podium". That is a cap on how many of
+one federation may take a medal, and it is applied where medals are decided,
+so the tally moves with it; the swimmer it costs a medal is told why, and a
+swimmer who finished outside the medals anyway is not. The reading already
+built — one fewer medal than there were starters — stays a separate setting,
+because the same document says both.
 
 Read the dive sheet, and do the diving arithmetic — 842 checks
 --------------------------------------------------------------
