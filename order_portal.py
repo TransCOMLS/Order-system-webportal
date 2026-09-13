@@ -302,6 +302,10 @@ CREATE TABLE IF NOT EXISTS competition_events (
     cancelled      INTEGER NOT NULL DEFAULT 0,
     cancelled_at   TEXT,
     cancelled_reason TEXT,
+    dives_required INTEGER,
+    dive_groups_required INTEGER,
+    dive_dd_limit  REAL,
+    judge_panel    TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     is_active      INTEGER NOT NULL DEFAULT 1
 );
@@ -619,6 +623,33 @@ CREATE TABLE IF NOT EXISTS doping_selections (
     representative TEXT,
     kit_reference  TEXT,
     note           TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dives (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER NOT NULL REFERENCES competition_events(id),
+    delegation_id  INTEGER REFERENCES delegations(id),
+    participant_id INTEGER REFERENCES participants(id),
+    partner_id     INTEGER REFERENCES participants(id),
+    athlete_name   TEXT,
+    round          TEXT NOT NULL DEFAULT 'FIN',
+    dive_order     INTEGER NOT NULL DEFAULT 1,
+    dive_code      TEXT NOT NULL,
+    position       TEXT NOT NULL DEFAULT 'A',
+    degree         REAL,
+    dive_group     TEXT,
+    description    TEXT,
+    awards         TEXT,
+    panel          TEXT,
+    score          REAL,
+    status         TEXT NOT NULL DEFAULT 'listed'
+                   CHECK (status IN ('listed','dived','failed','balk','withdrawn')),
+    judged_at      TEXT,
+    judged_by      INTEGER REFERENCES users(id),
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_event_id, round, participant_id, dive_order)
 );
 
 CREATE TABLE IF NOT EXISTS competition_meetings (
@@ -1083,6 +1114,9 @@ CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition
 CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(competition_id);
 CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
 CREATE INDEX IF NOT EXISTS idx_doping_competition ON doping_selections(competition_id);
+CREATE INDEX IF NOT EXISTS idx_dives_event ON dives(competition_event_id, round);
+CREATE INDEX IF NOT EXISTS idx_dives_competition ON dives(competition_id);
+CREATE INDEX IF NOT EXISTS idx_dives_delegation ON dives(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_groups_competition ON tournament_groups(competition_id);
 CREATE INDEX IF NOT EXISTS idx_tteams_group ON tournament_teams(group_id);
 CREATE INDEX IF NOT EXISTS idx_fixtures_competition ON fixtures(competition_id);
@@ -1278,6 +1312,10 @@ COLUMN_ADDITIONS = {
         ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
         ("cancelled_at", "TEXT"),
         ("cancelled_reason", "TEXT"),
+        ("dives_required", "INTEGER"),
+        ("dive_groups_required", "INTEGER"),
+        ("dive_dd_limit", "REAL"),
+        ("judge_panel", "TEXT"),
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
@@ -8106,6 +8144,661 @@ def delete_doping_selection(selection_id):
     return jsonify({"deleted": True})
 
 
+# --------------------------------------------------------------------------
+# Diving — the dive sheet and what the judges' marks make of it
+#
+#   "The Diving competition of the 33rd SEA Games will be held in accordance
+#    with the current World Aquatics (AQUA) Rules and Regulations under the
+#    guidance of the Technical Delegate."
+#                                   — SEA Games diving technical handbook
+#
+# Diving was on the programme and scored as if it were a swim: one number per
+# diver, imported from DiveRecorder, and nothing about how that number came
+# about. It is not one number. A diver submits a list of dives before the
+# event, each identified by a code and a position and carrying a degree of
+# difficulty from the published table; the judges mark each dive out of ten;
+# the extremes are struck; what is left is multiplied by the degree of
+# difficulty; and the event is the running total.
+#
+# Two things here are structure and two are regulation:
+#
+#   * The dive code is pure structure. The numbering system fully determines
+#     what "5253B" means, so the portal reads it rather than asking anyone to
+#     type a description.
+#   * The arithmetic is fixed by the rules and is the part that gets done
+#     wrong on paper, especially under time pressure between rounds.
+#   * The degree of difficulty comes off the published World Aquatics table,
+#     which is long, revised, and not reproduced here. The team enters it from
+#     the table on their sheet; the portal checks it is a number in the range
+#     the table actually spans and leaves the value alone.
+#   * How many dives an event takes, and from how many groups, differs between
+#     a senior championship and an age-group meet. So it is a setting on the
+#     event with the championship shape as its default, like every other
+#     regulation number in here.
+# --------------------------------------------------------------------------
+
+# The six groups. The first digit of the code names the group; for a twisting
+# dive (group 5) the second digit names the group it twists out of.
+DIVE_GROUPS = {
+    "1": "Forward",
+    "2": "Back",
+    "3": "Reverse",
+    "4": "Inward",
+    "5": "Twisting",
+    "6": "Armstand",
+}
+# Armstand dives take their direction from the second digit, which is the same
+# four directions as above.
+DIVE_DIRECTIONS = {"1": "Forward", "2": "Back", "3": "Reverse", "4": "Inward"}
+
+DIVE_POSITIONS = {
+    "A": "straight",
+    "B": "pike",
+    "C": "tuck",
+    "D": "free",
+}
+
+# The panels the rules define, and what each does with the marks.
+#
+#   individual: strike the high and low marks in pairs and add what is left.
+#     Seven judges lose two at each end and three marks remain; five judges
+#     lose one at each end and three remain; three judges all count. Three
+#     marks is what the degree of difficulty multiplies, which is why every
+#     individual panel is struck down to three.
+#
+#   synchronised with eleven: three judges mark one diver's execution, three
+#     mark the other's, five mark the synchronisation. The high and low of
+#     each execution trio go, leaving one mark each; the high and low of the
+#     five synchronisation marks go, leaving three. Five marks remain, which
+#     is more than the three the multiplier expects, so the rules scale them
+#     by 0.6 before the degree of difficulty.
+DIVE_PANELS = {
+    "individual_7": {
+        "label": "Seven judges", "judges": 7, "kind": "individual",
+        "drop": 2, "factor": 1.0,
+        "note": "Two highest and two lowest struck; the remaining three are multiplied by the DD.",
+    },
+    "individual_5": {
+        "label": "Five judges", "judges": 5, "kind": "individual",
+        "drop": 1, "factor": 1.0,
+        "note": "Highest and lowest struck; the remaining three are multiplied by the DD.",
+    },
+    "individual_3": {
+        "label": "Three judges", "judges": 3, "kind": "individual",
+        "drop": 0, "factor": 1.0,
+        "note": "All three marks count and are multiplied by the DD.",
+    },
+    "synchro_11": {
+        "label": "Eleven judges (synchronised)", "judges": 11, "kind": "synchro",
+        "execution": 3, "synchronisation": 5, "factor": 0.6,
+        "note": "Three execution judges per diver and five for synchronisation. The highest and "
+                "lowest of each trio go, and of the five; the remaining five marks are multiplied "
+                "by 0.6 and then by the DD.",
+    },
+}
+DEFAULT_DIVE_PANEL = "individual_7"
+
+# The range the published table actually spans, with room either side. This is
+# a typo check — 2.5 typed as 25 — not a substitute for the table.
+DIVE_DD_MIN, DIVE_DD_MAX = 1.0, 4.9
+
+# The championship shape, used as the default when an event does not say.
+# Anything else — and age-group meets nearly always say something else — is set
+# on the event.
+DIVE_SHEET_DEFAULTS = {
+    ("M", "springboard"): (6, 5),
+    ("F", "springboard"): (5, 5),
+    ("M", "platform"): (6, 6),
+    ("F", "platform"): (5, 5),
+}
+
+
+def dive_board(event):
+    """Springboard or platform, read off the event rather than asked for."""
+    text = f"{event['name'] or ''} {event['code'] or ''}".lower()
+    if "platform" in text or "10m" in text or "10 m" in text or "-10m" in text:
+        return "platform"
+    return "springboard"
+
+
+def half_count(digits):
+    """'5' half-somersaults is two and a half of them; '0' is none at all.
+
+    One half-somersault is not written as a half — a sheet calls it a dive, and
+    so does everybody on the pool deck, so that is what comes back.
+    """
+    number = int(digits)
+    if number == 0:
+        return None
+    if number == 1:
+        return "dive"
+    whole, half = divmod(number, 2)
+    return f"{whole or ''}{'½' if half else ''}"
+
+
+def count_words(count, noun):
+    """'1 somersault', '2½ somersaults', '½ twist' — one of anything is singular."""
+    return f"{count} {noun}{'' if count in ('1', '½') else 's'}"
+
+
+def parse_dive_code(code, position=None):
+    """Read a World Aquatics dive code. '5253B' is structure, not a lookup.
+
+    Groups 1 to 4 are three digits: the group, whether it flies, and the number
+    of half-somersaults. Group 5 adds a fourth: the group it twists out of goes
+    second and the half-twists last. Group 6 is an armstand and takes its
+    direction from the second digit.
+    """
+    text = re.sub(r"\s+", "", str(code or "")).upper()
+    match = re.fullmatch(r"(\d{3,4})([ABCD]?)", text)
+    if not match:
+        raise ApiError(f"{code!r} is not a dive code — three or four digits, "
+                       "optionally with a position letter")
+    digits, letter = match.group(1), match.group(2)
+    position = (str(position or letter or "").strip().upper() or None)
+    if position and position not in DIVE_POSITIONS:
+        raise ApiError(f"A dive position is {', '.join(DIVE_POSITIONS)} — "
+                       f"{', '.join(f'{k} for {v}' for k, v in DIVE_POSITIONS.items())}")
+    group = digits[0]
+    if group not in DIVE_GROUPS:
+        raise ApiError(f"A dive code starts with 1 to 6 — {', '.join(DIVE_GROUPS.values())}")
+
+    flying, twists, direction = False, None, None
+    if group == "5":
+        if len(digits) != 4:
+            raise ApiError("A twisting dive has four digits: 5, the group it twists out of, "
+                           "the half-somersaults and the half-twists")
+        direction = digits[1]
+        if direction not in DIVE_DIRECTIONS:
+            raise ApiError("The second digit of a twisting dive is the group it twists out of, 1 to 4")
+        somersaults, twists = half_count(digits[2]), half_count(digits[3])
+    elif group == "6":
+        direction = digits[1]
+        if direction not in DIVE_DIRECTIONS:
+            raise ApiError("The second digit of an armstand dive is its direction, 1 to 4")
+        somersaults = half_count(digits[2])
+        if len(digits) == 4:
+            twists = half_count(digits[3])
+    else:
+        if len(digits) != 3:
+            raise ApiError(f"A {DIVE_GROUPS[group].lower()} dive has three digits")
+        flying = digits[1] == "1"
+        somersaults = half_count(digits[2])
+        if digits[1] not in ("0", "1"):
+            raise ApiError("The second digit says whether the dive flies: 1 if it does, 0 if not")
+
+    # A sheet names a twisting dive by the direction it twists out of — "Forward
+    # 1½ somersaults with 1 twist" — and keeps "twisting" for the group it
+    # counts towards, so that is how it is written here.
+    if group == "5":
+        words = [DIVE_DIRECTIONS[direction]]
+    elif group == "6":
+        words = ["Armstand", DIVE_DIRECTIONS[direction].lower()]
+    else:
+        words = [DIVE_GROUPS[group]]
+    if flying:
+        words.append("flying")
+    words.append("dive" if somersaults in (None, "dive")
+                 else count_words(somersaults, "somersault"))
+    if twists == "dive":
+        words.append("with ½ twist")
+    elif twists:
+        words.append("with " + count_words(twists, "twist"))
+    description = " ".join(words)
+    if position:
+        description += f", {DIVE_POSITIONS[position]}"
+    return {
+        "code": digits, "position": position, "group": group,
+        "group_name": DIVE_GROUPS[group],
+        # A twisting dive belongs to group 5 for the "one from each group" rule,
+        # which is why the group it twists out of is kept separately.
+        "twists_from": DIVE_DIRECTIONS.get(direction) if group == "5" else None,
+        "direction": DIVE_DIRECTIONS.get(direction) if group == "6" else None,
+        "flying": flying, "somersaults": somersaults, "twists": twists,
+        "description": description,
+        "full_code": digits + (position or ""),
+    }
+
+
+def dive_panel(event):
+    """The panel for an event: what it was given, or what its shape implies."""
+    named = (event["judge_panel"] or "").strip()
+    if named in DIVE_PANELS:
+        return named, DIVE_PANELS[named]
+    key = "synchro_11" if int(event["relay_count"] or 1) > 1 else DEFAULT_DIVE_PANEL
+    return key, DIVE_PANELS[key]
+
+
+def score_dive(awards, degree, panel_key=DEFAULT_DIVE_PANEL):
+    """Strike the extremes, add what is left, multiply by the degree.
+
+    Returns the score and the working, because a diver who asks how a score
+    was arrived at is entitled to see it rather than be told a number.
+    """
+    panel = DIVE_PANELS.get(panel_key)
+    if not panel:
+        raise ApiError(f"Unknown judging panel: {panel_key}")
+    marks = []
+    for award in awards or []:
+        try:
+            mark = float(award)
+        except (TypeError, ValueError):
+            raise ApiError(f"{award!r} is not a mark — judges mark from 0 to 10 in half points")
+        if not 0 <= mark <= 10:
+            raise ApiError("A judge's mark is from 0 to 10")
+        if round(mark * 2) != mark * 2:
+            raise ApiError(f"{mark:g} is not a mark a judge can give — marks go in half points")
+        marks.append(mark)
+    if len(marks) != panel["judges"]:
+        raise ApiError(f"{panel['label']} means {panel['judges']} marks, not {len(marks)}")
+    degree = float(degree or 0)
+    if not DIVE_DD_MIN <= degree <= DIVE_DD_MAX:
+        raise ApiError(f"A degree of difficulty is between {DIVE_DD_MIN:g} and {DIVE_DD_MAX:g} "
+                       "— check it against the table")
+
+    if panel["kind"] == "synchro":
+        per = panel["execution"]
+        first, second = sorted(marks[:per]), sorted(marks[per:per * 2])
+        sync = sorted(marks[per * 2:])
+        kept = first[1:-1] + second[1:-1] + sync[1:-1]
+        struck = ([first[0], first[-1]] + [second[0], second[-1]] + [sync[0], sync[-1]])
+    else:
+        drop = panel["drop"]
+        ordered = sorted(marks)
+        kept = ordered[drop:len(ordered) - drop] if drop else list(ordered)
+        struck = (ordered[:drop] + ordered[len(ordered) - drop:]) if drop else []
+    total = sum(kept) * panel["factor"]
+    return {
+        "score": round(total * degree, 2),
+        "awards": marks, "kept": kept, "struck": sorted(struck),
+        "sum": round(sum(kept), 2), "factor": panel["factor"],
+        "degree": degree, "panel": panel_key, "panel_label": panel["label"],
+        "working": (f"{' + '.join(f'{m:g}' for m in kept)} = {sum(kept):g}"
+                    + (f" × {panel['factor']:g}" if panel["factor"] != 1 else "")
+                    + f" × {degree:g} = {round(total * degree, 2):g}"),
+    }
+
+
+def dive_sheet_rules(event):
+    """How many dives this event takes and from how many groups.
+
+    The event says, or the championship shape for its board and gender does.
+    """
+    required = event["dives_required"]
+    groups = event["dive_groups_required"]
+    if required is None or groups is None:
+        board = dive_board(event)
+        gender = event["gender"] if event["gender"] in ("M", "F") else "M"
+        default_required, default_groups = DIVE_SHEET_DEFAULTS[(gender, board)]
+        required = default_required if required is None else required
+        groups = default_groups if groups is None else groups
+    panel_key, panel = dive_panel(event)
+    return {
+        "dives_required": int(required), "groups_required": int(groups),
+        "dd_limit": event["dive_dd_limit"], "board": dive_board(event),
+        "panel": panel_key, "panel_label": panel["label"], "panel_note": panel["note"],
+        "judges": panel["judges"], "synchronised": panel["kind"] == "synchro",
+        "from_defaults": event["dives_required"] is None and event["dive_groups_required"] is None,
+    }
+
+
+def check_dive_sheet(rules, dives):
+    """What is wrong with this sheet, in the words the referee would use."""
+    problems = []
+    if len(dives) < rules["dives_required"]:
+        problems.append(f"{rules['dives_required']} dives are listed for this event; "
+                        f"this sheet has {len(dives)}")
+    elif len(dives) > rules["dives_required"]:
+        problems.append(f"this sheet has {len(dives)} dives and the event takes "
+                        f"{rules['dives_required']}")
+    groups = {d["dive_group"] for d in dives if d["dive_group"]}
+    if rules["groups_required"] and len(groups) < rules["groups_required"]:
+        problems.append(f"dives must come from {rules['groups_required']} different groups; "
+                        f"this sheet uses {len(groups)}")
+    orders = [d["dive_order"] for d in dives]
+    if len(set(orders)) != len(orders):
+        problems.append("two dives are down to be dived in the same place in the order")
+    missing = [d for d in dives if d["degree"] is None]
+    if missing:
+        problems.append(f"{len(missing)} dive(s) have no degree of difficulty")
+    total = sum(d["degree"] or 0 for d in dives)
+    if rules["dd_limit"] and total > rules["dd_limit"] + 1e-9:
+        problems.append(f"the degrees of difficulty add to {total:.1f} and this event allows "
+                        f"{rules['dd_limit']:.1f}")
+    return problems
+
+
+def dive_to_json(row):
+    data = {
+        "id": row["id"], "competition_event_id": row["competition_event_id"],
+        "delegation_id": row["delegation_id"], "participant_id": row["participant_id"],
+        "partner_id": row["partner_id"], "athlete_name": row["athlete_name"],
+        "round": row["round"], "dive_order": row["dive_order"],
+        "dive_code": row["dive_code"], "position": row["position"],
+        "position_label": DIVE_POSITIONS.get(row["position"] or ""),
+        "degree": row["degree"], "dive_group": row["dive_group"],
+        "group_name": DIVE_GROUPS.get(row["dive_group"] or ""),
+        "description": row["description"], "status": row["status"],
+        "score": row["score"], "note": row["note"], "judged_at": row["judged_at"],
+        "panel": row["panel"],
+    }
+    data["awards"] = json.loads(row["awards"]) if row["awards"] else None
+    return data
+
+
+def dive_sheet(conn, event, round_name="FIN", participant_id=None, delegation_id=None):
+    """Every sheet on an event, or one diver's, with the running total."""
+    clauses, params = ["competition_event_id = ?", "round = ?"], [event["id"], round_name]
+    if participant_id:
+        clauses.append("participant_id = ?")
+        params.append(participant_id)
+    if delegation_id:
+        clauses.append("delegation_id = ?")
+        params.append(delegation_id)
+    rows = conn.execute(
+        f"""SELECT * FROM dives WHERE {' AND '.join(clauses)}
+            ORDER BY participant_id, dive_order""", params).fetchall()
+    rules = dive_sheet_rules(event)
+    sheets = {}
+    for row in rows:
+        sheet = sheets.setdefault(row["participant_id"], {
+            "participant_id": row["participant_id"], "partner_id": row["partner_id"],
+            "athlete_name": row["athlete_name"], "delegation_id": row["delegation_id"],
+            "dives": [], "total": 0.0, "dived": 0,
+        })
+        sheet["dives"].append(dive_to_json(row))
+        # A failed dive and a balk are dives taken — they score nothing, and the
+        # diver does not get them back — so they count towards how far through
+        # the sheet the diver is. A withdrawn dive was never taken.
+        if row["status"] in ("dived", "failed", "balk"):
+            sheet["total"] = round(sheet["total"] + (row["score"] or 0), 2)
+            sheet["dived"] += 1
+    out = []
+    for sheet in sheets.values():
+        sheet["problems"] = check_dive_sheet(rules, [
+            {"dive_order": d["dive_order"], "dive_group": d["dive_group"], "degree": d["degree"]}
+            for d in sheet["dives"]])
+        sheet["ready"] = not sheet["problems"]
+        sheet["dd_total"] = round(sum(d["degree"] or 0 for d in sheet["dives"]), 1)
+        sheet["to_dive"] = len([d for d in sheet["dives"] if d["status"] == "listed"])
+        out.append(sheet)
+    # A diving event is placed on the running total, highest first, and a diver
+    # who has not dived yet is not placed above one who has.
+    out.sort(key=lambda s: (-s["total"], s["athlete_name"] or ""))
+    place = 0
+    for index, sheet in enumerate(out):
+        if sheet["dived"]:
+            place = index + 1
+            sheet["place"] = place
+        else:
+            sheet["place"] = None
+    return {"event_id": event["id"], "event_name": event["name"], "round": round_name,
+            "rules": rules, "sheets": out}
+
+
+@app.get("/api/dives/codes")
+@require_auth
+def read_dive_code():
+    """What a dive code means, as it is typed. The sheet fills itself in."""
+    code = request.args.get("code") or ""
+    position = request.args.get("position")
+    parsed = parse_dive_code(code, position)
+    return jsonify({"dive": parsed,
+                    "groups": [{"code": k, "label": v} for k, v in DIVE_GROUPS.items()],
+                    "positions": [{"code": k, "label": v} for k, v in DIVE_POSITIONS.items()]})
+
+
+@app.get("/api/competitions/<int:competition_id>/events/<int:event_id>/dives")
+@require_auth
+def list_dive_sheets(competition_id, event_id):
+    """The sheets on an event — everybody's for staff, their own for a team."""
+    conn = db()
+    load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["discipline"] != "diving":
+        raise ApiError(f"{event['name']} is not a diving event")
+    delegation_id = None
+    if not is_staff(g.current_user):
+        mine = conn.execute(
+            """SELECT id FROM delegations WHERE competition_id = ?
+               AND (contact_user_id = ? OR (org_id IS NOT NULL AND org_id = ?))""",
+            (competition_id, g.current_user["sub"],
+             g.current_user.get("org_id") or -1)).fetchone()
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        delegation_id = mine["id"]
+    round_name = result_round(request.args.get("round"), "FIN")
+    return jsonify(dive_sheet(conn, event, round_name, delegation_id=delegation_id))
+
+
+@app.put("/api/competitions/<int:competition_id>/events/<int:event_id>/dives")
+@require_auth
+def file_dive_sheet(competition_id, event_id):
+    """File a diver's sheet — the whole list at once, because that is the sheet.
+
+    A sheet that is short, or does not use enough groups, is kept anyway and
+    reported as not ready: a team fills its sheet in over days and should not
+    lose what it has typed because the last dive is still being argued about.
+    """
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["discipline"] != "diving":
+        raise ApiError(f"{event['name']} is not a diving event")
+    participant_id = data.get("participant_id")
+    participant = conn.execute("SELECT * FROM participants WHERE id = ?", (participant_id,)).fetchone()
+    if not participant:
+        raise ApiError("Say which diver this sheet belongs to")
+    delegation = load_delegation(conn, participant["delegation_id"]) if participant["delegation_id"] else None
+    if not delegation or delegation["competition_id"] != competition_id:
+        raise ApiError("That diver is not on a team at this competition")
+    require_delegation_access(conn, g.current_user, delegation)
+    if not is_staff(g.current_user):
+        assert_phase_open(conn, competition_id, "final_entry", delegation["id"], g.current_user)
+
+    # A sheet follows the entry, it does not replace it: the diver is entered in
+    # the event first, and the list of dives comes later — often not until the
+    # technical meeting.
+    entered = conn.execute(
+        """SELECT 1 FROM athlete_entries WHERE participant_id = ? AND competition_event_id = ?
+           AND status != 'withdrawn'""", (participant_id, event_id)).fetchone()
+    if not entered:
+        raise ApiError(f"{participant['full_name']} is not entered in {event['name']} — "
+                       "enter them first, then file the sheet")
+
+    partner_id = data.get("partner_id")
+    if partner_id:
+        partner = conn.execute(
+            "SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+            (partner_id, delegation["id"])).fetchone()
+        if not partner:
+            raise ApiError("A synchronised partner has to be on the same team")
+    elif int(event["relay_count"] or 1) > 1:
+        raise ApiError(f"{event['name']} is synchronised — name the partner diving with them")
+
+    round_name = result_round(data.get("round"), "FIN")
+    listed = data.get("dives")
+    if not isinstance(listed, list):
+        raise ApiError("Send the sheet as a list, one entry per dive")
+    rules = dive_sheet_rules(event)
+    if len(listed) > 12:
+        raise ApiError("A dive sheet is at most twelve dives")
+
+    prepared, seen = [], set()
+    for index, entry in enumerate(listed, start=1):
+        parsed = parse_dive_code(entry.get("dive_code"), entry.get("position"))
+        if not parsed["position"]:
+            raise ApiError(f"{parsed['code']} needs a position — "
+                           + ", ".join(f"{k} for {v}" for k, v in DIVE_POSITIONS.items()))
+        degree = entry.get("degree")
+        if degree not in (None, ""):
+            degree = round(float(degree), 1)
+            if not DIVE_DD_MIN <= degree <= DIVE_DD_MAX:
+                raise ApiError(f"{parsed['full_code']}: a degree of difficulty is between "
+                               f"{DIVE_DD_MIN:g} and {DIVE_DD_MAX:g} — check it against the table")
+        else:
+            degree = None
+        order = int(entry.get("dive_order") or index)
+        if order in seen:
+            raise ApiError(f"Two dives are down to be dived {ordinal(order)}")
+        seen.add(order)
+        prepared.append({"order": order, "parsed": parsed, "degree": degree,
+                         "note": clean_text(entry.get("note"), max_length=200) or None})
+
+    # A sheet is replaced whole. Dives already judged are kept: a referee's
+    # marks are not a team's to overwrite, and a sheet cannot be rewritten
+    # behind a dive that has been dived.
+    judged = {row["dive_order"] for row in conn.execute(
+        """SELECT dive_order FROM dives WHERE competition_event_id = ? AND round = ?
+           AND participant_id = ? AND status != 'listed'""",
+        (event_id, round_name, participant_id))}
+    changing = {p["order"] for p in prepared} & judged
+    if changing:
+        existing = {row["dive_order"]: row["dive_code"] + (row["position"] or "") for row in conn.execute(
+            """SELECT dive_order, dive_code, position FROM dives WHERE competition_event_id = ?
+               AND round = ? AND participant_id = ?""", (event_id, round_name, participant_id))}
+        for entry in prepared:
+            if entry["order"] in judged and existing.get(entry["order"]) != entry["parsed"]["full_code"]:
+                raise ApiError(f"Dive {entry['order']} has already been dived and judged — "
+                               "a sheet cannot be changed behind it")
+    conn.execute(
+        """DELETE FROM dives WHERE competition_event_id = ? AND round = ? AND participant_id = ?
+           AND status = 'listed'""", (event_id, round_name, participant_id))
+    for entry in prepared:
+        if entry["order"] in judged:
+            conn.execute("UPDATE dives SET degree = ?, note = ? WHERE competition_event_id = ? "
+                         "AND round = ? AND participant_id = ? AND dive_order = ?",
+                         (entry["degree"], entry["note"], event_id, round_name,
+                          participant_id, entry["order"]))
+            continue
+        parsed = entry["parsed"]
+        conn.execute(
+            """INSERT INTO dives (competition_id, competition_event_id, delegation_id, participant_id,
+                   partner_id, athlete_name, round, dive_order, dive_code, position, degree,
+                   dive_group, description, note)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, event_id, delegation["id"], participant_id, partner_id or None,
+             participant["full_name"], round_name, entry["order"], parsed["code"],
+             parsed["position"], entry["degree"], parsed["group"], parsed["description"],
+             entry["note"]))
+    audit(conn, "dive.sheet", "delegation", delegation["id"],
+          f"{participant['full_name']}, {event['name']}: {len(prepared)} dive(s)")
+    conn.commit()
+    return jsonify(dive_sheet(conn, event, round_name, participant_id=participant_id))
+
+
+@app.post("/api/dives/<int:dive_id>/award")
+@require_auth
+@require_role(*STAFF_ROLES)
+def award_dive(dive_id):
+    """Record the judges' marks and let the arithmetic happen.
+
+    The referee reads the marks out and they go in as they are read; the strike
+    and the multiply are not done by hand, which is where the mistakes were.
+    """
+    data = body()
+    conn = db()
+    dive = conn.execute("SELECT * FROM dives WHERE id = ?", (dive_id,)).fetchone()
+    if not dive:
+        raise NotFound("Dive not found")
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ?",
+                         (dive["competition_event_id"],)).fetchone()
+    status = str(data.get("status") or "dived").strip().lower()
+    if status not in ("dived", "failed", "balk", "withdrawn"):
+        raise ApiError("A dive is dived, failed, a balk, or withdrawn")
+    panel_key = (data.get("panel") or "").strip() or dive_panel(event)[0]
+
+    if status == "dived":
+        if dive["degree"] is None:
+            raise ApiError(f"{dive['dive_code']}{dive['position'] or ''} has no degree of "
+                           "difficulty yet, so it cannot be scored")
+        working = score_dive(data.get("awards"), dive["degree"], panel_key)
+        conn.execute(
+            """UPDATE dives SET awards = ?, panel = ?, score = ?, status = 'dived',
+                   judged_at = datetime('now'), judged_by = ? WHERE id = ?""",
+            (json.dumps(working["awards"]), panel_key, working["score"],
+             g.current_user["sub"], dive_id))
+    else:
+        # A failed dive scores nothing at all, and it still counts as dived —
+        # a diver does not get it back.
+        working = {"score": 0.0, "working": f"{status}: no score", "panel": panel_key}
+        conn.execute(
+            """UPDATE dives SET awards = NULL, panel = ?, score = ?, status = ?,
+                   judged_at = datetime('now'), judged_by = ? WHERE id = ?""",
+            (panel_key, 0.0 if status != "withdrawn" else None, status,
+             g.current_user["sub"], dive_id))
+    audit(conn, "dive.award", "dive", dive_id,
+          f"{dive['athlete_name']}: {dive['dive_code']}{dive['position'] or ''} "
+          f"{working.get('score', 0):g}")
+    conn.commit()
+    sheet = dive_sheet(conn, event, dive["round"], participant_id=dive["participant_id"])
+    return jsonify({"dive": dive_to_json(conn.execute("SELECT * FROM dives WHERE id = ?",
+                                                      (dive_id,)).fetchone()),
+                    "working": working, "sheet": sheet["sheets"][0] if sheet["sheets"] else None})
+
+
+@app.put("/api/competitions/<int:competition_id>/events/<int:event_id>/dive-rules")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_dive_rules(competition_id, event_id):
+    """How many dives this event takes, from how many groups, and who judges it."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                         (event_id, competition_id)).fetchone()
+    if not event:
+        raise NotFound("That event isn't on this competition's programme")
+    if event["discipline"] != "diving":
+        raise ApiError(f"{event['name']} is not a diving event")
+    sets, params = [], []
+    if "dives_required" in data:
+        value = data.get("dives_required")
+        value = None if value in (None, "") else int(value)
+        if value is not None and not 1 <= value <= 12:
+            raise ApiError("An event takes between one and twelve dives")
+        sets.append("dives_required = ?")
+        params.append(value)
+    if "dive_groups_required" in data:
+        value = data.get("dive_groups_required")
+        value = None if value in (None, "") else int(value)
+        if value is not None and not 0 <= value <= 6:
+            raise ApiError("There are six groups, so a sheet draws on between none and six of them")
+        sets.append("dive_groups_required = ?")
+        params.append(value)
+    if "dive_dd_limit" in data:
+        value = data.get("dive_dd_limit")
+        value = None if value in (None, "") else round(float(value), 1)
+        if value is not None and not 0 < value <= 60:
+            raise ApiError("A limit on the degrees of difficulty is their total, so up to 60")
+        sets.append("dive_dd_limit = ?")
+        params.append(value)
+    if "judge_panel" in data:
+        value = (data.get("judge_panel") or "").strip() or None
+        if value and value not in DIVE_PANELS:
+            raise ApiError(f"A panel is one of: {', '.join(DIVE_PANELS)}")
+        sets.append("judge_panel = ?")
+        params.append(value)
+    if not sets:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE competition_events SET {', '.join(sets)} WHERE id = ?",
+                 (*params, event_id))
+    audit(conn, "dive.rules", "competition", competition_id, event["name"])
+    conn.commit()
+    event = conn.execute("SELECT * FROM competition_events WHERE id = ?", (event_id,)).fetchone()
+    return jsonify({"event_id": event_id, "event_name": event["name"],
+                    "rules": dive_sheet_rules(event),
+                    "panels": [{"code": k, "label": v["label"], "judges": v["judges"],
+                                "note": v["note"]} for k, v in DIVE_PANELS.items()]})
+
+
 # ---- the meetings a championship runs on ------------------------------------
 #
 #   "Team Managers meeting will be held at 2:00 P.M. (Local Time), 2nd April
@@ -9316,6 +10009,9 @@ def competition_event_to_json(row, entry_count=0):
     data["gender_mix_label"] = GENDER_MIXES.get(row["gender_mix"] or "", None)
     data["cancelled"] = bool(row["cancelled"])
     data["short_of_minimum"] = bool(row["min_entries"] and entry_count < row["min_entries"])
+    # A diving event carries what its sheet has to look like — how many dives,
+    # from how many groups, and who marks them.
+    data["dive_rules"] = dive_sheet_rules(row) if row["discipline"] == "diving" else None
     return data
 
 
@@ -16412,6 +17108,9 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "dives": {"label": "Dive sheets", "scope": "own",
+              "about": "Every dive listed, what it reads as, its degree of difficulty, the judges' "
+                       "marks and what they came to."},
     "withdrawals": {"label": "Withdrawals, protests & fees", "scope": "own",
                     "about": "Every withdrawal, no-show and protest — what it cost, what was waived, "
                              "and where each deposit ended up."},
@@ -16493,7 +17192,8 @@ def competition_report(competition_id, kind):
     builder = {"athletes": _athlete_report, "results": _results_report,
                "financial": _financial_report, "accommodation": _accommodation_report,
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
-               "timetable": _timetable_report, "doping": _doping_report}[kind]
+               "timetable": _timetable_report, "doping": _doping_report,
+               "dives": _dives_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -16568,6 +17268,49 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _dives_report(conn, competition, delegation_ids):
+    """The sheets, printed. The referee holds this and the judges' marks go on it."""
+    clause, params = _team_clause(delegation_ids, "v.delegation_id")
+    rows = conn.execute(
+        f"""SELECT v.*, e.name AS event_name, e.event_no, e.code AS event_code, d.name AS team
+            FROM dives v
+            JOIN competition_events e ON e.id = v.competition_event_id
+            LEFT JOIN delegations d ON d.id = v.delegation_id
+            WHERE v.competition_id = ?{clause}
+            ORDER BY e.sort_order, e.id, v.round, v.athlete_name, v.dive_order""",
+        (competition["id"], *params)).fetchall()
+    headers = ["Event", "Round", "Diver", "Team", "#", "Dive", "Reads as", "DD",
+               "Judges' marks", "Status", "Score"]
+    table = [[(f"{r['event_no']} " if r["event_no"] else "") + (r["event_name"] or ""),
+              RESULT_ROUNDS.get(r["round"], r["round"]), r["athlete_name"] or "", r["team"] or "",
+              r["dive_order"], f"{r['dive_code']}{r['position'] or ''}", r["description"] or "",
+              f"{r['degree']:.1f}" if r["degree"] is not None else "",
+              " · ".join(f"{a:g}" for a in json.loads(r["awards"])) if r["awards"] else "",
+              humanise(r["status"]),
+              f"{r['score']:.2f}" if r["score"] is not None else ""] for r in rows]
+    # A sheet is a diver's, so the totals are per diver and in the order the
+    # event currently stands.
+    totals = {}
+    for row in rows:
+        key = (row["event_name"], row["round"], row["athlete_name"], row["team"])
+        entry = totals.setdefault(key, {"dived": 0, "listed": 0, "total": 0.0, "dd": 0.0})
+        entry["dd"] = round(entry["dd"] + (row["degree"] or 0), 1)
+        if row["status"] in ("dived", "failed", "balk"):
+            entry["dived"] += 1
+            entry["total"] = round(entry["total"] + (row["score"] or 0), 2)
+        else:
+            entry["listed"] += 1
+    standing_headers = ["Event", "Round", "Diver", "Team", "Dived", "Still to dive",
+                        "Total DD", "Score"]
+    standing = sorted(
+        ([event or "", RESULT_ROUNDS.get(rnd, rnd), diver or "", team or "",
+          v["dived"], v["listed"], f"{v['dd']:.1f}", f"{v['total']:.2f}"]
+         for (event, rnd, diver, team), v in totals.items()),
+        key=lambda r: (r[0], r[1], -float(r[7])))
+    return "Dive sheets", headers, table, [("Dives", headers, table),
+                                           ("Where the event stands", standing_headers, standing)]
 
 
 def _timetable_report(conn, competition, _delegation_ids):
@@ -22696,6 +23439,25 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         <div id="relay-list"></div>
         <div id="relay-error" class="field-error" style="display:none"></div>
       </div>
+      <div class="card section-title" id="dive-card" style="display:none;">
+        <div class="card-head"><h2>Dive sheets</h2>
+          <span class="muted">The list, before the event</span></div>
+        <p class="muted" style="margin-top:-6px;">A dive is a code and a position &mdash; 5253B is a back
+          2&frac12; somersaults with 1&frac12; twists, pike &mdash; and the portal reads the code, so only
+          the degree of difficulty has to be copied from the table. A sheet that is still short is kept;
+          it just is not called ready.</p>
+        <div class="grid-2">
+          <div><label for="dv-diver">Diver</label><select id="dv-diver"></select></div>
+          <div><label for="dv-event">Event</label><select id="dv-event"></select></div>
+          <div id="dv-partner-wrap" style="display:none;"><label for="dv-partner">Diving with</label>
+            <select id="dv-partner"></select></div>
+        </div>
+        <div id="dive-rules" class="muted" style="font-size:12.5px;margin:6px 0 10px;"></div>
+        <div id="dive-list"></div>
+        <div class="actions"><button class="small" id="dv-add-btn">Add a dive</button>
+          <button class="small primary" id="dv-save-btn">Save the sheet</button></div>
+        <div id="dive-error" class="field-error" style="display:none"></div>
+      </div>
       <div class="card section-title">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pt-note"></span></div>
         <p class="muted" style="margin-top:-6px;">A protest comes from the team manager or chef de mission,
@@ -23003,6 +23765,105 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
             if (!saved.ready) showError("relay-error", saved.problems.join("; "));
           })));
       } catch (e) { showError("relay-error", e.message); }
+    }
+
+    /* ---------- dive sheets ---------- */
+    let diveRows = [];
+    function diveEvents() {
+      return (delegation.events || []).filter((e) => e.discipline === "diving");
+    }
+    function renderDiveRows() {
+      const ev = diveEvents().find((e) => String(e.id) === $("dv-event").value);
+      const rules = ev && ev.dive_rules;
+      $("dive-rules").innerHTML = rules
+        ? `${rules.dives_required} dives from ${rules.groups_required} different groups`
+          + `${rules.dd_limit ? `, degrees of difficulty adding to no more than ${rules.dd_limit}` : ""}`
+          + ` &middot; ${esc(rules.panel_label)}`
+          + `${rules.from_defaults ? " <em>(the championship shape; the organisers can change it)</em>" : ""}`
+        : "";
+      $("dv-partner-wrap").style.display = ev && ev.is_relay ? "" : "none";
+      $("dive-list").innerHTML = diveRows.length === 0
+        ? `<p class="muted">No dives listed yet. Add the first one.</p>`
+        : `<table class="data"><thead><tr><th style="width:60px;">#</th><th style="width:110px;">Code</th>
+             <th style="width:130px;">Position</th><th style="width:90px;" class="num">DD</th>
+             <th>Reads as</th><th style="width:70px;"></th></tr></thead><tbody>
+           ${diveRows.map((d, i) => `<tr>
+             <td class="muted">${i + 1}</td>
+             <td><input data-dv="code" data-row="${i}" type="text" value="${esc(d.code)}"
+                  placeholder="105" style="width:82px;" /></td>
+             <td><select data-dv="position" data-row="${i}">
+               ${["A", "B", "C", "D"].map((p) => `<option value="${p}">${p}</option>`).join("")}
+             </select></td>
+             <td><input data-dv="degree" data-row="${i}" type="number" step="0.1" min="1" max="4.9"
+                  value="${d.degree === null || d.degree === undefined ? "" : d.degree}"
+                  style="width:70px;" class="num" /></td>
+             <td class="muted" data-dv-reads="${i}">${esc(d.reads || "")}</td>
+             <td><button class="small" data-dv-remove="${i}">Remove</button></td>
+           </tr>`).join("")}</tbody></table>`;
+      diveRows.forEach((d, i) => {
+        const sel = document.querySelector(`[data-dv="position"][data-row="${i}"]`);
+        if (sel) sel.value = d.position || "A";
+      });
+      $("dive-list").querySelectorAll("[data-dv]").forEach((el) => {
+        el.addEventListener("change", () => {
+          const row = diveRows[Number(el.dataset.row)];
+          if (el.dataset.dv === "degree") row.degree = el.value === "" ? null : Number(el.value);
+          else row[el.dataset.dv] = el.value;
+          if (el.dataset.dv !== "degree") describeDive(Number(el.dataset.row));
+        });
+      });
+      $("dive-list").querySelectorAll("[data-dv-remove]").forEach((b) =>
+        b.addEventListener("click", () => {
+          diveRows.splice(Number(b.dataset.dvRemove), 1);
+          renderDiveRows();
+        }));
+    }
+    async function describeDive(index) {
+      const row = diveRows[index];
+      const cell = document.querySelector(`[data-dv-reads="${index}"]`);
+      if (!row.code) { row.reads = ""; if (cell) cell.textContent = ""; return; }
+      try {
+        const data = await api(`/api/dives/codes?code=${encodeURIComponent(row.code)}`
+          + `&position=${encodeURIComponent(row.position || "A")}`);
+        row.reads = data.dive.description;
+        if (cell) { cell.textContent = row.reads; cell.classList.remove("field-error"); }
+      } catch (e) {
+        row.reads = e.message;
+        if (cell) { cell.textContent = e.message; cell.classList.add("field-error"); }
+      }
+    }
+    async function loadDiveSheet() {
+      const eventId = $("dv-event").value, diver = $("dv-diver").value;
+      if (!eventId || !diver) { diveRows = []; renderDiveRows(); return; }
+      try {
+        const data = await api(`/api/competitions/${delegation.competition.id}/events/${eventId}/dives`);
+        const mine = data.sheets.find((s) => String(s.participant_id) === diver);
+        diveRows = mine ? mine.dives.map((d) => ({
+          code: d.dive_code, position: d.position, degree: d.degree,
+          reads: d.description, status: d.status, score: d.score,
+        })) : [];
+        if (mine && mine.partner_id) $("dv-partner").value = mine.partner_id;
+        $("dive-rules").dataset.state = mine
+          ? (mine.ready ? "ready" : mine.problems.join("; ")) : "";
+        renderDiveRows();
+        if (mine && !mine.ready) showError("dive-error", mine.problems.join("; "));
+        else hideError("dive-error");
+      } catch (e) { showError("dive-error", e.message); }
+    }
+    function setUpDiveSheet() {
+      const diving = diveEvents();
+      if (diving.length === 0) return;
+      $("dive-card").style.display = "";
+      const athletes = delegation.roster.filter((p) => p.counts_as === "athlete");
+      $("dv-diver").innerHTML = athletes.map((p) =>
+        `<option value="${p.id}">${esc(p.full_name)}</option>`).join("");
+      $("dv-partner").innerHTML = `<option value="">—</option>` + athletes.map((p) =>
+        `<option value="${p.id}">${esc(p.full_name)}</option>`).join("");
+      $("dv-event").innerHTML = diving.map((e) =>
+        `<option value="${e.id}">${esc(e.name)}</option>`).join("");
+      $("dv-event").value = String(diving[0].id);
+      if (athletes.length) $("dv-diver").value = String(athletes[0].id);
+      loadDiveSheet();
     }
 
     /* ---------- protests ---------- */
@@ -23343,6 +24204,25 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       await load();
     }));
 
+    $("dv-add-btn").addEventListener("click", () => {
+      diveRows.push({ code: "", position: "A", degree: null, reads: "" });
+      renderDiveRows();
+    });
+    $("dv-save-btn").addEventListener("click", () => guard("dive-error", async () => {
+      const payload = { participant_id: Number($("dv-diver").value),
+        partner_id: $("dv-partner").value ? Number($("dv-partner").value) : null,
+        dives: diveRows.map((d, i) => ({ dive_order: i + 1, dive_code: d.code,
+                                         position: d.position, degree: d.degree })) };
+      const saved = await api(`/api/competitions/${delegation.competition.id}`
+        + `/events/${$("dv-event").value}/dives`,
+        { method: "PUT", body: JSON.stringify(payload) });
+      await loadDiveSheet();
+      const mine = saved.sheets[0];
+      if (mine && !mine.ready) showError("dive-error", mine.problems.join("; "));
+    }));
+    $("dv-event").addEventListener("change", loadDiveSheet);
+    $("dv-diver").addEventListener("change", loadDiveSheet);
+
     $("submit-btn").addEventListener("click", () => guard("submit-error", async () => {
       try {
         delegation = await api(`/api/delegations/${delegationId}/submit`, { method: "POST", body: JSON.stringify({}) });
@@ -23356,7 +24236,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
-      renderProtestForm(); loadProtests(); loadRelays();
+      renderProtestForm(); loadProtests(); loadRelays(); setUpDiveSheet();
       loadTeamResults(); loadPhases(); loadTeamReports();
       if (!window.__draftsWatched) {
         window.__draftsWatched = true;
@@ -23817,6 +24697,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
         <button data-pane="results" class="active">Results</button>
         <button data-pane="medals">Medal tally</button>
         <button data-pane="card" id="tab-card" style="display:none;">Race card</button>
+        <button data-pane="dives" id="tab-dives" style="display:none;">Dive sheets</button>
         <button data-pane="records">Records</button>
         <button data-pane="imports" id="tab-imports" style="display:none;">Imports</button>
       </div>
@@ -23908,6 +24789,25 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
           <div id="card-result" class="field-ok" style="display:none"></div>
           <div id="card-save-error" class="field-error" style="display:none"></div>
         </div>
+      </div>
+
+      <div id="pane-dives" style="display:none;">
+        <div class="card">
+          <div class="card-head"><h2>Dive sheets</h2>
+            <span class="muted">The marks, and what they come to</span></div>
+          <p class="muted" style="margin-top:-6px;">The referee reads the marks out and they go in as they
+            are read. The strike and the multiply are not done by hand &mdash; that is where the mistakes
+            were &mdash; and the working is kept beside every score, so a diver who asks how a score was
+            arrived at can be shown.</p>
+          <div class="toolbar">
+            <select id="dive-event-pick" class="grow"></select>
+            <select id="dive-round"></select>
+            <button class="small" id="dive-load-btn">Open the sheets</button>
+          </div>
+          <div id="dive-panel-note" class="muted" style="font-size:12.5px;"></div>
+          <div id="dive-pick-error" class="field-error" style="display:none"></div>
+        </div>
+        <div id="dive-sheets"></div>
       </div>
 
       <div id="pane-records" style="display:none;">
@@ -24295,6 +25195,13 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         select.innerHTML = `<option value="">${blank}</option>`;
         events.forEach((e) => select.add(new Option(`${e.code} · ${e.name}`, e.id)));
       });
+      // Diving is judged, not timed, so it has a tab of its own and only
+      // appears when the programme actually has some.
+      const diving = events.filter((e) => e.discipline === "diving");
+      $("tab-dives").style.display = diving.length && isStaff(user) ? "" : "none";
+      $("dive-event-pick").innerHTML = diving.map((e) =>
+        `<option value="${e.id}">${esc(e.code)} · ${esc(e.name)}</option>`).join("")
+        || `<option value="">— no diving on this programme —</option>`;
     }
 
     async function pickCompetition() {
@@ -24313,15 +25220,78 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       btn.addEventListener("click", async () => {
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
-        ["results", "medals", "card", "records", "imports"]
+        ["results", "medals", "card", "dives", "records", "imports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "medals") await loadMedals();
         if (btn.dataset.pane === "records" && !records) await loadRecords();
         if (btn.dataset.pane === "imports") await loadImports();
+        if (btn.dataset.pane === "dives") await guard("dive-pick-error", loadDiveSheets);
       });
     });
 
+    /* ---------- dive sheets: recording the judges' marks ---------- */
+    async function loadDiveSheets() {
+      const eventId = $("dive-event-pick").value;
+      if (!eventId) { $("dive-sheets").innerHTML = ""; return; }
+      const round = $("dive-round").value || "FIN";
+      const data = await api(`/api/competitions/${competitionId}/events/${eventId}`
+        + `/dives?round=${encodeURIComponent(round)}`);
+      const rules = data.rules;
+      $("dive-panel-note").innerHTML = `${rules.dives_required} dives from ${rules.groups_required}`
+        + ` different groups &middot; ${esc(rules.panel_label)}. ${esc(rules.panel_note)}`;
+      $("dive-sheets").innerHTML = data.sheets.length === 0
+        ? `<div class="card"><div class="empty-state">No dive sheets filed for this event yet.</div></div>`
+        : data.sheets.map((s) => `<div class="card">
+            <div class="card-head">
+              <h2>${s.place ? `${s.place}. ` : ""}${esc(s.athlete_name)}</h2>
+              <span class="${s.ready ? "muted" : "field-error"}">${s.ready
+                ? `${s.dived} of ${s.dives.length} dived · ${s.total.toFixed(2)}`
+                : esc(s.problems.join("; "))}</span></div>
+            <table class="data"><thead><tr><th style="width:44px;">#</th><th style="width:80px;">Dive</th>
+              <th>Reads as</th><th style="width:60px;" class="num">DD</th>
+              <th style="width:${rules.judges * 52 + 40}px;">Judges' marks</th>
+              <th style="width:130px;" class="num">Score</th><th style="width:90px;"></th></tr></thead>
+              <tbody>${s.dives.map((d) => `<tr>
+                <td class="muted">${d.dive_order}</td>
+                <td><strong>${esc(d.dive_code)}${esc(d.position || "")}</strong></td>
+                <td class="muted">${esc(d.description || "")}</td>
+                <td class="num">${d.degree === null ? "—" : d.degree.toFixed(1)}</td>
+                <td>${d.status === "listed"
+                  ? Array.from({ length: rules.judges }, (_, i) =>
+                      `<input data-award="${d.id}:${i}" type="number" step="0.5" min="0" max="10"
+                        style="width:48px;margin-right:3px;" class="num" />`).join("")
+                  : `<span class="muted">${d.awards ? d.awards.map((a) => a.toFixed(1)).join(" · ")
+                       : fieldLabel(d.status)}</span>`}</td>
+                <td class="num">${d.score === null ? "—"
+                  : `<strong>${d.score.toFixed(2)}</strong>`}</td>
+                <td class="num">${d.status === "listed"
+                  ? `<button class="small primary" data-dive-save="${d.id}">Score</button>
+                     <button class="small" data-dive-fail="${d.id}">Failed</button>`
+                  : `<span class="muted">${esc(fieldLabel(d.status))}</span>`}</td>
+              </tr>`).join("")}</tbody></table>
+          </div>`).join("");
+      $("dive-sheets").querySelectorAll("[data-dive-save]").forEach((b) =>
+        b.addEventListener("click", () => guard("dive-pick-error", async () => {
+          const id = b.dataset.diveSave;
+          const awards = [...document.querySelectorAll(`[data-award^="${id}:"]`)]
+            .map((i) => i.value === "" ? null : Number(i.value));
+          if (awards.some((a) => a === null)) {
+            throw new Error(`All ${awards.length} marks are needed before the dive can be scored`);
+          }
+          await api(`/api/dives/${id}/award`, { method: "POST", body: JSON.stringify({ awards }) });
+          await loadDiveSheets();
+        })));
+      $("dive-sheets").querySelectorAll("[data-dive-fail]").forEach((b) =>
+        b.addEventListener("click", () => guard("dive-pick-error", async () => {
+          await api(`/api/dives/${b.dataset.diveFail}/award`,
+            { method: "POST", body: JSON.stringify({ status: "failed" }) });
+          await loadDiveSheets();
+        })));
+    }
+
     $("card-load-btn").addEventListener("click", () => guard("card-error", loadCard));
+    $("dive-load-btn").addEventListener("click", () => guard("dive-pick-error", loadDiveSheets));
+    $("dive-event-pick").addEventListener("change", () => guard("dive-pick-error", loadDiveSheets));
     $("card-event").addEventListener("change", () => guard("card-error", loadCard));
     $("card-round").addEventListener("change", () => guard("card-error", loadCard));
 
@@ -24376,8 +25346,10 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         meta.rounds.forEach((r) => {
           $("m-round").add(new Option(r.label, r.code));
           $("card-round").add(new Option(r.label, r.code));
+          $("dive-round").add(new Option(r.label, r.code));
         });
         $("card-round").value = "TIM";
+        $("dive-round").value = "FIN";
         meta.statuses.forEach((s) => $("m-status").add(new Option(s.label, s.code)));
         meta.record_types.forEach((r) => $("rec-type").add(new Option(r.label, r.code)));
         $("m-round").value = "FIN";
@@ -28054,6 +29026,201 @@ def run_selftest():
               card["heats"][0]["lanes"][0]["squad_names"] == lane["squad_names"],
               card["heats"][0]["lanes"][0]["squad_names"])
 
+        # --- diving: the dive sheet and what the judges make of it ------------------------
+        # "The Diving competition will be held in accordance with the current
+        # World Aquatics (AQUA) Rules and Regulations."
+        status, read = call("GET", "/api/dives/codes?code=5253B", staff_token)
+        check("a dive code reads itself — nobody types a description",
+              status == 200 and read["dive"]["description"] == "Back 2½ somersaults with 1½ twists, pike"
+              and read["dive"]["group"] == "5", read.get("dive"))
+        status, plain = call("GET", "/api/dives/codes?code=101&position=A", staff_token)
+        check("one half-somersault is a dive, which is what a sheet calls it",
+              plain["dive"]["description"] == "Forward dive, straight", plain.get("dive"))
+        status, arm = call("GET", "/api/dives/codes?code=6243D", staff_token)
+        check("and an armstand takes its direction from the second digit",
+              arm["dive"]["description"] == "Armstand back 2 somersaults with 1½ twists, free",
+              arm.get("dive"))
+        status, nonsense = call("GET", "/api/dives/codes?code=701A", staff_token)
+        check("a code that is not a dive is refused rather than stored",
+              status == 400 and "1 to 6" in nonsense.get("error", ""), nonsense)
+        status, short_twist = call("GET", "/api/dives/codes?code=512", staff_token)
+        check("and a twisting dive without its twist digit is refused",
+              status == 400 and "four digits" in short_twist.get("error", ""), short_twist)
+
+        dive_event = codes["DV-3M-M"]["id"]
+        status, rules = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dive-rules",
+                             admin_token, {"dives_required": 6, "dive_groups_required": 5,
+                                           "judge_panel": "individual_7"})
+        check("an event says how many dives it takes and who judges them",
+              status == 200 and rules["rules"]["dives_required"] == 6
+              and rules["rules"]["judges"] == 7, rules.get("rules"))
+
+        status, diver = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AT", "full_name": "Nathan Dives"})
+        diver_id = [p for p in diver["roster"] if p["full_name"] == "Nathan Dives"][0]["id"]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{diver_id}", staff_token,
+             {"gender": "M", "date_of_birth": "2005-05-05", "nationality": "Singapore"})
+        status, no_entry = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                                biz_admin_token,
+                                {"participant_id": diver_id,
+                                 "dives": [{"dive_code": "105B", "degree": 2.4}]})
+        check("a sheet follows the entry rather than replacing it",
+              status == 400 and "not entered in" in no_entry.get("error", ""), no_entry)
+        call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+             {"participant_id": diver_id, "competition_event_id": dive_event})
+
+        sheet_dives = [{"dive_order": 1, "dive_code": "105B", "degree": 2.4},
+                       {"dive_order": 2, "dive_code": "205B", "degree": 2.6},
+                       {"dive_order": 3, "dive_code": "305C", "degree": 2.8},
+                       {"dive_order": 4, "dive_code": "405B", "degree": 2.8},
+                       {"dive_order": 5, "dive_code": "5152B", "degree": 3.0},
+                       {"dive_order": 6, "dive_code": "107B", "degree": 3.0}]
+        status, partial = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                               biz_admin_token,
+                               {"participant_id": diver_id, "dives": sheet_dives[:4]})
+        check("a half-filled sheet is kept, because a team fills it in over days",
+              status == 200 and partial["sheets"][0]["ready"] is False
+              and "6 dives are listed" in partial["sheets"][0]["problems"][0],
+              partial["sheets"][0]["problems"])
+        status, filed = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                             biz_admin_token, {"participant_id": diver_id, "dives": sheet_dives})
+        check("and a full sheet from five groups is ready",
+              filed["sheets"][0]["ready"] and filed["sheets"][0]["dd_total"] == 16.6,
+              filed["sheets"][0]["problems"])
+        check("every dive on it describes itself",
+              [d["description"] for d in filed["sheets"][0]["dives"]][:2]
+              == ["Forward 2½ somersaults, pike", "Back 2½ somersaults, pike"],
+              [d["description"] for d in filed["sheets"][0]["dives"]])
+
+        status, one_group = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                                 biz_admin_token,
+                                 {"participant_id": diver_id,
+                                  "dives": [dict(d, dive_code="105B") for d in sheet_dives]})
+        check("six dives out of one group is kept but not called ready",
+              one_group["sheets"][0]["ready"] is False
+              and "5 different groups" in one_group["sheets"][0]["problems"][0],
+              one_group["sheets"][0]["problems"])
+        status, silly = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                             biz_admin_token,
+                             {"participant_id": diver_id,
+                              "dives": [dict(sheet_dives[0], degree=24)]})
+        check("a degree of difficulty typed as 24 instead of 2.4 is refused",
+              status == 400 and "check it against the table" in silly.get("error", ""), silly)
+        status, no_position = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                                   biz_admin_token,
+                                   {"participant_id": diver_id,
+                                    "dives": [{"dive_code": "105", "degree": 2.4}]})
+        check("and a dive with no position is refused, because 105 is three dives",
+              status == 400 and "needs a position" in no_position.get("error", ""), no_position)
+
+        call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives", biz_admin_token,
+             {"participant_id": diver_id, "dives": sheet_dives})
+        status, mine = call("GET", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                            biz_admin_token)
+        first_dive = mine["sheets"][0]["dives"][0]["id"]
+        status, awarded = call("POST", f"/api/dives/{first_dive}/award", staff_token,
+                               {"awards": [8.5, 8.0, 7.5, 8.0, 9.0, 8.5, 7.0]})
+        check("seven judges lose two marks at each end and three are multiplied by the DD",
+              status == 200 and awarded["dive"]["score"] == 58.8
+              and awarded["working"]["kept"] == [8.0, 8.0, 8.5]
+              and awarded["working"]["struck"] == [7.0, 7.5, 8.5, 9.0],
+              awarded.get("working"))
+        check("and the working is shown, so a diver can see how it was arrived at",
+              awarded["working"]["working"] == "8 + 8 + 8.5 = 24.5 × 2.4 = 58.8",
+              awarded["working"]["working"])
+        status, wrong_count = call("POST", f"/api/dives/{first_dive}/award", staff_token,
+                                   {"awards": [8.0, 8.0, 8.0]})
+        check("three marks from a seven-judge panel is refused",
+              status == 400 and "7 marks" in wrong_count.get("error", ""), wrong_count)
+        status, third = call("POST", f"/api/dives/{first_dive}/award", staff_token,
+                             {"awards": [8.3, 8.0, 7.5, 8.0, 9.0, 8.5, 7.0]})
+        check("and a mark that is not a half point cannot have been given",
+              status == 400 and "half points" in third.get("error", ""), third)
+
+        status, rewrite = call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                               biz_admin_token,
+                               {"participant_id": diver_id,
+                                "dives": [dict(sheet_dives[0], dive_code="109C")] + sheet_dives[1:]})
+        check("a sheet cannot be rewritten behind a dive that has been dived",
+              status == 400 and "already been dived" in rewrite.get("error", ""), rewrite)
+
+        status, failed = call("POST", f"/api/dives/{mine['sheets'][0]['dives'][1]['id']}/award",
+                              staff_token, {"status": "failed"})
+        check("a failed dive scores nothing and the diver does not get it back",
+              failed["dive"]["score"] == 0 and failed["dive"]["status"] == "failed",
+              failed.get("dive"))
+        status, running = call("GET", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                               staff_token)
+        check("the sheet carries the running total and the place it puts the diver in",
+              running["sheets"][0]["total"] == 58.8 and running["sheets"][0]["place"] == 1
+              and running["sheets"][0]["dived"] == 2 and running["sheets"][0]["to_dive"] == 4,
+              running["sheets"][0])
+
+        # A second diver, so the placing is a placing rather than a formality.
+        status, rival = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AT", "full_name": "Owen Platform"})
+        rival_id = [p for p in rival["roster"] if p["full_name"] == "Owen Platform"][0]["id"]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{rival_id}", staff_token,
+             {"gender": "M", "date_of_birth": "2005-06-06", "nationality": "Singapore"})
+        call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+             {"participant_id": rival_id, "competition_event_id": dive_event})
+        call("PUT", f"/api/competitions/{comp_id}/events/{dive_event}/dives", biz_admin_token,
+             {"participant_id": rival_id, "dives": sheet_dives})
+        status, board = call("GET", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                             staff_token)
+        rival_first = [s for s in board["sheets"]
+                       if s["participant_id"] == rival_id][0]["dives"][0]["id"]
+        call("POST", f"/api/dives/{rival_first}/award", staff_token,
+             {"awards": [9.5, 9.5, 9.0, 9.5, 10.0, 9.5, 9.0]})
+        status, board = call("GET", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                             staff_token)
+        check("and the event is placed on the running total, the best of it first",
+              [(s["athlete_name"], s["place"]) for s in board["sheets"]]
+              == [("Owen Platform", 1), ("Nathan Dives", 2)],
+              [(s["athlete_name"], s["total"], s["place"]) for s in board["sheets"]])
+        status, events_with_rules = call("GET", f"/api/competitions/{comp_id}/events?discipline=diving",
+                                         staff_token)
+        with_rules = [e for e in events_with_rules["items"] if e["id"] == dive_event][0]
+        check("a diving event carries what its sheet has to look like",
+              with_rules["dive_rules"]["dives_required"] == 6
+              and with_rules["dive_rules"]["panel_label"] == "Seven judges",
+              with_rules.get("dive_rules"))
+        plain_board = [e for e in events_with_rules["items"]
+                       if e["code"] == "DV-10M-F"][0]["dive_rules"]
+        check("and an event nobody has configured falls back to the championship shape",
+              plain_board["dives_required"] == 5 and plain_board["groups_required"] == 5
+              and plain_board["board"] == "platform" and plain_board["from_defaults"],
+              plain_board)
+
+        call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+             {"participant_id": diver_id, "competition_event_id": codes["DV-3MS-M"]["id"]})
+        status, synchro_no_partner = call(
+            "PUT", f"/api/competitions/{comp_id}/events/{codes['DV-3MS-M']['id']}/dives",
+            biz_admin_token, {"participant_id": diver_id, "dives": sheet_dives[:1]})
+        check("a synchronised event will not take a sheet without the partner named",
+              status == 400 and "name the partner" in synchro_no_partner.get("error", ""),
+              synchro_no_partner)
+        status, synchro_rules = call(
+            "PUT", f"/api/competitions/{comp_id}/events/{codes['DV-3MS-M']['id']}/dive-rules",
+            admin_token, {"judge_panel": "synchro_11"})
+        check("a synchronised event is judged by eleven, five of whom watch the timing",
+              synchro_rules["rules"]["judges"] == 11 and synchro_rules["rules"]["synchronised"],
+              synchro_rules.get("rules"))
+        status, not_diving = call("PUT",
+                                  f"/api/competitions/{comp_id}/events/{codes['SW-50FR-M']['id']}/dive-rules",
+                                  admin_token, {"dives_required": 6})
+        check("and a swimming event has no dive sheet to describe",
+              status == 400 and "not a diving event" in not_diving.get("error", ""), not_diving)
+        status, _ = call("GET", f"/api/competitions/{comp_id}/events/{dive_event}/dives",
+                         customer_token)
+        check("somebody with no team here sees no sheets at all", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/dives?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        dive_csv = response.get_data(as_text=True)
+        check("and the sheets print, with the marks and what they came to",
+              "Forward 2½ somersaults, pike" in dive_csv and "58.80" in dive_csv
+              and "8.5 · 8 · 7.5 · 8 · 9 · 8.5 · 7" in dive_csv, dive_csv[:400])
+
         # --- doping control, the organising committee's half ------------------------------
         # "The Test Distribution Plan and criteria for athlete selection for
         # each sport will comply with the Doping Control protocol established
@@ -28530,13 +29697,29 @@ def run_selftest():
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
-        check("eight reports are offered",
-              status == 200 and {k["kind"] for k in kinds["items"]}
-              == {"athletes", "results", "financial", "accommodation", "withdrawals",
-                  "start_lists", "timetable", "doping"}
+        # Named rather than counted, so adding a report does not fail this and
+        # losing one still does.
+        offered = {k["kind"] for k in kinds["items"]}
+        check("every report the portal builds is offered, described and scoped",
+              status == 200 and offered >= {"athletes", "results", "financial", "accommodation",
+                                            "withdrawals", "start_lists", "timetable", "doping",
+                                            "dives"}
+              and all(k["label"] and k["about"] and k["scope"] in ("own", "all")
+                      for k in kinds["items"])
               and kinds["scope"] == "own", kinds)
         status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
         check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)
+        # Every kind on the list has to build, in every format. A report that is
+        # offered and then 500s is worse than one that was never offered.
+        built = []
+        for kind in sorted(offered):
+            for fmt in ("csv", "xlsx", "pdf"):
+                response = client.get(f"/api/competitions/{comp_id}/reports/{kind}?format={fmt}",
+                                      headers={"Authorization": f"Bearer {staff_token}"})
+                built.append((kind, fmt, response.status_code, len(response.data)))
+        check("and every one of them builds, in all three formats",
+              all(status_code == 200 and size > 120 for _, _, status_code, size in built),
+              [b for b in built if b[2] != 200 or b[3] <= 120])
 
         for fmt, signature, kind in (("csv", b"Team,NOC", "athletes"),
                                      ("xlsx", b"PK", "athletes"),

@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (813 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (842 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -487,6 +487,53 @@ medley relay and nothing about who swam which leg.
   blocks. The squad can be reordered up to the start, which is what teams
   actually do.
 
+### Diving
+
+Diving was on the programme and scored as if it were a swim: one number per
+diver, imported from the scoring system, and nothing about how that number came
+about. It is not one number.
+
+- **A dive code reads itself.** The numbering system fully determines what a
+  code means, so nobody types a description: `5253B` comes back as "Back
+  2½ somersaults with 1½ twists, pike", `101A` as "Forward dive, straight",
+  `6243D` as "Armstand back 2 somersaults with 1½ twists, free". A code that is
+  not a dive is refused with the reason — a twisting dive missing its twist
+  digit, a group that does not exist, a position letter that is not one of the
+  four.
+- **The degree of difficulty comes off the published World Aquatics table**,
+  which is long, revised, and deliberately not reproduced here. The team copies
+  it from their sheet; the portal checks it is a number in the range the table
+  spans, so 2.4 typed as 24 is caught, and otherwise leaves the value alone.
+- **The sheet is checked against the event**: how many dives it takes, from how
+  many different groups, and any cap on the degrees of difficulty added
+  together. Those are settings on the event, defaulting to the championship
+  shape — six dives from five groups for men on the springboard, five from five
+  for women — because age-group meets nearly always say something else.
+  A sheet that is still short is kept and reported as not ready, because a team
+  fills it in over days and should not lose what it has typed because the last
+  dive is still being argued about.
+- **A sheet follows the entry**, it does not replace it: the diver is entered in
+  the event first, and the list of dives comes later — often not until the
+  technical meeting.
+- **The arithmetic is done here, not on paper.** Seven judges lose their two
+  highest and two lowest marks, five judges lose one at each end, and the three
+  that remain are multiplied by the degree of difficulty. Synchronised diving
+  takes eleven: three judges on each diver's execution and five on the
+  synchronisation, the high and low of each set struck, and the five marks left
+  scaled by 0.6 before the multiply. A mark that is not a half point, or a
+  panel given the wrong number of marks, is refused rather than averaged.
+- **The working is kept beside every score** — `8 + 8 + 8.5 = 24.5 × 2.4 =
+  58.8` — so a diver who asks how a score was arrived at can be shown rather
+  than told a number.
+- **A failed dive scores nothing and the diver does not get it back**, and it
+  still counts towards how far through the sheet they are.
+- **A sheet cannot be rewritten behind a dive that has already been dived.** The
+  referee's marks are not the team's to overwrite.
+- **The event is placed on the running total**, highest first, and the whole
+  thing prints as a report: every dive, what it reads as, its degree of
+  difficulty, the marks and what they came to, with a second sheet showing
+  where the event stands.
+
 ### Water polo, and the other team sports
 
 The portal handled individual events well and had nothing at all for a
@@ -885,7 +932,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 813 checks: signup for both account types (and that signup
+database and runs 842 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -904,8 +951,8 @@ place. The meet-day half is covered too: seeding heats and lanes in all three
 styles, the foreign-swimmer cap on a final, filing a race card and the ranking
 that follows it, withdrawals and their fees, protests and their deposits, the
 judging obligation and the charge for missing it, the timetable and the
-deadlines that hang off it, relay squads and the legs they swim, and the
-certificates. It makes no network calls.
+deadlines that hang off it, relay squads and the legs they swim, dive sheets
+and the judges' panels that score them, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

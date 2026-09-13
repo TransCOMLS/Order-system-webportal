@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **28,767**. The dependency list
+The file started at **1,230 lines** and is now **29,950**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,35 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Read the dive sheet, and do the diving arithmetic — 842 checks
+Diving was on the programme and scored as if it were a swim: one number per
+diver, imported from the scoring system, with nothing about how that number
+came about.
+
+A dive code is pure structure, so the portal reads it rather than asking for a
+description: 5253B is a back 2½ somersaults with 1½ twists, pike. The degree
+of difficulty comes off the published World Aquatics table, which is long and
+revised and deliberately not reproduced here — the team copies it and the
+portal only checks it is in the range the table spans, so 2.4 typed as 24 is
+caught. The sheet is checked against the event: how many dives, from how many
+groups, any cap on the degrees added together, all settings with the
+championship shape as their default. A short sheet is kept and called not
+ready rather than refused, because a team fills it in over days.
+
+The arithmetic is the part that gets done wrong on paper between rounds, so it
+is done here: seven judges lose two marks at each end, five lose one, the
+three left are multiplied by the degree of difficulty; synchronised takes
+eleven, three on each diver's execution and five on the timing, struck the
+same way and scaled by 0.6. The working is kept beside every score, so a diver
+who asks how a score was arrived at can be shown rather than told a number. A
+failed dive scores nothing and is not given back, and a sheet cannot be
+rewritten behind a dive already dived.
+
+Also: a dive sheet now follows the entry rather than replacing it; the report
+list stopped being counted in the tests and is now named, so adding a report
+does not fail the suite and losing one still does; and every report kind is
+proved to build in all three formats.
 
 ### Say who swims which leg — 813 checks
 A relay entry was one row per swimmer and nothing about the order, so the
