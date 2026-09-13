@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **26,554**. The dependency list
+The file started at **1,230 lines** and is now **27,195**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,20 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Read the programme out of the regulation — 759 checks
+The last outstanding item from the original list, and the one that saves the
+most typing: every regulation prints its programme as a table, in one of two
+shapes, and both were being retyped event by event. Paste the table in — or
+upload the page and let the OCR hook read it — and it comes back as a
+programme to look over before any of it is applied. It reads the event however
+the document orders it, keeps each age band's wording while pulling the ages
+and birth years out beside it, knows that "Open (prior to 2007)" is one bound
+rather than a range, reads "Total age not exceeding 61 years" as a combined-age
+relay, and counts a mixed relay once per band. Rows it could not read are shown
+rather than dropped. Checked against the documents themselves: the Asian Age
+Group's table reads back as 118 events across three bands and the Thailand Age
+Group's as 83 across five, both matching what was reconstructed by hand.
 
 ### Run a water polo tournament — 741 checks
 The portal did individual events well and had nothing at all for a tournament,

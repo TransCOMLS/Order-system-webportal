@@ -342,6 +342,50 @@ timetable just does not say when, and says so plainly rather than pretending
 otherwise. The whole meet prints as a programme — sessions down the page with
 their warm-up and start times, events inside them — in CSV, Excel or PDF.
 
+### Reading the programme out of the regulation
+
+Every regulation prints its programme as a table, and there are two shapes. The
+ticked matrix — events down the side, age groups across the top with a
+boys/girls pair under each band:
+
+```
+EVENTS        || 17 - 18 || 15-16 || 13-14
+              || B || G  || B || G || B || G
+50 m Free     || * || *  || * || * || * || *
+800 m Free    || * || *  || * || * ||   ||
+```
+
+And the numbered list, which is the same information with the event numbers
+already assigned:
+
+```
+Event No. || Event           || Group          || Gender
+          ||                 || 3 || 2 || 1    ||
+102       || 400M FREESTYLE  ||   ||   || ✔    || BOYS
+```
+
+Both were being retyped event by event, which for the 12th Asian Age Group's
+118 events is an afternoon and several mistakes. **Paste the table in** — or
+upload the page and let `PORTAL_OCR_CMD` read it, the same hook the passports
+use — and it comes back as a programme to look over before any of it is
+applied.
+
+It reads the event however the document orders it ("50 m Free", "Freestyle
+50 m", "400M FREESTYLE", "4 × 100 m Medley Relay (Mixed)"), keeps each age
+band's wording exactly as printed while pulling the ages and birth years out
+beside it, understands that "Open (prior to 2007)" is one bound and not a range
+that would exclude everybody, reads "Total age not exceeding 61 years" as a
+combined-age relay, and counts a mixed relay once per band rather than once
+under each gender column it happens to be ticked in. Rows it could not read are
+shown rather than dropped, because a footnote that looks like an event is
+exactly the thing worth checking. Where a table has no boys/girls split it says
+so instead of quietly producing a programme of open events.
+
+Verified against the regulations themselves: the Asian Age Group's table reads
+back as **118 events across three bands**, and the Thailand Age Group's as
+**83 across five**, both matching the programmes reconstructed by hand from the
+same documents.
+
 ### Start lists
 
 Between entries closing and the first race sits the one job the portal could
@@ -751,7 +795,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 741 checks: signup for both account types (and that signup
+database and runs 759 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

@@ -8354,6 +8354,435 @@ def charge_judge_shortfall(competition_id):
 
 # ---- the event programme ----------------------------------------------------
 
+# --------------------------------------------------------------------------
+# Reading the programme out of the regulation
+#
+# Every regulation prints its programme as a table, and there are two shapes.
+#
+# The ticked matrix — events down the side, age groups across the top, with a
+# boys/girls pair under each band:
+#
+#     EVENTS        || 17 - 18 || 15-16 || 13-14
+#                   || B || G  || B || G || B || G
+#     50 m Free     || * || *  || * || * || * || *
+#     800 m Free    || * || *  || * || * ||   ||
+#
+# And the numbered list, which is the same information with event numbers
+# already assigned:
+#
+#     Event No. || Event                  || Group          || Gender
+#               ||                        || 3 || 2 || 1    ||
+#     102       || 400M FREESTYLE         ||   ||   || ✔    || BOYS
+#
+# Both were being retyped into the portal by hand, event by event, which for
+# the Asian Age Group's 118 events is an afternoon and several mistakes. Paste
+# the table in — or upload the page and let PORTAL_OCR_CMD read it — and this
+# turns it into a programme to look over before it is applied.
+# --------------------------------------------------------------------------
+
+# What the regulations call each stroke, in the spellings they actually use.
+_STROKE_WORDS = [
+    ("IMRELAY", ("MEDLEY RELAY", "IM RELAY", "MED RELAY")),
+    ("MEDLEY", ("INDIVIDUAL MEDLEY", "IND MEDLEY", "MEDLEY", "IM")),
+    ("FREE", ("FREESTYLE", "FREE", "FR")),
+    ("BACK", ("BACKSTROKE", "BACK", "BK", "BA")),
+    ("BREAST", ("BREASTSTROKE", "BREAST", "BR")),
+    ("FLY", ("BUTTERFLY", "FLY", "FL")),
+]
+
+_TICKS = {"X", "*", "✔", "✓", "V", "YES", "Y", "●", "•", "O"}
+_NOT_RUN = {"", "-", "—", "NO", "N", "NO COMPETITION", "NIL", "N/A", "NA"}
+
+_GENDER_WORDS = {
+    "B": "M", "BOY": "M", "BOYS": "M", "M": "M", "MEN": "M", "MALE": "M", "MEN'S": "M",
+    "G": "F", "GIRL": "F", "GIRLS": "F", "F": "F", "W": "F", "WOMEN": "F", "FEMALE": "F",
+    "LADIES": "F", "WOMEN'S": "F",
+    "X": "X", "MIXED": "X", "MIX": "X", "OPEN": "X",
+}
+
+
+def split_table_row(line):
+    """Cells out of a row, however the document separated them.
+
+    Word tables come out with "||" between cells; a pasted spreadsheet uses
+    tabs; a PDF that has been through OCR usually leaves runs of spaces.
+    """
+    if "||" in line:
+        return [cell.strip() for cell in line.split("||")]
+    if "\t" in line:
+        return [cell.strip() for cell in line.split("\t")]
+    if "|" in line:
+        return [cell.strip() for cell in line.split("|")]
+    return [cell.strip() for cell in re.split(r"\s{2,}", line.strip())]
+
+
+def is_tick(cell):
+    return cell.strip().upper() in _TICKS
+
+
+def parse_event_name(text):
+    """"4 × 100 m Medley Relay (Mixed)" -> distance, stroke, relay count, mix.
+
+    Handles the orders the regulations actually print: "50 m Free",
+    "Freestyle 50 m", "400M FREESTYLE", "4 x 100M FREESTYLE RELAY MIXED".
+    Returns None when a row is not an event at all, which is how the header and
+    footnote rows get skipped.
+    """
+    if not text:
+        return None
+    raw = unicodedata.normalize("NFKD", str(text)).replace("×", "x").replace("×", "x")
+    upper = re.sub(r"\s+", " ", raw).strip().upper()
+    if not upper or len(upper) > 80:
+        return None
+
+    mix = None
+    if "MIXED" in upper:
+        mix = "2M2F"
+        upper = upper.replace("(MIXED)", " ").replace("MIXED", " ")
+
+    relay_count = 1
+    relay = re.search(r"\b(\d)\s*[xX]\s*(\d{2,4})\s*M?\b", upper)
+    if relay:
+        relay_count = int(relay.group(1))
+        distance = int(relay.group(2))
+        upper = upper[:relay.start()] + " " + upper[relay.end():]
+    else:
+        found = re.search(r"\b(\d{2,4})\s*M?\b", upper)
+        if not found:
+            return None
+        distance = int(found.group(1))
+        upper = upper[:found.start()] + " " + upper[found.end():]
+    if distance not in (25, 50, 100, 200, 400, 800, 1500, 3000, 5000, 10000):
+        return None
+
+    stroke = None
+    for code, words in _STROKE_WORDS:
+        for word in words:
+            if re.search(rf"\b{re.escape(word)}\b", upper):
+                stroke = code
+                break
+        if stroke:
+            break
+    if not stroke:
+        return None
+    if relay_count > 1 and stroke == "MEDLEY":
+        stroke = "IMRELAY"                    # a medley relay, not four medleys
+    if relay_count > 1 and "RELAY" not in upper and stroke not in ("FREE", "IMRELAY"):
+        pass                                   # "4 x 100 Back" is still a relay
+    return {"distance": distance, "stroke": stroke, "relay_count": relay_count,
+            "gender_mix": mix}
+
+
+def parse_age_band(text):
+    """"17 - 18", "Group 1 (2008 –2010)", "Open (prior to 2007)" -> a band.
+
+    The name is kept exactly as the regulation writes it, because that is what
+    a start list has to say; the ages and birth years are pulled out beside it
+    so entries can actually be checked.
+    """
+    if not text:
+        return None
+    raw = re.sub(r"\s+", " ", str(text)).replace("–", "-").replace("—", "-").strip()
+    if not raw or raw.upper() in ("EVENTS", "EVENT", "AGE GROUPS", "AGE GROUP", "GROUP", "GENDER"):
+        return None
+    years = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", raw)]
+    without_years = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", raw)
+    ages = [int(a) for a in re.findall(r"\b(\d{1,2})\b", without_years)]
+    band = {"name": raw, "age_min": None, "age_max": None,
+            "birth_year_from": None, "birth_year_to": None}
+    # "Open (prior to 2007)" is everyone born that year or earlier — one bound,
+    # not a range, and reading it as a range would exclude the whole group.
+    open_ended = re.search(r"\b(PRIOR TO|BEFORE|AND EARLIER|OR EARLIER|AND ABOVE|AND OLDER)\b",
+                           raw.upper())
+    if len(years) >= 2:
+        band["birth_year_from"], band["birth_year_to"] = min(years), max(years)
+    elif len(years) == 1:
+        if open_ended:
+            band["birth_year_to"] = years[0]
+        else:
+            band["birth_year_from"] = band["birth_year_to"] = years[0]
+    if len(ages) >= 2 and all(5 <= a <= 99 for a in ages[:2]):
+        band["age_min"], band["age_max"] = min(ages[:2]), max(ages[:2])
+    elif len(ages) == 1 and 5 <= ages[0] <= 99 and not years:
+        band["age_min"] = band["age_max"] = ages[0]
+    return band
+
+
+def parse_programme_table(text, discipline="swimming"):
+    """Read a regulation's programme table into events to look over.
+
+    Returns the age-group bands it found, the events it read, and the rows it
+    could not make sense of — which are shown rather than dropped, because a
+    footnote that looks like an event is exactly the thing worth checking.
+    """
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    rows = [split_table_row(line) for line in lines]
+    rows = [row for row in rows if row and any(cell for cell in row)]
+    if not rows:
+        return {"bands": [], "events": [], "skipped": [], "shape": None}
+
+    numbered = any(re.match(r"^\s*EVENT\s*(NO|NUMBER)", (row[0] or "").upper()) for row in rows)
+    return (_parse_numbered_programme(rows, discipline) if numbered
+            else _parse_matrix_programme(rows, discipline))
+
+
+def _header_bands(rows):
+    """The age-group columns, and which column each gender sits in.
+
+    A band header spans its genders, so the two rows have to be read together:
+    "17 - 18" over "B || G" means column 1 is boys 17-18 and column 2 is girls.
+    """
+    for index, row in enumerate(rows[:6]):
+        first = (row[0] or "").upper()
+        if not (first.startswith("EVENT") or first in ("", "EVENTS")):
+            continue
+        labels = [cell for cell in row[1:]]
+        if not any(labels):
+            continue
+        below = rows[index + 1] if index + 1 < len(rows) else []
+        looks_like_a_header = bool(below) and not (below[0] or "").strip()
+        genders = ([_GENDER_WORDS.get(re.sub(r"[^A-Z']", "", (cell or "").upper()))
+                    for cell in below[1:]] if looks_like_a_header else [])
+        if genders and all(g == "X" for g in genders if g):
+            genders = []                       # every cell was a tick, not a gender
+        bands = [parse_age_band(label) for label in labels]
+        bands = [b for b in bands if b]
+        if not bands:
+            continue
+        if genders and any(genders) and len(genders) >= len(bands):
+            per_band = max(1, len(genders) // max(1, len(bands)))
+            columns = []
+            for position, gender in enumerate(genders):
+                band = bands[min(position // per_band, len(bands) - 1)]
+                columns.append({"band": band, "gender": gender or "X"})
+            return bands, columns, index + 2
+        return bands, [{"band": band, "gender": None} for band in bands], index + 1
+    return [], [], 0
+
+
+def _parse_matrix_programme(rows, discipline):
+    bands, columns, start = _header_bands(rows)
+    events, skipped = [], []
+    for row in rows[start:]:
+        event = parse_event_name(row[0])
+        if not event:
+            if row[0] and len(row[0]) < 80:
+                skipped.append(row[0])
+            continue
+        cells = row[1:]
+        combined = re.search(r"TOTAL AGE[^0-9]*(\d{2,3})", " ".join(cells).upper())
+        ticked = [index for index, cell in enumerate(cells) if is_tick(cell)]
+        if not ticked and not combined:
+            # A row of its own with no ticks — some tables simply list the
+            # events and mean all of them.
+            ticked = list(range(len(columns))) if not cells or all(
+                (c or "").strip().upper() in _NOT_RUN for c in cells) else []
+        seen = set()
+        for index in (ticked or ([0] if combined else [])):
+            column = columns[index] if index < len(columns) else {"band": None, "gender": None}
+            gender = column["gender"] or ("X" if event["gender_mix"] else None)
+            band_name = (column["band"] or {}).get("name")
+            # A mixed event is one event per band, not one under each of the
+            # boys and girls columns it happens to be ticked in.
+            if event["gender_mix"]:
+                gender = "X"
+                if band_name in seen:
+                    continue
+                seen.add(band_name)
+            entry = dict(event, discipline=discipline, age_group=band_name,
+                         gender=gender or "X")
+            if combined:
+                entry["combined_age_max"] = int(combined.group(1))
+                entry["gender"] = "X"
+                entry["relay_mode"] = "combined_age"
+            events.append(entry)
+    return {"bands": bands, "events": events, "skipped": skipped, "shape": "matrix"}
+
+
+def _parse_numbered_programme(rows, discipline):
+    """"101 || 4 x 100M FREESTYLE RELAY MIXED || ✔ || MIXED" and its friends.
+
+    The group columns sit between the event and the gender, so the ticked one
+    names the age group and the last cell names the gender.
+    """
+    bands, events, skipped = [], [], []
+    group_labels = []
+    for row in rows:
+        if re.match(r"^\s*EVENT\s*(NO|NUMBER)", (row[0] or "").upper()):
+            continue
+        if not (row[0] or "").strip().isdigit():
+            labels = [cell for cell in row[1:] if cell and cell.upper() != "GENDER"]
+            if labels and all(len(cell) <= 24 for cell in labels):
+                group_labels = labels
+            elif row[0]:
+                skipped.append(row[0])
+            continue
+        event_no = int(row[0])
+        event = parse_event_name(row[1] if len(row) > 1 else "")
+        if not event:
+            skipped.append(" ".join(row[:2]))
+            continue
+        middle = row[2:-1] if len(row) > 3 else []
+        gender = _GENDER_WORDS.get(re.sub(r"[^A-Z']", "", (row[-1] or "").upper()), None)
+        band = None
+        for index, cell in enumerate(middle):
+            if is_tick(cell):
+                band = (group_labels[index] if index < len(group_labels)
+                        else f"Group {index + 1}")
+                break
+        if band and band not in [b["name"] for b in bands]:
+            parsed = parse_age_band(band) or {"name": band, "age_min": None, "age_max": None,
+                                              "birth_year_from": None, "birth_year_to": None}
+            parsed["name"] = band
+            bands.append(parsed)
+        events.append(dict(event, discipline=discipline, event_no=event_no,
+                           age_group=band, gender=gender or ("X" if event["gender_mix"] else "X")))
+    return {"bands": bands, "events": events, "skipped": skipped, "shape": "numbered"}
+
+
+@app.post("/api/competitions/<int:competition_id>/programme/read")
+@require_auth
+@require_role(*STAFF_ROLES)
+def read_programme(competition_id):
+    """Read a programme table out of the regulation, to look over before applying.
+
+    Send it as {"text": "..."} pasted from the document, or upload the page as
+    a file — a PDF with a text layer is read directly, and a photograph goes
+    through whatever PORTAL_OCR_CMD names, the same hook the passports use.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    discipline = request.args.get("discipline") or (request.form.get("discipline") if request.form
+                                                    else None) or "swimming"
+    text = None
+    upload = request.files.get("file") if request.files else None
+    if upload and upload.filename:
+        blob = upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(blob) > MAX_UPLOAD_BYTES:
+            raise ApiError(f"That file is bigger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+        text = pdf_text(blob) if blob[:4] == b"%PDF" else None
+        if not text:
+            text = run_external_ocr(blob) or None
+        if not text:
+            raise ApiError("Nothing readable came out of that file. Paste the table in as text, or "
+                           "set PORTAL_OCR_CMD so photographed pages can be read.")
+    else:
+        text = (body() or {}).get("text")
+    if not text or not str(text).strip():
+        raise ApiError("Paste the programme table, or upload the page it is on")
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+
+    read = parse_programme_table(text, discipline)
+    # Plenty of tables run one column per age group with no boys/girls split,
+    # because the document assumes it. Say so rather than quietly producing a
+    # programme of open events.
+    read["notes"] = []
+    plain = [e for e in read["events"] if not e.get("gender_mix")]
+    if plain and all(e["gender"] == "X" for e in plain):
+        read["notes"].append(
+            "No boys/girls column was found, so every event came back open. If the meet runs them "
+            "separately, tick the genders in the programme grid after applying.")
+    if read["skipped"]:
+        read["notes"].append(f"{len(read['skipped'])} row(s) were not read as events — they are "
+                             "listed so you can check none of them should have been.")
+    for event in read["events"]:
+        event["code"] = event_code(discipline, event["distance"], event["stroke"],
+                                  event["relay_count"], event["gender"])
+        event["name"] = describe_event(event["distance"], event["stroke"], event["relay_count"],
+                                       event["gender"], gender_mix=event.get("gender_mix"))
+    return jsonify(dict(read, discipline=discipline,
+                        discipline_label=DISCIPLINES[discipline]["label"],
+                        count=len(read["events"]),
+                        bands_found=len(read["bands"])))
+
+
+@app.post("/api/competitions/<int:competition_id>/programme/apply")
+@require_auth
+@require_role(*STAFF_ROLES)
+def apply_read_programme(competition_id):
+    """Put the events that were read onto the programme.
+
+    Nothing is applied until somebody has looked at it, which is why reading
+    and applying are two calls.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    discipline = data.get("discipline") or "swimming"
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+    events = data.get("events") or []
+    if not events:
+        raise ApiError("Nothing to apply")
+
+    # Age groups first, so events can point at them.
+    made_bands = 0
+    for band in (data.get("bands") or []):
+        name = clean_text(band.get("name"), max_length=40)
+        if not name:
+            continue
+        existing = conn.execute(
+            "SELECT id FROM competition_age_groups WHERE competition_id = ? AND discipline = ? AND name = ?",
+            (competition_id, discipline, name)).fetchone()
+        if existing:
+            continue
+        conn.execute(
+            """INSERT INTO competition_age_groups (competition_id, discipline, code, name, age_min,
+                   age_max, birth_year_from, birth_year_to, gender)
+               VALUES (?,?,?,?,?,?,?,?,'X')""",
+            (competition_id, discipline, normalise_key(name)[:12].upper() or name[:12], name,
+             band.get("age_min"), band.get("age_max"),
+             band.get("birth_year_from"), band.get("birth_year_to")))
+        made_bands += 1
+
+    bands = {row["name"]: row["id"] for row in conn.execute(
+        "SELECT id, name FROM competition_age_groups WHERE competition_id = ? AND discipline = ?",
+        (competition_id, discipline))}
+    order = conn.execute(
+        "SELECT IFNULL(MAX(sort_order), 0) AS n FROM competition_events WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    added, already = 0, 0
+    for event in events:
+        gender = (event.get("gender") or "X").upper()[:1]
+        if gender not in ("M", "F", "X"):
+            gender = "X"
+        distance = int(event.get("distance") or 0)
+        stroke = (event.get("stroke") or "").upper()
+        if not distance or stroke not in STROKES:
+            continue
+        relay_count = int(event.get("relay_count") or 1)
+        age_group = clean_text(event.get("age_group"), max_length=40) or None
+        code = event_code(discipline, distance, stroke, relay_count, gender)
+        exists = conn.execute(
+            """SELECT id FROM competition_events WHERE competition_id = ? AND code = ?
+               AND IFNULL(age_group, '') = IFNULL(?, '')""",
+            (competition_id, code, age_group)).fetchone()
+        if exists:
+            already += 1
+            continue
+        order += 1
+        conn.execute(
+            """INSERT INTO competition_events (competition_id, discipline, code, name, gender,
+                   distance, stroke, relay_count, course, age_group, age_group_id, event_no,
+                   gender_mix, relay_mode, combined_age_max, sort_order)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, discipline, code,
+             describe_event(distance, stroke, relay_count, gender,
+                            gender_mix=event.get("gender_mix")),
+             gender, distance, stroke, relay_count, competition["course"], age_group,
+             bands.get(age_group), event.get("event_no"), event.get("gender_mix"),
+             event.get("relay_mode"), event.get("combined_age_max"), order))
+        added += 1
+    audit(conn, "programme.read_apply", "competition", competition_id,
+          f"{added} event(s), {made_bands} age group(s)")
+    conn.commit()
+    return jsonify({"events_added": added, "already_there": already,
+                    "age_groups_added": made_bands})
+
+
+
+
 def competition_event_to_json(row, entry_count=0):
     data = dict(row)
     data["gender_label"] = GENDER_LABELS.get(row["gender"], row["gender"])
@@ -19080,6 +19509,29 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Read it out of the regulation</h2>
+          <span class="muted">Instead of typing 118 events</span></div>
+        <p class="muted" style="margin-top:-6px;">Every regulation prints its programme as a table —
+          either events down the side with a tick under each age group and gender, or a numbered list
+          with the event numbers already assigned. Paste the table in, or upload the page it is on,
+          and the events come back to look over before any of them are applied.</p>
+        <div class="toolbar">
+          <select id="rp-discipline"></select>
+          <input type="file" id="rp-file" accept="application/pdf,image/jpeg,image/png,image/webp" />
+          <button class="small" id="rp-read-file-btn">Read the page</button>
+        </div>
+        <textarea id="rp-text" rows="5"
+          placeholder="EVENTS        || 17 - 18 || 15-16&#10;              || B || G  || B || G&#10;50 m Free     || * || *  || * || *"></textarea>
+        <div class="actions">
+          <button class="small" id="rp-read-btn">Read the table</button>
+          <button class="small primary" id="rp-apply-btn" style="display:none;">Apply what was read</button>
+        </div>
+        <div id="rp-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="rp-preview"></div>
+        <div id="rp-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card section-title">
         <div class="card-head"><h2>Judges each team owes</h2>
           <button class="small" id="judges-check-btn">Check who is short</button></div>
         <p class="muted" style="margin-top:-6px;">"Each team must send a minimum of one and a maximum of
@@ -20273,6 +20725,42 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("tt-error", e.message); }
     }
 
+    /* ---------- reading the programme out of the regulation ---------- */
+    let readProgramme = null;
+
+    function renderReadProgramme() {
+      show("rp-apply-btn", !!(readProgramme && readProgramme.events.length));
+      if (!readProgramme) { $("rp-preview").innerHTML = ""; $("rp-note").textContent = ""; return; }
+      const r = readProgramme;
+      $("rp-note").innerHTML = [
+        `Read as ${r.shape === "numbered" ? "a numbered event list" : "a ticked matrix"}:
+         <strong>${r.count}</strong> event(s) across <strong>${r.bands_found}</strong> age group(s).`,
+        ...(r.notes || []).map(esc),
+      ].join(" ");
+      const bands = r.bands.map((b) => `<tr><td>${esc(b.name)}</td>
+          <td class="muted">${b.age_min ? `${b.age_min}–${b.age_max}` : ""}</td>
+          <td class="muted">${b.birth_year_from || b.birth_year_to
+            ? `${b.birth_year_from || "…"}–${b.birth_year_to || "…"}` : ""}</td></tr>`).join("");
+      const events = r.events.slice(0, 200).map((e) => `<tr>
+          <td class="muted">${e.event_no || ""}</td>
+          <td>${esc(e.name)}</td>
+          <td class="muted">${esc(e.age_group || "—")}</td>
+          <td class="muted">${esc(e.code)}</td>
+          <td class="muted">${e.combined_age_max
+            ? `combined age ≤ ${e.combined_age_max}` : ""}</td></tr>`).join("");
+      $("rp-preview").innerHTML =
+        (r.bands.length ? `<h3 style="margin:14px 0 4px;">Age groups</h3>
+          <table class="data"><thead><tr><th>Band</th><th>Ages</th><th>Born</th></tr></thead>
+          <tbody>${bands}</tbody></table>` : "")
+        + (r.events.length ? `<h3 style="margin:14px 0 4px;">Events</h3>
+          <table class="data"><thead><tr><th style="width:50px;">No.</th><th>Event</th>
+            <th>Age group</th><th>Code</th><th></th></tr></thead><tbody>${events}</tbody></table>
+          ${r.events.length > 200 ? `<p class="muted">…and ${r.events.length - 200} more.</p>` : ""}`
+          : `<p class="muted">Nothing in that looked like an event table.</p>`)
+        + (r.skipped.length ? `<h3 style="margin:14px 0 4px;">Not read as events</h3>
+          <p class="muted">${r.skipped.slice(0, 12).map(esc).join(" · ")}</p>` : "");
+    }
+
     /* ---------- start lists ---------- */
     function fillSeedingSettings() {
       const sd = competition.seeding || {};
@@ -20570,6 +21058,44 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                 { method: "POST", body: form });
       $("cert-art").value = "";
       await loadCertificates();
+    }));
+
+    $("rp-read-btn").addEventListener("click", () => guard("rp-error", async () => {
+      readProgramme = await api(
+        `/api/competitions/${competitionId}/programme/read?discipline=${$("rp-discipline").value}`,
+        { method: "POST", body: JSON.stringify({ text: $("rp-text").value }) });
+      renderReadProgramme();
+    }));
+
+    $("rp-read-file-btn").addEventListener("click", () => guard("rp-error", async () => {
+      const file = $("rp-file").files[0];
+      if (!file) { showError("rp-error", "Pick the page first."); return; }
+      const form = new FormData();
+      form.append("file", file);
+      form.append("discipline", $("rp-discipline").value);
+      readProgramme = await api(
+        `/api/competitions/${competitionId}/programme/read?discipline=${$("rp-discipline").value}`,
+        { method: "POST", body: form });
+      renderReadProgramme();
+    }));
+
+    $("rp-apply-btn").addEventListener("click", () => guard("rp-error", async () => {
+      if (!readProgramme) return;
+      if (!confirm(`Add ${readProgramme.events.length} event(s) and `
+        + `${readProgramme.bands.length} age group(s)? Anything already on the programme is left `
+        + `alone.`)) return;
+      const result = await api(`/api/competitions/${competitionId}/programme/apply`,
+        { method: "POST", body: JSON.stringify({
+            discipline: readProgramme.discipline, events: readProgramme.events,
+            bands: readProgramme.bands }) });
+      readProgramme = null;
+      renderReadProgramme();
+      $("rp-text").value = "";
+      await Promise.all([loadEvents(), loadAgeGroups()]);
+      await loadMatrix();
+      showError("rp-error", `${result.events_added} event(s) and ${result.age_groups_added} age `
+        + `group(s) added`
+        + (result.already_there ? `; ${result.already_there} were already on the programme.` : "."));
     }));
 
     $("judges-check-btn").addEventListener("click", () => guard("judges-error", loadJudges));
@@ -20877,6 +21403,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
       $("ag-discipline").innerHTML = disciplineOptions;
       $("to-discipline").innerHTML = disciplineOptions;
+      $("rp-discipline").innerHTML = disciplineOptions;
+      $("rp-discipline").value = defaultDiscipline();
       $("to-discipline").value = "water_polo";
       $("matrix-discipline").innerHTML = disciplineOptions;
       try {
@@ -25364,6 +25892,119 @@ def run_selftest():
         check("a lane that isn't on the start list is reported, not silently dropped",
               nonsense["problems"] and "not on this start list" in nonsense["problems"][0],
               nonsense.get("problems"))
+
+        # --- reading the programme out of the regulation ---------------------------------
+        # Both shapes the real documents use, in the wording they use.
+        check("an event name is read however the regulation orders it",
+              parse_event_name("50 m Free")["stroke"] == "FREE"
+              and parse_event_name("Freestyle 50 m")["distance"] == 50
+              and parse_event_name("400M FREESTYLE")["distance"] == 400
+              and parse_event_name("Backstroke 200 m")["stroke"] == "BACK"
+              and parse_event_name("200 m Individual Medley")["stroke"] == "MEDLEY",
+              parse_event_name("Freestyle 50 m"))
+        check("a relay is read as a relay, with its count and its mix",
+              parse_event_name("4 x 100M FREESTYLE RELAY MIXED")
+              == {"distance": 100, "stroke": "FREE", "relay_count": 4, "gender_mix": "2M2F"}
+              and parse_event_name("4 × 100 m Medley Relay (Mixed)")["stroke"] == "IMRELAY",
+              parse_event_name("4 x 100M FREESTYLE RELAY MIXED"))
+        check("and a row that is not an event is not turned into one",
+              parse_event_name("Certificate of participation") is None
+              and parse_event_name("Group 1 (2008-2010)") is None
+              and parse_event_name("") is None)
+        check("an age band keeps the regulation's own wording and its numbers",
+              parse_age_band("17 - 18")["age_min"] == 17
+              and parse_age_band("Group 1 (2008 -2010)")["birth_year_from"] == 2008
+              and parse_age_band("Group 1 (2008 -2010)")["name"] == "Group 1 (2008 -2010)",
+              parse_age_band("Group 1 (2008 -2010)"))
+        check("\"Open (prior to 2007)\" is one bound, not a range that would exclude everybody",
+              parse_age_band("Open (prior to 2007)")["birth_year_to"] == 2007
+              and parse_age_band("Open (prior to 2007)")["birth_year_from"] is None,
+              parse_age_band("Open (prior to 2007)"))
+
+        # The Asian Age Group's own table, with its boys/girls columns.
+        aagc_table = "\n".join([
+            "EVENTS || 17 - 18 || 15-16 || 13-14",
+            " || B || G || B || G || B || G",
+            "50 m Free || * || * || * || * || * || *",
+            "800 m Free || * || * || * || * ||  || ",
+            "4 × 100 m Free Relay || * || * || * || * || * || *",
+            "4 × 100 m Medley Relay (Mixed) || * || * || * || * || * || *",
+        ])
+        status, read = call("POST", f"/api/competitions/{comp_id}/programme/read", admin_token,
+                            {"text": aagc_table})
+        check("a ticked matrix is read into events, bands and genders",
+              status == 200 and read["shape"] == "matrix"
+              and [b["name"] for b in read["bands"]] == ["17 - 18", "15-16", "13-14"],
+              [b["name"] for b in read["bands"]])
+        check("an unticked cell is an event that does not run",
+              len([e for e in read["events"] if e["distance"] == 800]) == 4,
+              [(e["age_group"], e["gender"]) for e in read["events"] if e["distance"] == 800])
+        check("and a mixed relay is one event per band, not one under each gender column",
+              len([e for e in read["events"] if e["gender_mix"]]) == 3
+              and all(e["gender"] == "X" for e in read["events"] if e["gender_mix"]),
+              [(e["age_group"], e["gender"]) for e in read["events"] if e["gender_mix"]])
+        check("every event comes back already named and coded the way the portal writes them",
+              all(e["name"] and e["code"] for e in read["events"]),
+              [(e["code"], e["name"]) for e in read["events"][:2]])
+
+        # The SEA Games shape: numbers already assigned, groups ticked between.
+        sea_table = "\n".join([
+            "Event No. || Event || Group",
+            " ||  || 3 || 2 || 1 || Gender",
+            "101 || 4 x 100M FREESTYLE RELAY MIXED || ✔ ||  ||  || MIXED",
+            "102 || 400M FREESTYLE ||  ||  || ✔ || BOYS",
+            "103 || 400M FREESTYLE ||  ||  || ✔ || GIRLS",
+        ])
+        status, numbered = call("POST", f"/api/competitions/{comp_id}/programme/read", admin_token,
+                                {"text": sea_table})
+        check("a numbered list keeps the event numbers the regulation printed",
+              numbered["shape"] == "numbered"
+              and [e["event_no"] for e in numbered["events"]] == [101, 102, 103],
+              [e["event_no"] for e in numbered["events"]])
+        check("with the gender off the last column and the age group off the ticked one",
+              [e["gender"] for e in numbered["events"]] == ["X", "M", "F"],
+              [(e["event_no"], e["gender"], e["age_group"]) for e in numbered["events"]])
+
+        # A table with no gender split says so rather than quietly producing
+        # a programme of open events.
+        status, plain = call("POST", f"/api/competitions/{comp_id}/programme/read", admin_token,
+                             {"text": "Events || Open || Group 1\nFreestyle 50 m || X || X\n"
+                                      "Mixed relay freestyle 4x100 m || Total age not exceeding 61 years"})
+        check("a combined-age relay is read with its limit",
+              any(e.get("combined_age_max") == 61 for e in plain["events"]),
+              [(e["distance"], e.get("combined_age_max")) for e in plain["events"]])
+        check("and a table with no boys/girls column says so instead of guessing",
+              any("boys/girls" in note for note in plain["notes"]), plain["notes"])
+
+        status, empty = call("POST", f"/api/competitions/{comp_id}/programme/read", admin_token,
+                             {"text": ""})
+        check("nothing pasted in is refused rather than read as an empty programme",
+              status == 400, empty)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/programme/read", biz_admin_token,
+                         {"text": aagc_table})
+        check("and a team does not build the programme", status == 403, status)
+
+        # Applying it is a second call, because nothing goes on until somebody looks.
+        status, fresh = call("POST", "/api/competitions", admin_token,
+                             {"name": "Read-in Championships 2027", "start_date": "2027-05-01",
+                              "end_date": "2027-05-04"})
+        status, applied = call("POST", f"/api/competitions/{fresh['id']}/programme/apply",
+                               admin_token, {"discipline": "swimming",
+                                             "events": read["events"], "bands": read["bands"]})
+        check("applying it puts the age groups and the events on in one go",
+              status == 200 and applied["events_added"] == len(read["events"])
+              and applied["age_groups_added"] == 3, applied)
+        status, again = call("POST", f"/api/competitions/{fresh['id']}/programme/apply",
+                             admin_token, {"discipline": "swimming",
+                                           "events": read["events"], "bands": read["bands"]})
+        check("and doing it twice adds nothing and duplicates nothing",
+              again["events_added"] == 0 and again["age_groups_added"] == 0
+              and again["already_there"] == len(read["events"]), again)
+        status, on_file = call("GET", f"/api/competitions/{fresh['id']}/events", admin_token)
+        check("the events land as real programme rows, banded and coded",
+              len(on_file["items"]) == len(read["events"])
+              and all(e["age_group"] for e in on_file["items"]),
+              [(e["code"], e["age_group"]) for e in on_file["items"][:3]])
 
         # --- judges each team owes -------------------------------------------------------
         # "Each team must send a minimum of one and a maximum of two judges to
