@@ -308,6 +308,38 @@ background, embedded exactly as supplied rather than re-encoded; with no design
 the certificate still prints, plainly, inside a ruled border. Signature lines
 are whatever is typed into them.
 
+### Doping control
+
+Every one of these regulations has the same paragraph: *"Urine and blood
+samples will be collected during the Championships for the purpose of doping
+controls […] The operations will be supervised and coordinated by Doping
+Control Agency of Thailand (DCAT)"*, and the SEA Games handbook adds that *"the
+Test Distribution Plan and criteria for athlete selection for each sport will
+comply with the Doping Control protocol established by SEAGF and WADA."*
+
+**The testing belongs to the anti-doping organisation, and so does every sample
+and every result — none of that is kept here and none of it should be.** What
+the organising committee owns is the logistics, and that was being kept on a
+clipboard:
+
+- **The plan**: the anti-doping organisation, where the station is, how many
+  tests are planned, and the selection criteria — how many top finishers per
+  event and how many drawn at random.
+- **Selection against those criteria**, off the result: the top finishers come
+  straight from the placings, the random ones are drawn from everybody else who
+  actually swam, and somebody already selected from that event is not selected
+  twice. The draw takes a seed and is reproducible from it, because an
+  unrecorded draw cannot be shown to have been a draw. An athlete can also be
+  named outright with the reason on the record.
+- **Notification and chaperone**: who told them and when, who chaperoned them,
+  when they arrived, and which team official came with them — the team is
+  notified automatically, because a team official has to accompany the athlete.
+- **Where it stops**: "handed over to the testing authority", with the kit
+  reference and nothing more.
+
+Staff only, all of it, including the report — a team cannot read the log or
+pull it.
+
 ### Meetings
 
 "Team Managers meeting will be held at 2:00 P.M. (Local Time), 2nd April 2026.
@@ -829,7 +861,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 782 checks: signup for both account types (and that signup
+database and runs 798 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

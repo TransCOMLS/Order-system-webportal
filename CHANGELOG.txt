@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 27,802. The dependency list has not
+The file started at 1,230 lines and is now 28,393. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,19 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Keep the doping control log — 798 checks
+----------------------------------------
+
+Every regulation here has the same paragraph about it, and the organising
+committee's half was on a clipboard. The testing, the samples and the results
+belong to the anti-doping organisation and none of that is kept here; the
+logistics are what the OC owns. So: the test distribution plan, selection
+against its published criteria (top finishers off the placings, the rest drawn
+from everybody who swam, reproducible from a seed because an unrecorded draw
+cannot be shown to have been one), notification, the chaperone, the team
+official who came along, and arrival — stopping at "handed over to the testing
+authority". Staff only, log and report alike.
 
 Give accommodation the detail the regulation gives it — 782 checks
 ------------------------------------------------------------------

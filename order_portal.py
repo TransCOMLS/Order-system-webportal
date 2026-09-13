@@ -48,6 +48,7 @@ import hmac
 import io
 import json
 import os
+import random
 import re
 import secrets
 import smtplib
@@ -249,6 +250,12 @@ CREATE TABLE IF NOT EXISTS competitions (
     withdrawals_to    TEXT NOT NULL DEFAULT 'referee',
     draw_at           TEXT,
     lanes             INTEGER NOT NULL DEFAULT 8,
+    doping_authority  TEXT,
+    doping_station    TEXT,
+    doping_tests_planned INTEGER,
+    doping_top_finishers INTEGER NOT NULL DEFAULT 2,
+    doping_random_per_event INTEGER NOT NULL DEFAULT 1,
+    doping_notes      TEXT,
     warmup_lead_minutes INTEGER NOT NULL DEFAULT 90,
     pool_closes_minutes INTEGER NOT NULL DEFAULT 15,
     seeding_style     TEXT NOT NULL DEFAULT 'slowest_first',
@@ -584,6 +591,32 @@ CREATE TABLE IF NOT EXISTS fixtures (
                    CHECK (status IN ('scheduled','played','forfeit_home','forfeit_away','cancelled')),
     notes          TEXT,
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS doping_selections (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    session_id     INTEGER REFERENCES competition_sessions(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    delegation_id  INTEGER REFERENCES delegations(id),
+    participant_id INTEGER REFERENCES participants(id),
+    athlete_name   TEXT,
+    team_name      TEXT,
+    reason         TEXT NOT NULL DEFAULT 'random',
+    sample_type    TEXT NOT NULL DEFAULT 'urine',
+    status         TEXT NOT NULL DEFAULT 'selected'
+                   CHECK (status IN ('selected','notified','arrived','completed',
+                                     'failed_to_attend','excused')),
+    selected_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    selected_by    INTEGER REFERENCES users(id),
+    notified_at    TEXT,
+    notified_by    TEXT,
+    chaperone      TEXT,
+    arrived_at     TEXT,
+    completed_at   TEXT,
+    representative TEXT,
+    kit_reference  TEXT,
+    note           TEXT
 );
 
 CREATE TABLE IF NOT EXISTS competition_meetings (
@@ -1047,6 +1080,7 @@ CREATE INDEX IF NOT EXISTS idx_heats_event ON heat_assignments(competition_event
 CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(competition_id);
 CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
+CREATE INDEX IF NOT EXISTS idx_doping_competition ON doping_selections(competition_id);
 CREATE INDEX IF NOT EXISTS idx_groups_competition ON tournament_groups(competition_id);
 CREATE INDEX IF NOT EXISTS idx_tteams_group ON tournament_teams(group_id);
 CREATE INDEX IF NOT EXISTS idx_fixtures_competition ON fixtures(competition_id);
@@ -1162,6 +1196,12 @@ COLUMN_ADDITIONS = {
         ("withdrawals_to", "TEXT NOT NULL DEFAULT 'referee'"),
         ("draw_at", "TEXT"),
         ("lanes", "INTEGER NOT NULL DEFAULT 8"),
+        ("doping_authority", "TEXT"),
+        ("doping_station", "TEXT"),
+        ("doping_tests_planned", "INTEGER"),
+        ("doping_top_finishers", "INTEGER NOT NULL DEFAULT 2"),
+        ("doping_random_per_event", "INTEGER NOT NULL DEFAULT 1"),
+        ("doping_notes", "TEXT"),
         ("warmup_lead_minutes", "INTEGER NOT NULL DEFAULT 90"),
         ("pool_closes_minutes", "INTEGER NOT NULL DEFAULT 15"),
         ("seeding_style", "TEXT NOT NULL DEFAULT 'slowest_first'"),
@@ -6627,6 +6667,7 @@ def competition_to_json(conn, row, detail=False):
         data["readiness"] = competition_readiness(conn, row)
         data["withdrawal_rules"] = competition_withdrawal_rules(row)
         data["protest_rules"] = competition_protest_rules(row)
+        data["doping"] = doping_plan(row)
         data["seeding"] = {"lanes": row["lanes"], "style": row["seeding_style"],
                            "style_label": SEEDING_STYLES.get(row["seeding_style"] or "", {}).get("label"),
                            "final_places": row["final_places"],
@@ -6825,6 +6866,14 @@ def update_competition(competition_id):
         fields["seeding_style"] = data["seeding_style"]
     if "host_country" in data:
         fields["host_country"] = clean_text(data.get("host_country"), max_length=80) or None
+    # The anti-doping programme, as far as the OC runs it.
+    for key in ("doping_tests_planned", "doping_top_finishers", "doping_random_per_event"):
+        if key in data:
+            fields[key] = (None if str(data[key]).strip() in ("", "None")
+                           else max(0, int(data[key])))
+    for key, length in (("doping_authority", 160), ("doping_station", 200), ("doping_notes", 1000)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=length) or None
     # Protests: the window, the deposit, and who hears them.
     for key in ("protest_window_minutes", "appeal_window_minutes"):
         if key in data:
@@ -7767,6 +7816,288 @@ def publish_tournament_medals(competition_id):
     audit(conn, "tournament.publish", "competition", competition_id, f"{len(medals)} medal(s)")
     conn.commit()
     return jsonify({"published": len(medals), "event": label, "medals": medals})
+
+
+# --------------------------------------------------------------------------
+# Doping control — the organising committee's half of it
+#
+#   "Urine and blood samples will be collected during the Championships for the
+#    purpose of doping controls. The doping controls will be done in accordance
+#    with the World Aquatics Doping Control Rules, the World Anti-Doping Agency
+#    and Anti-Doping in Sports Act B.E. 2555. The operations will be supervised
+#    and coordinated by Doping Control Agency of Thailand (DCAT)."
+#                                   — Thailand Age Group 2025 and 2026
+#
+#   "Doping Control stations will be set up at the competition venue by TNOC,
+#    where in-competition testing will be conducted. The Test Distribution Plan
+#    and criteria for athlete selection for each sport will comply with the
+#    Doping Control protocol established by SEAGF and WADA."
+#                                   — SEA Games water polo technical handbook
+#
+# The testing itself belongs to the anti-doping organisation, and so does every
+# sample and every result — none of that is kept here and none of it should be.
+# What the organising committee owns is the logistics: who was selected against
+# the published criteria, who told them and when, who chaperoned them, and
+# whether they arrived. That is the record the OC has to be able to produce,
+# and it was being kept on a clipboard.
+# --------------------------------------------------------------------------
+
+# Why an athlete was selected. The criteria are the plan's, not ours; these are
+# the reasons a plan gives.
+SELECTION_REASONS = {
+    "top_finisher": "Finished in the places the plan names",
+    "random": "Drawn at random from the field",
+    "target": "Targeted by the anti-doping organisation",
+    "record": "Broke a record",
+    "request": "Requested by the technical delegate",
+}
+
+SAMPLE_TYPES = {"urine": "Urine", "blood": "Blood", "both": "Urine and blood"}
+
+# Where a selection has got to. Nothing past the station door is recorded here.
+DOPING_STATUSES = {
+    "selected": "Selected, not yet told",
+    "notified": "Notified",
+    "arrived": "Arrived at the station",
+    "completed": "Handed over to the testing authority",
+    "failed_to_attend": "Did not attend",
+    "excused": "Excused",
+}
+
+
+def doping_to_json(row):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"],
+        "session_id": row["session_id"], "competition_event_id": row["competition_event_id"],
+        "delegation_id": row["delegation_id"], "participant_id": row["participant_id"],
+        "athlete_name": row["athlete_name"], "team_name": row["team_name"],
+        "reason": row["reason"],
+        "reason_label": SELECTION_REASONS.get(row["reason"], row["reason"]),
+        "sample_type": row["sample_type"],
+        "sample_type_label": SAMPLE_TYPES.get(row["sample_type"], row["sample_type"]),
+        "status": row["status"],
+        "status_label": DOPING_STATUSES.get(row["status"], row["status"]),
+        "selected_at": row["selected_at"], "notified_at": row["notified_at"],
+        "notified_by": row["notified_by"], "chaperone": row["chaperone"],
+        "arrived_at": row["arrived_at"], "completed_at": row["completed_at"],
+        "representative": row["representative"], "kit_reference": row["kit_reference"],
+        "note": row["note"],
+        "event_name": row["event_name"] if "event_name" in row.keys() else None,
+    }
+
+
+def doping_plan(competition):
+    return {
+        "authority": competition["doping_authority"],
+        "station": competition["doping_station"],
+        "tests_planned": competition["doping_tests_planned"],
+        "top_finishers": competition["doping_top_finishers"],
+        "random_per_event": competition["doping_random_per_event"],
+        "notes": competition["doping_notes"],
+        "reasons": SELECTION_REASONS, "sample_types": SAMPLE_TYPES,
+        "statuses": DOPING_STATUSES,
+        "summary": (
+            f"{competition['doping_top_finishers'] or 0} top finisher(s) and "
+            f"{competition['doping_random_per_event'] or 0} at random from each event"
+            if (competition["doping_top_finishers"] or competition["doping_random_per_event"])
+            else "No selection criteria set"),
+    }
+
+
+def select_for_testing(conn, competition, event, top=None, random_count=None, seed=None):
+    """Pick the athletes an event's criteria call for, off the result.
+
+    The top finishers come straight off the placings; the random ones are drawn
+    from everybody else who actually swam. The draw is recorded rather than
+    done on a clipboard, which is the whole point — an unrecorded draw cannot
+    be shown to have been a draw.
+    """
+    top = competition["doping_top_finishers"] if top is None else top
+    random_count = (competition["doping_random_per_event"] if random_count is None
+                    else random_count)
+    results = conn.execute(
+        """SELECT * FROM competition_results
+           WHERE competition_event_id = ? AND status = 'OK' AND place IS NOT NULL
+             AND component IS NULL
+           ORDER BY place""", (event["id"],)).fetchall()
+    if not results:
+        raise ApiError(f"{event['name']} has no result to select from yet")
+    already = {r["participant_id"] for r in conn.execute(
+        "SELECT participant_id FROM doping_selections WHERE competition_event_id = ?",
+        (event["id"],)) if r["participant_id"]}
+
+    picked = []
+    for row in results[:max(0, int(top or 0))]:
+        if row["participant_id"] in already:
+            continue
+        picked.append((row, "top_finisher"))
+        already.add(row["participant_id"])
+    rest = [r for r in results[max(0, int(top or 0)):] if r["participant_id"] not in already]
+    if rest and random_count:
+        draw = random.Random(seed if seed is not None else secrets.randbits(64))
+        for row in draw.sample(rest, min(len(rest), int(random_count))):
+            picked.append((row, "random"))
+            already.add(row["participant_id"])
+
+    made = []
+    for row, reason in picked:
+        cur = conn.execute(
+            """INSERT INTO doping_selections (competition_id, session_id, competition_event_id,
+                   delegation_id, participant_id, athlete_name, team_name, reason, selected_by)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (competition["id"], event["session_id"], event["id"], row["delegation_id"],
+             row["participant_id"], row["athlete_name"], row["team_name"], reason,
+             g.current_user["sub"] if has_app_context() and getattr(g, "current_user", None) else None))
+        made.append(cur.lastrowid)
+    return made
+
+
+@app.get("/api/competitions/<int:competition_id>/doping")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_doping_selections(competition_id):
+    """The plan, and who has been selected against it.
+
+    Staff only, all of it. A team is told when its own athlete is selected —
+    the team manager has to go with them — but the list is not theirs to read.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT d.*, e.name AS event_name FROM doping_selections d
+           LEFT JOIN competition_events e ON e.id = d.competition_event_id
+           WHERE d.competition_id = ? ORDER BY d.selected_at DESC, d.id DESC""",
+        (competition_id,)).fetchall()
+    items = [doping_to_json(r) for r in rows]
+    return jsonify({
+        "items": items,
+        "plan": doping_plan(competition),
+        "counts": {key: sum(1 for i in items if i["status"] == key) for key in DOPING_STATUSES},
+        "outstanding": [i for i in items if i["status"] in ("selected", "notified")],
+        "note": "Samples and results belong to the testing authority and are not kept here. "
+                "This is the organising committee's own record: who was selected, who told them, "
+                "who chaperoned them, and whether they arrived.",
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/doping/select")
+@require_auth
+@require_role(*STAFF_ROLES)
+def make_doping_selection(competition_id):
+    """Select against the plan's criteria for one event, or name somebody."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    if data.get("participant_id"):
+        person = conn.execute(
+            """SELECT p.*, d.id AS delegation_id, d.name AS team FROM participants p
+               JOIN delegations d ON d.id = p.delegation_id
+               WHERE p.id = ? AND d.competition_id = ?""",
+            (data["participant_id"], competition_id)).fetchone()
+        if not person:
+            raise ApiError("That athlete isn't registered for this competition")
+        reason = data.get("reason") or "target"
+        if reason not in SELECTION_REASONS:
+            raise ApiError(f"Reason must be one of {', '.join(SELECTION_REASONS)}")
+        sample = data.get("sample_type") or "urine"
+        if sample not in SAMPLE_TYPES:
+            raise ApiError(f"Sample type must be one of {', '.join(SAMPLE_TYPES)}")
+        cur = conn.execute(
+            """INSERT INTO doping_selections (competition_id, competition_event_id, delegation_id,
+                   participant_id, athlete_name, team_name, reason, sample_type, selected_by, note)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (competition_id, data.get("competition_event_id"), person["delegation_id"], person["id"],
+             person["full_name"], person["team"], reason, sample, g.current_user["sub"],
+             clean_text(data.get("note"), max_length=400) or None))
+        made = [cur.lastrowid]
+        event = None
+    else:
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (data.get("competition_event_id"), competition_id)).fetchone()
+        if not event:
+            raise ApiError("Name the event to select from, or the athlete to select")
+        made = select_for_testing(conn, competition, event,
+                                  top=data.get("top_finishers"),
+                                  random_count=data.get("random_count"),
+                                  seed=data.get("seed"))
+    rows = conn.execute(
+        f"""SELECT d.*, e.name AS event_name FROM doping_selections d
+            LEFT JOIN competition_events e ON e.id = d.competition_event_id
+            WHERE d.id IN ({','.join('?' * len(made))})""", made).fetchall() if made else []
+    # The team manager has to accompany the athlete, so the team is told.
+    for row in rows:
+        contact = conn.execute("SELECT contact_user_id FROM delegations WHERE id = ?",
+                               (row["delegation_id"],)).fetchone() if row["delegation_id"] else None
+        if contact and contact["contact_user_id"]:
+            notify(conn, [contact["contact_user_id"]], "doping",
+                   f"{row['athlete_name']} has been selected for doping control at "
+                   f"{competition['name']}. A team official must accompany them to the station.")
+    audit(conn, "doping.select", "competition", competition_id,
+          f"{len(made)} athlete(s)" + (f" from {event['name']}" if event else ""))
+    conn.commit()
+    return jsonify({"selected": len(made), "items": [doping_to_json(r) for r in rows]}), 201
+
+
+@app.patch("/api/doping-selections/<int:selection_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_doping_selection(selection_id):
+    """Move it along: notified, arrived, handed over — or did not attend."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM doping_selections WHERE id = ?", (selection_id,)).fetchone()
+    if not row:
+        raise NotFound("Selection not found")
+    fields = {}
+    if "status" in data:
+        if data["status"] not in DOPING_STATUSES:
+            raise ApiError(f"Status must be one of {', '.join(DOPING_STATUSES)}")
+        fields["status"] = data["status"]
+        # Stamp the moment the step was reached, unless one was given.
+        now = datetime.now().isoformat(timespec="seconds")
+        stamp = {"notified": "notified_at", "arrived": "arrived_at", "completed": "completed_at"}
+        column = stamp.get(data["status"])
+        if column and not row[column] and column not in data:
+            fields[column] = now
+    if "sample_type" in data:
+        if data["sample_type"] not in SAMPLE_TYPES:
+            raise ApiError(f"Sample type must be one of {', '.join(SAMPLE_TYPES)}")
+        fields["sample_type"] = data["sample_type"]
+    if "reason" in data:
+        if data["reason"] not in SELECTION_REASONS:
+            raise ApiError(f"Reason must be one of {', '.join(SELECTION_REASONS)}")
+        fields["reason"] = data["reason"]
+    for key, length in (("notified_by", 120), ("chaperone", 120), ("representative", 120),
+                        ("kit_reference", 60), ("note", 400), ("notified_at", 25),
+                        ("arrived_at", 25), ("completed_at", 25)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=length) or None
+    if fields:
+        conn.execute(
+            f"UPDATE doping_selections SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+            list(fields.values()) + [selection_id])
+    audit(conn, "doping.update", "doping", selection_id,
+          f"{row['athlete_name']}: {fields.get('status', row['status'])}")
+    conn.commit()
+    updated = conn.execute(
+        """SELECT d.*, e.name AS event_name FROM doping_selections d
+           LEFT JOIN competition_events e ON e.id = d.competition_event_id WHERE d.id = ?""",
+        (selection_id,)).fetchone()
+    return jsonify(doping_to_json(updated))
+
+
+@app.delete("/api/doping-selections/<int:selection_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_doping_selection(selection_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM doping_selections WHERE id = ?", (selection_id,)).fetchone()
+    if not row:
+        raise NotFound("Selection not found")
+    conn.execute("DELETE FROM doping_selections WHERE id = ?", (selection_id,))
+    audit(conn, "doping.delete", "doping", selection_id, row["athlete_name"] or "")
+    conn.commit()
+    return jsonify({"deleted": True})
 
 
 # ---- the meetings a championship runs on ------------------------------------
@@ -15873,6 +16204,10 @@ REPORT_KINDS = {
     "start_lists": {"label": "Start lists", "scope": "all",
                     "about": "Every heat and lane, in event order — the programme handed out on "
                              "the day."},
+    "doping": {"label": "Doping control log", "scope": "all",
+               "about": "Who was selected against the plan's criteria, who told them, who "
+                        "chaperoned them, and whether they arrived. Samples stay with the "
+                        "testing authority."},
     "withdrawals": {"label": "Withdrawals, protests & fees", "scope": "own",
                     "about": "Every withdrawal, no-show and protest — what it cost, what was waived, "
                              "and where each deposit ended up."},
@@ -15935,6 +16270,12 @@ def competition_report(competition_id, kind):
         require_results_access(conn, competition, g.current_user)
         scope_label = "All teams"
         ids = None
+    elif kind == "doping":
+        # The OC's own record, and nobody else's to pull.
+        if not is_staff(g.current_user):
+            raise Forbidden("The doping control log is the organising committee's")
+        scope_label = "All teams"
+        ids = None
     elif kind in ("start_lists", "timetable"):
         scope_label = "All teams"        # a start list is the whole session, by definition
         ids = None
@@ -15948,7 +16289,7 @@ def competition_report(competition_id, kind):
     builder = {"athletes": _athlete_report, "results": _results_report,
                "financial": _financial_report, "accommodation": _accommodation_report,
                "withdrawals": _withdrawal_report, "start_lists": _start_list_report,
-               "timetable": _timetable_report}[kind]
+               "timetable": _timetable_report, "doping": _doping_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -15987,6 +16328,42 @@ def _athlete_report(conn, competition, delegation_ids):
                [[e["team"], e["full_name"], e["code"], e["event"], e["entry_time"] or "", e["status"]]
                 for e in entries])]
     return "Athletes & officials", headers, table, sheets
+
+
+def _doping_report(conn, competition, _delegation_ids):
+    """The log the organising committee has to be able to produce.
+
+    Selection, notification, chaperone and arrival. No sample and no result —
+    those belong to the testing authority, and are not kept here.
+    """
+    rows = conn.execute(
+        """SELECT d.*, e.name AS event_name, e.event_no FROM doping_selections d
+           LEFT JOIN competition_events e ON e.id = d.competition_event_id
+           WHERE d.competition_id = ? ORDER BY d.selected_at, d.id""",
+        (competition["id"],)).fetchall()
+    headers = ["Selected", "Athlete", "Team", "Event", "Why", "Sample", "Notified", "Notified by",
+               "Chaperone", "Arrived", "Team official present", "Kit reference", "Status", "Note"]
+    table = [[(r["selected_at"] or "").replace("T", " ")[:16], r["athlete_name"] or "",
+              r["team_name"] or "",
+              (f"{r['event_no']} " if r["event_no"] else "") + (r["event_name"] or ""),
+              SELECTION_REASONS.get(r["reason"], r["reason"]),
+              SAMPLE_TYPES.get(r["sample_type"], r["sample_type"]),
+              (r["notified_at"] or "").replace("T", " ")[:16], r["notified_by"] or "",
+              r["chaperone"] or "", (r["arrived_at"] or "").replace("T", " ")[:16],
+              r["representative"] or "", r["kit_reference"] or "",
+              DOPING_STATUSES.get(r["status"], r["status"]), r["note"] or ""] for r in rows]
+    plan = doping_plan(competition)
+    summary = [["Anti-doping organisation", plan["authority"] or "not named"],
+               ["Station", plan["station"] or "not named"],
+               ["Tests planned", plan["tests_planned"] or ""],
+               ["Selection criteria", plan["summary"]],
+               ["Selected", len(rows)],
+               ["Did not attend", sum(1 for r in rows if r["status"] == "failed_to_attend")],
+               ["", ""],
+               ["Note", "Samples and results belong to the testing authority and are not held "
+                        "in this system."]]
+    return "Doping control log", headers, table, [("Doping control", headers, table),
+                                                  ("The plan", ["", ""], summary)]
 
 
 def _timetable_report(conn, competition, _delegation_ids):
@@ -20258,6 +20635,46 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card">
+        <div class="card-head"><h2>Doping control</h2>
+          <a class="btn small" id="dc-csv" href="#">The log (CSV)</a></div>
+        <p class="muted" style="margin-top:-6px;">"Doping Control stations will be set up at the
+          competition venue, where in-competition testing will be conducted. The Test Distribution
+          Plan and criteria for athlete selection for each sport will comply with the protocol
+          established by WADA." The testing belongs to the anti-doping organisation, and so does
+          every sample and every result — none of that is kept here. What the organising committee
+          owns is the logistics, and this is that record.</p>
+        <div class="grid-3">
+          <div><label for="dc-authority">Anti-doping organisation</label>
+            <input id="dc-authority" type="text" placeholder="Doping Control Agency of Thailand (DCAT)" /></div>
+          <div><label for="dc-station">Station</label>
+            <input id="dc-station" type="text" placeholder="Room beside the warm-up pool" /></div>
+          <div><label for="dc-planned">Tests planned</label>
+            <input id="dc-planned" type="number" min="0" /></div>
+          <div><label for="dc-top">Top finishers per event</label>
+            <input id="dc-top" type="number" min="0" /></div>
+          <div><label for="dc-random">Drawn at random per event</label>
+            <input id="dc-random" type="number" min="0" /></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small primary" id="dc-save-btn">Save the plan</button></div>
+        </div>
+        <div id="dc-plan-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="dc-settings-error" class="field-error" style="display:none"></div>
+
+        <h3 style="margin-top:18px;">Select from an event</h3>
+        <div class="toolbar">
+          <select id="dc-event" class="grow"></select>
+          <button class="small primary" id="dc-select-btn">Select against the criteria</button>
+        </div>
+        <div class="muted" style="font-size:12.5px;">The top finishers come off the placings; the
+          random ones are drawn from everybody else who swam. The draw is recorded — an unrecorded
+          draw cannot be shown to have been one.</div>
+
+        <h3 style="margin-top:18px;">Selected</h3>
+        <div id="dc-list"></div>
+        <div id="dc-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pr-totals"></span></div>
         <p class="muted" style="margin-top:-6px;">"Any written protest must first be made and submitted by
           the Chef de Mission or Team Manager within thirty (30) minutes after the end of the event, with
@@ -20990,6 +21407,63 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("mt-list-error", e.message); }
     }
 
+    /* ---------- doping control ---------- */
+    let doping = null;
+
+    async function loadDoping() {
+      try {
+        doping = await api(`/api/competitions/${competitionId}/doping`);
+        const plan = doping.plan;
+        $("dc-authority").value = plan.authority || "";
+        $("dc-station").value = plan.station || "";
+        $("dc-planned").value = plan.tests_planned ?? "";
+        $("dc-top").value = plan.top_finishers ?? 2;
+        $("dc-random").value = plan.random_per_event ?? 1;
+        $("dc-plan-note").textContent = `${plan.summary}. ${doping.note}`;
+        if (!$("dc-event").options.length) {
+          $("dc-event").innerHTML = `<option value="">— pick an event —</option>`
+            + events.map((e) => `<option value="${e.id}">${esc(e.code)} · ${esc(e.name)}</option>`).join("");
+        }
+        $("dc-list").innerHTML = doping.items.length === 0
+          ? `<p class="muted">Nobody selected yet.</p>`
+          : `<table class="data"><thead><tr><th>Athlete</th><th>Event</th><th>Why</th>
+              <th>Notified</th><th>Chaperone</th><th>Where it has got to</th><th></th>
+             </tr></thead><tbody>` + doping.items.map((d) => `<tr>
+              <td><strong>${esc(d.athlete_name || "")}</strong>
+                <div class="muted">${esc(d.team_name || "")}</div></td>
+              <td class="muted">${esc(d.event_name || "—")}</td>
+              <td class="muted">${esc(d.reason_label)}<div class="muted">${esc(d.sample_type_label)}</div></td>
+              <td class="muted">${esc((d.notified_at || "").replace("T", " ").slice(0, 16) || "—")}
+                ${d.notified_by ? `<div class="muted">by ${esc(d.notified_by)}</div>` : ""}</td>
+              <td><input type="text" data-chaperone="${d.id}" value="${esc(d.chaperone || "")}"
+                   placeholder="name" style="width:130px;" /></td>
+              <td><select data-dc-status="${d.id}">${Object.entries(doping.plan.statuses)
+                   .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select></td>
+              <td class="num"><button class="small" data-dc-save="${d.id}">Save</button>
+                <button class="small danger" data-dc-drop="${d.id}">Remove</button></td>
+            </tr>`).join("") + `</tbody></table>`;
+        doping.items.forEach((d) => {
+          const sel = document.querySelector(`[data-dc-status="${d.id}"]`);
+          if (sel) sel.value = d.status;
+        });
+        $("dc-list").querySelectorAll("[data-dc-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("dc-error", async () => {
+            const id = b.dataset.dcSave;
+            await api(`/api/doping-selections/${id}`, { method: "PATCH", body: JSON.stringify({
+              status: document.querySelector(`[data-dc-status="${id}"]`).value,
+              chaperone: document.querySelector(`[data-chaperone="${id}"]`).value || null,
+            }) });
+            await loadDoping();
+          })));
+        $("dc-list").querySelectorAll("[data-dc-drop]").forEach((b) =>
+          b.addEventListener("click", () => guard("dc-error", async () => {
+            if (!confirm("Remove this selection from the log?")) return;
+            await api(`/api/doping-selections/${b.dataset.dcDrop}`, { method: "DELETE" });
+            await loadDoping();
+          })));
+      } catch (e) { showError("dc-error", e.message); }
+    }
+
     /* ---------- the tournament board ---------- */
     let tournament = null;
 
@@ -21417,7 +21891,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         }
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
-        if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
+        if (btn.dataset.pane === "withdrawals") {
+          await loadWithdrawals(); await loadProtests(); await loadDoping();
+        }
         if (btn.dataset.pane === "timetable") await loadTimetable();
         if (btn.dataset.pane === "tournament") await loadTournament();
         if (btn.dataset.pane === "startlists") await loadStartLists();
@@ -21625,6 +22101,28 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     $("sl-refresh-btn").addEventListener("click", () => guard("sl-error", loadStartLists));
     $("sl-day").addEventListener("change", () => guard("sl-error", loadStartLists));
 
+    $("dc-save-btn").addEventListener("click", () => guard("dc-settings-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        doping_authority: $("dc-authority").value || null,
+        doping_station: $("dc-station").value || null,
+        doping_tests_planned: $("dc-planned").value || null,
+        doping_top_finishers: Number($("dc-top").value || 0),
+        doping_random_per_event: Number($("dc-random").value || 0),
+      }) });
+      await loadCompetition();
+      await loadDoping();
+    }));
+
+    $("dc-select-btn").addEventListener("click", () => guard("dc-error", async () => {
+      if (!$("dc-event").value) { showError("dc-error", "Pick the event first."); return; }
+      const made = await api(`/api/competitions/${competitionId}/doping/select`,
+        { method: "POST", body: JSON.stringify({
+            competition_event_id: Number($("dc-event").value) }) });
+      await loadDoping();
+      showError("dc-error", `${made.selected} athlete(s) selected: `
+        + made.items.map((i) => `${i.athlete_name} (${i.reason_label.toLowerCase()})`).join(", "));
+    }));
+
     $("pr-save-btn").addEventListener("click", () => guard("pr-settings-error", async () => {
       await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
         protest_window_minutes: Number($("pr-window").value || 0),
@@ -21782,6 +22280,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         .filter(Boolean).join(" · ");
       downloadOnClick("entries-csv", `/api/competitions/${competitionId}/entries.csv`,
                       `competition-${competitionId}-entries.csv`);
+      downloadOnClick("dc-csv", `/api/competitions/${competitionId}/reports/doping?format=csv`,
+                      `competition-${competitionId}-doping-control.csv`);
       downloadOnClick("tt-csv", `/api/competitions/${competitionId}/reports/timetable?format=csv`,
                       `competition-${competitionId}-timetable.csv`);
       downloadOnClick("sl-csv", `/api/competitions/${competitionId}/reports/start_lists?format=csv`,
@@ -27180,6 +27680,97 @@ def run_selftest():
               [m["medal"] for m in women["medals"]] == ["gold", "silver", "bronze"],
               [(m["team"], m["medal"]) for m in women["medals"]])
 
+        # --- doping control, the organising committee's half ------------------------------
+        # "The Test Distribution Plan and criteria for athlete selection for
+        # each sport will comply with the Doping Control protocol established
+        # by SEAGF and WADA."
+        status, plan = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                            {"doping_authority": "Doping Control Agency of Thailand (DCAT)",
+                             "doping_station": "Room beside the warm-up pool",
+                             "doping_tests_planned": 24, "doping_top_finishers": 2,
+                             "doping_random_per_event": 1})
+        check("the test distribution plan is set on the competition",
+              status == 200 and plan["doping"]["authority"].startswith("Doping Control Agency")
+              and plan["doping"]["tests_planned"] == 24, plan.get("doping"))
+        check("and the criteria read back as a sentence",
+              plan["doping"]["summary"] == "2 top finisher(s) and 1 at random from each event",
+              plan["doping"]["summary"])
+
+        status, no_result = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                                 {"competition_event_id": codes["SW-200BA-M"]["id"]})
+        check("an event with no result yet cannot be selected from",
+              status == 400 and "no result" in no_result.get("error", ""), no_result)
+
+        # The 200 breaststroke was raced on the card earlier, so it has placings.
+        status, selected = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                                {"competition_event_id": card_event, "seed": 11})
+        check("selecting against the criteria takes the top finishers and draws the rest",
+              status == 201 and selected["selected"] == 3
+              and sorted(i["reason"] for i in selected["items"])
+              == ["random", "top_finisher", "top_finisher"],
+              [(i["athlete_name"], i["reason"]) for i in selected["items"]])
+        # Clear it and draw again with the same seed: the same athletes have to
+        # come out, or the draw cannot be shown to have been a draw.
+        first_draw = [i["athlete_name"] for i in selected["items"]]
+        for item in selected["items"]:
+            call("DELETE", f"/api/doping-selections/{item['id']}", staff_token)
+        status, redrawn = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                               {"competition_event_id": card_event, "seed": 11})
+        check("the draw is reproducible from its seed, so it can be shown to have been one",
+              [i["athlete_name"] for i in redrawn["items"]] == first_draw,
+              {"first": first_draw, "again": [i["athlete_name"] for i in redrawn["items"]]})
+        selected = redrawn
+        status, again = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                             {"competition_event_id": card_event, "seed": 11})
+        check("somebody already selected from that event is not selected twice",
+              all(i["athlete_name"] not in [s["athlete_name"] for s in selected["items"]]
+                  for i in again["items"]),
+              [i["athlete_name"] for i in again["items"]])
+
+        status, named = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                             {"participant_id": swimmer["id"], "reason": "target",
+                              "sample_type": "both",
+                              "note": "Requested by the anti-doping organisation"})
+        check("an athlete can also be named outright, with the reason on the record",
+              status == 201 and named["items"][0]["reason"] == "target"
+              and named["items"][0]["sample_type_label"] == "Urine and blood", named["items"][0])
+        status, bad = call("POST", f"/api/competitions/{comp_id}/doping/select", staff_token,
+                           {"participant_id": swimmer["id"], "reason": "because we felt like it"})
+        check("and an invented reason is refused", status == 400, bad)
+
+        one = named["items"][0]["id"]
+        status, told = call("PATCH", f"/api/doping-selections/{one}", staff_token,
+                            {"status": "notified", "notified_by": "Chaperone Ong",
+                             "chaperone": "Chaperone Ong"})
+        check("notifying stamps the time by itself, so nobody has to remember it",
+              status == 200 and told["status"] == "notified" and told["notified_at"], told)
+        status, arrived = call("PATCH", f"/api/doping-selections/{one}", staff_token,
+                               {"status": "arrived", "representative": "Coach Lim"})
+        check("and so does arriving, with the team official who came along",
+              arrived["arrived_at"] and arrived["representative"] == "Coach Lim", arrived)
+        status, handed = call("PATCH", f"/api/doping-selections/{one}", staff_token,
+                              {"status": "completed", "kit_reference": "A-104829"})
+        check("handing over to the testing authority is where this system stops",
+              handed["status"] == "completed" and handed["kit_reference"] == "A-104829", handed)
+
+        status, log = call("GET", f"/api/competitions/{comp_id}/doping", staff_token)
+        check("the log counts where every selection has got to",
+              log["counts"]["completed"] == 1 and log["counts"]["selected"] >= 1, log["counts"])
+        check("and says plainly that samples are not kept here",
+              "belong to the testing authority" in log["note"], log["note"])
+        status, _ = call("GET", f"/api/competitions/{comp_id}/doping", biz_admin_token)
+        check("a team cannot read the doping control log", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/doping?format=csv",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("nor pull it as a report", response.status_code == 403, response.status_code)
+        response = client.get(f"/api/competitions/{comp_id}/reports/doping?format=csv",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        log_text = response.get_data(as_text=True)
+        check("the organising committee can produce the log it has to keep",
+              response.status_code == 200 and "Chaperone" in log_text
+              and "Chaperone Ong" in log_text and "A-104829" in log_text,
+              log_text.splitlines()[:1])
+
         # --- the meetings a championship runs on -----------------------------------------
         # "The clubs must send a team manager or representative. If a club
         # fails to send a representative, they are considered to have accepted
@@ -27565,10 +28156,10 @@ def run_selftest():
 
         # --- reports, in three formats, scoped by who is asking ---------------------------
         status, kinds = call("GET", "/api/meta/reports", biz_admin_token)
-        check("seven reports are offered",
+        check("eight reports are offered",
               status == 200 and {k["kind"] for k in kinds["items"]}
               == {"athletes", "results", "financial", "accommodation", "withdrawals",
-                  "start_lists", "timetable"}
+                  "start_lists", "timetable", "doping"}
               and kinds["scope"] == "own", kinds)
         status, staff_kinds = call("GET", "/api/meta/reports", staff_token)
         check("and staff are told they get everything", staff_kinds["scope"] == "all", staff_kinds)
