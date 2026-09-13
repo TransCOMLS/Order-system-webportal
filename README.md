@@ -82,6 +82,23 @@ separately and carries what a sanctioned event needs:
   carries its discipline, its ages, the birth years the regulation prints
   beside them (which is what an entry is actually checked against) and whether
   it applies to one gender or both. Bands can be added at any point.
+- **Events carry their programme number.** Meets number events so the start
+  list, the entry form and the result sheet agree — Thailand Masters runs 101
+  for the men's and 102 for the women's, SEA Games simply 1 to 20. Numbering
+  pairs the two genders of a race onto consecutive numbers.
+- **Relays band on the combined age of the team** as well as by age group.
+  "Total age not exceeding 61 years" is enforced when the entry is made, with
+  the arithmetic shown — *"with Jonas Lee (37) this team would be 70"* — rather
+  than discovered on the day. Age-group entries are checked against the birth
+  years the regulation prints.
+- **Artistic swimming totals its routines.** A medal there is decided on the sum
+  of several routines — duet is technical plus free, team adds acrobatic, the
+  younger groups add figures — so routines import as their own rows and the
+  total is written as the event that takes the place and the medal.
+- **Two ways to rank the teams.** Most championships count gold medals, then
+  silver, then bronze, then records broken. Thailand Masters runs a points
+  table instead: 18 for a win, 25 if it breaks the national record, down to 1
+  for eighth, with relays doubled. Both ship, chosen per competition.
 - **Whole championships come as templates.** The 12th Asian Age Group
   Championships 2026 ships as one: 12 age groups with their birth years, the
   squad ceilings, and all 118 swimming events exactly as its Rules &
@@ -485,7 +502,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 515 checks: signup for both account types (and that signup
+database and runs 532 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

@@ -25,6 +25,19 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Learn from seven regulations, 2024 to 2026 — 532 checks
+Read against the Thailand Age Group championships (2025, and 2026 in both 25 m
+and 50 m), Thailand Masters 2025, the 46th SEA Age Group 2024, the SEA Games
+technical handbooks for all five disciplines, and the 12th Asian Age Group
+2026. Four things they all do that the portal could not: **event numbers**
+(Masters 101/102, SEA 1–20); **relays banded on combined age** ("total age not
+exceeding 61 years"), now enforced at entry with the arithmetic shown;
+**artistic swimming events that are the sum of their routines** (duet =
+technical + free, team + acrobatic, younger groups + figures); and **two team
+rankings** — gold-medal count with records as the last tie-break, or the
+Masters points table (18 for a win, 25 with a national record, relays doubled).
+Age-group entries are now checked against the printed birth years.
+
 ### Take the card design as artwork, and print it properly — 515 checks
 Staff upload the card artwork (SVG, PNG, JPEG, PDF), front and back, same file
 or separate. Vector stays vector — nothing is re-encoded. Artwork fills, fits

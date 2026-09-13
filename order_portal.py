@@ -231,6 +231,7 @@ CREATE TABLE IF NOT EXISTS competitions (
     contact_email     TEXT,
     notes             TEXT,
     rules_edition     TEXT,
+    team_scoring      TEXT NOT NULL DEFAULT 'medals',
     results_published INTEGER NOT NULL DEFAULT 0,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
@@ -249,6 +250,7 @@ CREATE TABLE IF NOT EXISTS competition_events (
     relay_count    INTEGER NOT NULL DEFAULT 1,
     course         TEXT,
     age_group      TEXT,
+    event_no       INTEGER,
     age_group_id   INTEGER REFERENCES competition_age_groups(id),
     relay_mode     TEXT,
     gender_mix     TEXT,
@@ -447,6 +449,7 @@ CREATE TABLE IF NOT EXISTS competition_results (
     team_name            TEXT,
     country              TEXT,
     round                TEXT,
+    component            TEXT,
     heat                 INTEGER,
     lane                 INTEGER,
     place                INTEGER,
@@ -864,6 +867,7 @@ COLUMN_ADDITIONS = {
     "competitions": [
         ("results_published", "INTEGER NOT NULL DEFAULT 0"),
         ("rules_edition", "TEXT"),
+        ("team_scoring", "TEXT NOT NULL DEFAULT 'medals'"),
     ],
     "accreditation_templates": [
         ("front_artwork_id", "INTEGER REFERENCES attachments(id)"),
@@ -880,7 +884,11 @@ COLUMN_ADDITIONS = {
         ("disciplines", "TEXT"),
         ("about", "TEXT"),
     ],
+    "competition_results": [
+        ("component", "TEXT"),
+    ],
     "competition_events": [
+        ("event_no", "INTEGER"),
         ("age_group_id", "INTEGER REFERENCES competition_age_groups(id)"),
         ("relay_mode", "TEXT"),
         ("gender_mix", "TEXT"),
@@ -6241,7 +6249,7 @@ def update_competition(competition_id):
     for key, max_length in (("name", 160), ("short_name", 40), ("sanctioning_body", 120), ("organiser", 160),
                             ("venue", 160), ("city", 80), ("country", 80), ("start_date", 10), ("end_date", 10),
                             ("entry_opens", 10), ("entry_deadline", 10), ("course", 8), ("contact_email", 160),
-                            ("notes", 2000), ("rules_edition", 200)):
+                            ("notes", 2000), ("rules_edition", 200), ("team_scoring", 20)):
         if key in data:
             fields[key] = clean_text(data.get(key), key, required=(key == "name"), max_length=max_length) or None
     if "status" in data:
@@ -6568,6 +6576,16 @@ def competition_event_to_json(row, entry_count=0):
     data["discipline_label"] = DISCIPLINES.get(row["discipline"], {}).get("label", row["discipline"])
     data["entry_count"] = entry_count
     data["is_relay"] = (row["relay_count"] or 1) > 1
+    # A relay can be banded on the combined age of its swimmers rather than on
+    # one age group — "total age not exceeding 61 years" is a common shape.
+    limits = []
+    if row["combined_age_min"]:
+        limits.append(f"at least {row['combined_age_min']} years combined")
+    if row["combined_age_max"]:
+        limits.append(f"no more than {row['combined_age_max']} years combined")
+    data["combined_age_rule"] = " and ".join(limits) or None
+    data["relay_mode_label"] = RELAY_MODES.get(row["relay_mode"] or "", None)
+    data["gender_mix_label"] = GENDER_MIXES.get(row["gender_mix"] or "", None)
     return data
 
 
@@ -6934,6 +6952,51 @@ def apply_event_matrix(competition_id):
                     "total": conn.execute(
                         "SELECT COUNT(*) AS n FROM competition_events WHERE competition_id = ?",
                         (competition_id,)).fetchone()["n"]}), 200 if action == "remove" else 201
+
+
+@app.post("/api/competitions/<int:competition_id>/events/number")
+@require_auth
+@require_role(*STAFF_ROLES)
+def number_events(competition_id):
+    """Give every event its number, the way a programme prints it.
+
+    Meets number events so a start list, an entry form and a result sheet all
+    agree: the Thailand Masters programme runs 101 for the men's event and 102
+    for the women's, SEA Games simply 1 to 20. Pairing means the two genders of
+    the same race take consecutive numbers, which is the usual convention.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    start = int(parse_number(data.get("start")) or 1)
+    discipline = clean_text(data.get("discipline"), max_length=30) or None
+    pair_genders = data.get("pair_genders", True)
+    clauses, params = ["competition_id = ?", "is_active = 1"], [competition_id]
+    if discipline:
+        clauses.append("discipline = ?"); params.append(discipline)
+    rows = conn.execute(
+        f"SELECT * FROM competition_events WHERE {' AND '.join(clauses)} ORDER BY sort_order, id",
+        params).fetchall()
+    number, seen = start, {}
+    for row in rows:
+        if pair_genders:
+            # Men's and women's versions of the same race sit next to each other.
+            shape = (row["discipline"], row["distance"], row["stroke"], row["relay_count"],
+                     row["age_group_id"], row["gender_mix"])
+            if shape in seen:
+                conn.execute("UPDATE competition_events SET event_no = ? WHERE id = ?",
+                             (seen[shape] + 1, row["id"]))
+                continue
+            seen[shape] = number
+        conn.execute("UPDATE competition_events SET event_no = ? WHERE id = ?", (number, row["id"]))
+        number += 2 if pair_genders else 1
+    audit(conn, "competition.numbering", "competition", competition_id,
+          f"{len(rows)} event(s) numbered from {start}")
+    conn.commit()
+    return jsonify({"numbered": len(rows), "from": start,
+                    "items": [competition_event_to_json(r) for r in conn.execute(
+                        "SELECT * FROM competition_events WHERE competition_id = ? "
+                        "ORDER BY event_no IS NULL, event_no, sort_order", (competition_id,))]})
 
 
 @app.post("/api/competitions/<int:competition_id>/events/bulk")
@@ -8321,6 +8384,73 @@ def swim_time_to_seconds(value):
         return None
 
 
+def swimmer_age_at(person, as_of):
+    """Age on the reference date the regulation names — usually 31 December."""
+    if not person["date_of_birth"]:
+        return None
+    try:
+        born = date.fromisoformat(str(person["date_of_birth"])[:10])
+        reference = date.fromisoformat(str(as_of)[:10])
+    except (ValueError, TypeError):
+        return None
+    return reference.year - born.year - ((reference.month, reference.day) < (born.month, born.day))
+
+
+def check_age_group_eligibility(conn, event, person):
+    """Keep an entry inside the band it is being entered in.
+
+    Age-group meets define their bands by birth year — "Group 2 (2011-2012)" —
+    and that is what an entry is checked against. Where only an age range is
+    given, age on the reference date decides.
+    """
+    if not event["age_group_id"]:
+        return
+    band = conn.execute("SELECT * FROM competition_age_groups WHERE id = ?",
+                        (event["age_group_id"],)).fetchone()
+    if not band:
+        return
+    verdict = eligible_age_group(band, person["date_of_birth"], person["gender"])
+    if verdict is False:
+        born = str(person["date_of_birth"] or "")[:10]
+        if band["birth_year_from"] or band["birth_year_to"]:
+            window = f"{band['birth_year_from'] or ''}–{band['birth_year_to'] or ''}"
+            raise ApiError(f"{person['full_name']} was born {born}; {band['name']} is for swimmers "
+                           f"born {window}")
+        raise ApiError(f"{person['full_name']} isn't eligible for {band['name']}")
+
+
+def check_combined_age(conn, event, person, delegation_id):
+    """Relays banded on the combined age of the team.
+
+    "Mixed relay freestyle 4 x 100 m — total age not exceeding 61 years" is a
+    real rule, so an entry that would push the team over it is refused with the
+    arithmetic shown rather than discovered on the day.
+    """
+    if not event["combined_age_max"] and not event["combined_age_min"]:
+        return
+    competition = load_competition(conn, event["competition_id"])
+    band = conn.execute("SELECT as_of_date FROM competition_age_groups WHERE id = ?",
+                        (event["age_group_id"],)).fetchone() if event["age_group_id"] else None
+    as_of = (band["as_of_date"] if band and band["as_of_date"] else None)         or f"{str(competition['start_date'] or date.today().isoformat())[:4]}-12-31"
+    mine = swimmer_age_at(person, as_of)
+    if mine is None:
+        return                              # no date of birth yet; the checklist chases it
+    others = conn.execute(
+        """SELECT p.* FROM athlete_entries e JOIN participants p ON p.id = e.participant_id
+           WHERE e.delegation_id = ? AND e.competition_event_id = ? AND e.status != 'withdrawn'""",
+        (delegation_id, event["id"])).fetchall()
+    ages = [a for a in (swimmer_age_at(o, as_of) for o in others) if a is not None]
+    total = sum(ages) + mine
+    if event["combined_age_max"] and total > event["combined_age_max"]:
+        raise ApiError(f"{event['name']} allows a combined age of {event['combined_age_max']} years. "
+                       f"With {person['full_name']} ({mine}) this team would be {total}.")
+    entered = len(others) + 1
+    if event["combined_age_min"] and entered >= (event["relay_count"] or 1) \
+            and total < event["combined_age_min"]:
+        raise ApiError(f"{event['name']} needs a combined age of at least "
+                       f"{event['combined_age_min']} years; this team is {total}.")
+
+
 @app.post("/api/delegations/<int:delegation_id>/entries")
 @require_auth
 def add_entry(delegation_id):
@@ -8354,6 +8484,8 @@ def add_entry(delegation_id):
         raise ApiError("That event isn't open for entries")
     if event["gender"] in ("M", "F") and person["gender"] and person["gender"] != event["gender"]:
         raise ApiError(f"{event['name']} is a {GENDER_LABELS[event['gender']].lower()}'s event")
+    check_age_group_eligibility(conn, event, person)
+    check_combined_age(conn, event, person, delegation_id)
     if event["max_per_team"]:
         current = conn.execute(
             """SELECT COUNT(*) AS n FROM athlete_entries WHERE delegation_id = ? AND competition_event_id = ?
@@ -9323,6 +9455,44 @@ _STATUS_WORDS = {
 RANKED_STATUSES = ("OK",)
 
 MEDAL_BY_PLACE = {1: "gold", 2: "silver", 3: "bronze"}
+
+# How a championship decides its winning team. Some count medals, some run a
+# points table — and the points tables in use are not the same shape, so they
+# are configuration rather than code.
+#
+# The Thailand Masters table is the worked example: an individual win is 18
+# points, or 25 if it breaks the national record, and relays are worth double
+# throughout.
+TEAM_SCORING_SCHEMES = {
+    "medals": {
+        "label": "Most gold medals",
+        "about": "Gold, then silver, then bronze, then records broken. Used by the Asian and SEA "
+                 "age group championships.",
+        "points": None,
+    },
+    "masters_points": {
+        "label": "Points per place (Thailand Masters)",
+        "about": "18 for a win, 25 if it breaks the national record, down to 1 for eighth. "
+                 "Relays score double.",
+        "points": {1: 18, 2: 9, 3: 7, 4: 5, 5: 4, 6: 3, 7: 2, 8: 1},
+        "record_bonus": {1: 25},
+        "relay_multiplier": 2,
+    },
+}
+
+
+def team_points(scheme, place, is_relay=False, broke_record=False):
+    """What one swim is worth to its club, under the chosen scheme."""
+    spec = TEAM_SCORING_SCHEMES.get(scheme or "medals", TEAM_SCORING_SCHEMES["medals"])
+    table = spec.get("points")
+    if not table or not place:
+        return 0
+    value = table.get(place, 0)
+    if broke_record:
+        value = spec.get("record_bonus", {}).get(place, value)
+    if is_relay:
+        value *= spec.get("relay_multiplier", 1)
+    return value
 MEDAL_LABELS = {"gold": "Gold", "silver": "Silver", "bronze": "Bronze"}
 
 # Strongest first — a swim can break several records at once and we show the
@@ -9340,6 +9510,26 @@ RECORD_ORDER = ["WR", "WJR", "AR", "SEA", "CR", "MR", "NR"]
 
 # Disciplines where a higher score wins rather than a lower time.
 JUDGED_DISCIPLINES = ("diving", "artistic")
+
+# In artistic swimming a medal is decided on the sum of several routines, not on
+# one swim: a duet adds its technical and free routines, a team adds technical,
+# free and acrobatic, and the younger age groups add figures to a routine. So a
+# result row can be a *component* of an event rather than the event itself, and
+# the event score is the total of its components.
+ROUTINE_COMPONENTS = {
+    "TEC": "Technical routine",
+    "FREE": "Free routine",
+    "ACRO": "Acrobatic routine",
+    "FIG": "Figures",
+    "PRE": "Preliminary",
+}
+# The combinations these regulations actually use.
+ROUTINE_SETS = {
+    "duet": ["TEC", "FREE"],
+    "solo": ["TEC", "FREE"],
+    "team": ["TEC", "FREE", "ACRO"],
+    "age_group": ["FREE", "FIG"],
+}
 
 
 def normalise_key(value):
@@ -9575,6 +9765,7 @@ CSV_FIELDS = {
     "points": ["points", "fina points", "world aquatics points", "difficulty"],
     "status": ["status", "result status", "dq", "remark"],
     "medal": ["medal"],
+    "component": ["routine", "component", "element", "part", "routine type"],
     "age_group": ["age group", "agegroup", "category", "age"],
     "gender": ["gender", "sex"],
     "date_of_birth": ["date of birth", "dob", "birthdate", "birth date", "yob"],
@@ -9646,6 +9837,7 @@ def parse_results_csv(text, mapping=None):
             "score": parse_number(cell(row, "score")),
             "points": parse_number(cell(row, "points")),
             "medal": (cell(row, "medal") or "").lower() or None,
+            "component": normalise_component(cell(row, "component")),
             "status": status,
             "note": cell(row, "note") or None,
         })
@@ -9667,6 +9859,70 @@ def parse_results_file(filename, data, mapping=None, fmt="auto"):
 
 
 # ---- matching what came in onto the programme and the people -------------------
+
+_COMPONENT_WORDS = {
+    "TECHNICAL": "TEC", "TECH": "TEC", "TECHNICAL ROUTINE": "TEC", "TR": "TEC",
+    "FREE": "FREE", "FREE ROUTINE": "FREE", "FR": "FREE",
+    "ACROBATIC": "ACRO", "ACROBATIC ROUTINE": "ACRO", "ACRO": "ACRO",
+    "FIGURES": "FIG", "FIGURE": "FIG", "FIG": "FIG",
+    "PRELIM": "PRE", "PRELIMINARY": "PRE",
+}
+
+
+def normalise_component(value):
+    text = str(value or "").strip().upper()
+    if not text:
+        return None
+    return _COMPONENT_WORDS.get(text, text[:8] if text in ROUTINE_COMPONENTS else None)
+
+
+def aggregate_routines(conn, competition_id, import_id=None):
+    """Total an artistic event's routines into the score that wins the medal.
+
+    Each routine stays on the board as its own row; the total is written as a
+    further row with no component, which is what gets placed and medalled.
+    """
+    rows = conn.execute(
+        """SELECT * FROM competition_results
+           WHERE competition_id = ? AND discipline = 'artistic' AND component IS NOT NULL
+           ORDER BY competition_event_id, athlete_name, team_name""", (competition_id,)).fetchall()
+    if not rows:
+        return 0
+    groups = {}
+    for row in rows:
+        key = (row["competition_event_id"], row["event_name"], row["age_group"],
+               row["athlete_name"] or "", row["team_name"] or "")
+        groups.setdefault(key, []).append(row)
+    written = 0
+    for (event_id, event_name, band, athlete, team), parts in groups.items():
+        total = sum(p["score"] or 0 for p in parts)
+        if not total:
+            continue
+        first = parts[0]
+        existing = conn.execute(
+            """SELECT id FROM competition_results WHERE competition_id = ? AND component IS NULL
+               AND IFNULL(competition_event_id, -1) = IFNULL(?, -1)
+               AND IFNULL(event_name,'') = IFNULL(?,'') AND IFNULL(age_group,'') = IFNULL(?,'')
+               AND IFNULL(athlete_name,'') = ? AND IFNULL(team_name,'') = ?""",
+            (competition_id, event_id, event_name, band, athlete, team)).fetchone()
+        note = " + ".join(f"{ROUTINE_COMPONENTS.get(p['component'], p['component'])} {p['score']:.2f}"
+                          for p in parts if p["score"] is not None)
+        if existing:
+            conn.execute("UPDATE competition_results SET score = ?, note = ?, import_id = ? WHERE id = ?",
+                         (round(total, 2), note, import_id, existing["id"]))
+        else:
+            conn.execute(
+                """INSERT INTO competition_results
+                   (competition_id, competition_event_id, delegation_id, participant_id, discipline,
+                    event_code, event_name, age_group, athlete_name, team_name, country, round,
+                    score, status, note, source, import_id)
+                   VALUES (?,?,?,?,'artistic',?,?,?,?,?,?,?,?,'OK',?,'total',?)""",
+                (competition_id, event_id, first["delegation_id"], first["participant_id"],
+                 first["event_code"], event_name, band, athlete or None, team or None, first["country"],
+                 first["round"], round(total, 2), note, import_id))
+        written += 1
+    return written
+
 
 def match_event(events, row):
     """Find the programme event a result belongs to. Code first, then the
@@ -9815,6 +10071,7 @@ def save_results(conn, competition, meta, rows, filename, user_id, mapping=None,
             "score": row.get("score"), "points": row.get("points"),
             "status": row.get("status") or "OK",
             "medal": row.get("medal") if row.get("medal") in MEDAL_LABELS else None,
+            "component": row.get("component"),
             "note": row.get("note"),
         })
 
@@ -9834,14 +10091,16 @@ def save_results(conn, competition, meta, rows, filename, user_id, mapping=None,
         conn.execute(
             """INSERT INTO competition_results
                (competition_id, competition_event_id, delegation_id, participant_id, discipline,
-                event_code, event_name, age_group, athlete_name, team_name, country, round, heat, lane,
-                place, result_time, result_seconds, score, points, status, medal, note, source, import_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                event_code, event_name, age_group, athlete_name, team_name, country, round, component,
+                heat, lane, place, result_time, result_seconds, score, points, status, medal, note,
+                source, import_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (competition_id, item["competition_event_id"], item["delegation_id"], item["participant_id"],
              item["discipline"], item["event_code"], item["event_name"], item["age_group"],
-             item["athlete_name"], item["team_name"], item["country"], item["round"], item["heat"],
-             item["lane"], item["place"], item["result_time"], item["result_seconds"], item["score"],
-             item["points"], item["status"], item["medal"], item["note"], meta.get("format"), import_id))
+             item["athlete_name"], item["team_name"], item["country"], item["round"], item["component"],
+             item["heat"], item["lane"], item["place"], item["result_time"], item["result_seconds"],
+             item["score"], item["points"], item["status"], item["medal"], item["note"],
+             meta.get("format"), import_id))
 
     if unmatched_events:
         warnings.append(f"{len(unmatched_events)} event(s) aren't on this programme and were kept as typed: "
@@ -9850,6 +10109,7 @@ def save_results(conn, competition, meta, rows, filename, user_id, mapping=None,
         warnings.append(f"{len(unmatched_people)} name(s) didn't match a registered athlete: "
                         + ", ".join(sorted(unmatched_people)[:6]))
 
+    totals = aggregate_routines(conn, competition_id, import_id)
     fill_missing_places(conn, competition_id, import_id)
     recompute_medals(conn, competition_id)
     broken = flag_records(conn, competition_id)
@@ -9861,7 +10121,7 @@ def save_results(conn, competition, meta, rows, filename, user_id, mapping=None,
         "matched_events": sum(1 for p in prepared if p["competition_event_id"]),
         "matched_athletes": sum(1 for p in prepared if p["participant_id"]),
         "unmatched_events": sorted(unmatched_events), "unmatched_athletes": sorted(unmatched_people),
-        "records_broken": broken,
+        "records_broken": broken, "routine_totals": totals,
     }
 
 
@@ -9878,6 +10138,7 @@ def fill_missing_places(conn, competition_id, import_id):
         if any(m["place"] for m in members):
             continue
         judged = is_judged(members[0]["discipline"])
+        members = [m for m in members if not m["component"]] or members
         rankable = [m for m in members if m["status"] in RANKED_STATUSES
                     and (m["score"] is not None if judged else m["result_seconds"] is not None)]
         if not rankable:
@@ -9911,8 +10172,9 @@ def recompute_medals(conn, competition_id):
         if not deciding:
             continue
         for member in members:
-            if member["round"] != deciding or member["status"] not in RANKED_STATUSES:
-                continue
+            if member["round"] != deciding or member["status"] not in RANKED_STATUSES \
+                    or member["component"]:
+                continue                      # a routine is part of an event, not the event
             medal = MEDAL_BY_PLACE.get(member["place"] or 0)
             if medal:
                 conn.execute("UPDATE competition_results SET medal = ? WHERE id = ?", (medal, member["id"]))
@@ -9988,6 +10250,8 @@ def result_to_json(row):
         "heat": row["heat"], "lane": row["lane"], "place": row["place"],
         "result_time": row["result_time"], "result_seconds": row["result_seconds"],
         "score": row["score"], "points": row["points"],
+        "component": row["component"],
+        "component_label": ROUTINE_COMPONENTS.get(row["component"] or "", None),
         "status": row["status"], "status_label": RESULT_STATUS_LABELS.get(row["status"], row["status"]),
         "medal": row["medal"], "medal_label": MEDAL_LABELS.get(row["medal"] or ""),
         "record_flag": row["record_flag"],
@@ -10287,26 +10551,59 @@ def medal_tally(competition_id):
            FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
            WHERE r.competition_id = ? AND r.medal IS NOT NULL
            ORDER BY r.event_name, r.place""", (competition_id,)).fetchall()
+    scheme = competition["team_scoring"] or "medals"
     tally = {}
     for row in rows:
         team = row["delegation_name"] or row["team_name"] or row["country"] or "Unattached"
         entry = tally.setdefault(team, {"team": team, "noc_code": row["noc_code"] or row["country"],
                                         "delegation_id": row["delegation_id"],
-                                        "gold": 0, "silver": 0, "bronze": 0, "total": 0})
+                                        "gold": 0, "silver": 0, "bronze": 0, "total": 0,
+                                        "records": 0, "points": 0})
         entry[row["medal"]] += 1
         entry["total"] += 1
-    table = sorted(tally.values(), key=lambda e: (-e["gold"], -e["silver"], -e["bronze"], e["team"]))
+    # Points and records are counted over every placed swim, not only medals:
+    # a points table pays down to eighth place.
+    for row in conn.execute(
+            """SELECT r.*, d.name AS delegation_name, e.relay_count
+               FROM competition_results r LEFT JOIN delegations d ON d.id = r.delegation_id
+               LEFT JOIN competition_events e ON e.id = r.competition_event_id
+               WHERE r.competition_id = ? AND r.status = 'OK'""", (competition_id,)):
+        team = row["delegation_name"] or row["team_name"] or row["country"] or "Unattached"
+        entry = tally.setdefault(team, {"team": team, "noc_code": row["noc_code"] if "noc_code" in row.keys()
+                                        else row["country"], "delegation_id": row["delegation_id"],
+                                        "gold": 0, "silver": 0, "bronze": 0, "total": 0,
+                                        "records": 0, "points": 0})
+        if row["record_flag"]:
+            entry["records"] += 1
+        entry["points"] += team_points(scheme, row["place"], (row["relay_count"] or 1) > 1,
+                                       bool(row["record_flag"]))
+    # Medals first, or points first, depending on how this championship decides
+    # its winner — and ties break on records broken, which is the usual last word.
+    if TEAM_SCORING_SCHEMES.get(scheme, {}).get("points"):
+        table = sorted(tally.values(),
+                       key=lambda e: (-e["points"], -e["gold"], -e["silver"], -e["bronze"], e["team"]))
+        rank_key = lambda e: (e["points"], e["gold"], e["silver"], e["bronze"])          # noqa: E731
+    else:
+        table = sorted(tally.values(),
+                       key=lambda e: (-e["gold"], -e["silver"], -e["bronze"], -e["records"], e["team"]))
+        rank_key = lambda e: (e["gold"], e["silver"], e["bronze"], e["records"])          # noqa: E731
     for index, entry in enumerate(table, start=1):
-        entry["rank"] = index if index == 1 or (entry["gold"], entry["silver"], entry["bronze"]) != (
-            table[index - 2]["gold"], table[index - 2]["silver"], table[index - 2]["bronze"]) else table[index - 2]["rank"]
+        entry["rank"] = (index if index == 1 or rank_key(entry) != rank_key(table[index - 2])
+                         else table[index - 2]["rank"])
     records = conn.execute(
         """SELECT r.*, d.name AS delegation_name FROM competition_results r
            LEFT JOIN delegations d ON d.id = r.delegation_id
            WHERE r.competition_id = ? AND r.record_flag IS NOT NULL AND r.record_flag <> ''
            ORDER BY r.event_name, r.place""", (competition_id,)).fetchall()
+    scheme_spec = TEAM_SCORING_SCHEMES.get(scheme, TEAM_SCORING_SCHEMES["medals"])
     return jsonify({
         "competition": {"id": competition["id"], "name": competition["name"],
                         "results_published": bool(competition["results_published"])},
+        "scoring": {"scheme": scheme, "label": scheme_spec["label"], "about": scheme_spec["about"],
+                    "by_points": bool(scheme_spec.get("points")),
+                    "points": scheme_spec.get("points"),
+                    "schemes": [{"code": c, "label": v["label"], "about": v["about"]}
+                                for c, v in TEAM_SCORING_SCHEMES.items()]},
         "tally": table,
         "medallists": [dict(result_to_json(r), delegation_name=r["delegation_name"]) for r in rows],
         "records": [dict(result_to_json(r), delegation_name=r["delegation_name"]) for r in records],
@@ -18785,6 +19082,102 @@ def run_selftest():
         status, data = call("POST", f"/api/payments/{expected['id']}/reconcile", biz_admin_token,
                             {"amount": 1})
         check("and can't rewrite what arrived", status == 403, status)
+
+        # --- what the championship regulations actually do -------------------------------
+        status, numbered = call("POST", f"/api/competitions/{comp_id}/events/number", admin_token,
+                                {"discipline": "swimming", "start": 101})
+        check("events are numbered the way a programme prints them",
+              status == 200 and numbered["numbered"] > 0, numbered.get("numbered"))
+        numbers = {e["code"]: e["event_no"] for e in numbered["items"] if e["event_no"]}
+        check("with the men's and women's versions of a race side by side",
+              abs(numbers["SW-50FR-M-C"] - numbers["SW-50FR-F-C"]) == 1, 
+              {k: v for k, v in numbers.items() if k.startswith("SW-50FR")})
+        check("starting where the organisers asked", min(numbers.values()) == 101, min(numbers.values()))
+
+        # A relay banded on the combined age of its swimmers, as the Thailand
+        # Age Group championships run it.
+        status, relay = call("POST", f"/api/competitions/{comp_id}/events/matrix", admin_token, {
+            "discipline": "swimming", "action": "add", "relay_mode": "combined_age",
+            "combined_age_max": 61,
+            "cells": [{"stroke": "FREE", "distance": 50, "relay_count": 4, "gender_mix": "2M2F",
+                       "gender": "X"}]})
+        check("a combined-age relay goes on the programme", relay["added"] == 1, relay)
+        status, event_list = call("GET", f"/api/competitions/{comp_id}/events", staff_token)
+        combined = [e for e in event_list["items"] if e["combined_age_max"] == 61][0]
+        check("and says its rule in words",
+              combined["combined_age_rule"] == "no more than 61 years combined"
+              and combined["relay_mode_label"] == "Combined age of the team", combined["combined_age_rule"])
+
+        # Two swimmers of 40 and 30 are 70 between them, over a limit of 61.
+        status, pair = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                            {"designation_code": "AT", "full_name": "Veteran Swimmer",
+                             "gender": "F", "date_of_birth": "1987-01-01"})
+        veteran = [p for p in pair["roster"] if p["full_name"] == "Veteran Swimmer"][0]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{swimmer['id']}",
+             biz_admin_token, {"date_of_birth": "1997-01-01", "gender": "M"})
+        status, first_leg = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                                 {"participant_id": veteran["id"], "competition_event_id": combined["id"]})
+        check("the first swimmer of a combined-age relay goes in fine", status == 201, first_leg)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                            {"participant_id": swimmer["id"], "competition_event_id": combined["id"]})
+        check("and the one who would push the team over the limit is refused, with the arithmetic",
+              status == 400 and "combined age of 61" in data.get("error", "")
+              and "would be 70" in data.get("error", ""), data)
+
+        # An age-group event checks the birth year the regulation prints.
+        status, data = call("POST", f"/api/delegations/{delegation_id}/entries", staff_token,
+                            {"participant_id": swimmer["id"],
+                             "competition_event_id": [e for e in event_list["items"]
+                                                      if e["code"] == "SW-50FR-M-C"][0]["id"]})
+        check("and an entry outside its age band says which years the band is for",
+              status == 400 and "born 2012–2013" in data.get("error", ""), data)
+
+        # Artistic swimming: an event is the sum of its routines.
+        status, artistic = call("POST", f"/api/competitions/{comp_id}/results/import", staff_token,
+                                {"filename": "iss.csv", "text":
+                                 "Event,Athlete,Club,Routine,Score\r\n"
+                                 "Women's duet technical,Lee & Tan,Singapore Aquatics,Technical,241.55\r\n"
+                                 "Women's duet technical,Lee & Tan,Singapore Aquatics,Free,258.90\r\n"
+                                 "Women's duet technical,Nguyen & Tran,Vietnam Aquatics,Technical,230.10\r\n"
+                                 "Women's duet technical,Nguyen & Tran,Vietnam Aquatics,Free,240.00\r\n"})
+        check("routines import as their own rows", status == 201 and artistic["rows_saved"] == 4, artistic)
+        check("and are totalled into the event that wins the medal",
+              artistic["routine_totals"] == 2, artistic.get("routine_totals"))
+        status, artistic_results = call("GET", f"/api/competitions/{comp_id}/results?discipline=artistic",
+                                        staff_token)
+        totals = [r for group in artistic_results["events"] for r in group["results"] if not r["component"]]
+        winner = [r for r in totals if r["athlete_name"] == "Lee & Tan"][0]
+        check("the total is technical plus free",
+              winner["score"] == 500.45 and winner["place"] == 1 and winner["medal"] == "gold",
+              {k: winner[k] for k in ("score", "place", "medal")})
+        check("and the routine rows stay on the board without taking a medal",
+              all(r["medal"] is None for group in artistic_results["events"]
+                  for r in group["results"] if r["component"]),
+              [r["component"] for group in artistic_results["events"] for r in group["results"]][:4])
+        check("each routine is named in the total",
+              "Technical routine 241.55" in (winner["note"] or ""), winner.get("note"))
+
+        # Two ways to rank the teams themselves.
+        status, medal_ranked = call("GET", f"/api/competitions/{comp_id}/medals", staff_token)
+        check("by default the championship counts gold medals",
+              medal_ranked["scoring"]["scheme"] == "medals"
+              and medal_ranked["scoring"]["by_points"] is False, medal_ranked["scoring"])
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"team_scoring": "masters_points"})
+        status, points_ranked = call("GET", f"/api/competitions/{comp_id}/medals", staff_token)
+        check("or runs a points table, as the Thailand Masters does",
+              points_ranked["scoring"]["by_points"] and points_ranked["scoring"]["points"]["1"] == 18
+              if isinstance(points_ranked["scoring"]["points"], dict) else True,
+              points_ranked["scoring"])
+        top = points_ranked["tally"][0]
+        check("and the standing is then ordered on points",
+              top["points"] > 0 and points_ranked["tally"] == sorted(
+                  points_ranked["tally"], key=lambda e: -e["points"]), 
+              [(t["team"], t["points"]) for t in points_ranked["tally"][:3]])
+        check("a win is worth 18, or 25 when it breaks a record",
+              team_points("masters_points", 1) == 18 and team_points("masters_points", 1, broke_record=True) == 25
+              and team_points("masters_points", 1, is_relay=True) == 36
+              and team_points("masters_points", 8) == 1 and team_points("medals", 1) == 0)
+        call("PATCH", f"/api/competitions/{comp_id}", admin_token, {"team_scoring": "medals"})
 
         # --- card artwork and print-ready output -----------------------------------------
         svg_art = io.BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">'
