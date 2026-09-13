@@ -377,6 +377,40 @@ official entry form for lane allocation purposes" — so it does the arithmetic.
 - **A whole session seeds in one go**, and the result prints as a start list in
   CSV, Excel or PDF — one sheet per session, the sheet the referee holds.
 
+### Water polo, and the other team sports
+
+The portal handled individual events well and had nothing at all for a
+tournament, so a water polo competition was being run on paper beside it. The
+format is fully written down:
+
+> "If there are four (4) or five (5) teams participating, they shall play in
+> one (1) group with teams playing in a single round-robin league format. Three
+> (3) points will be awarded for a win, one (1) for a draw, and zero (0) for a
+> defeat. […] If there are six (6) or more teams participating, they shall be
+> divided into two (2) groups […] The winner of one group shall play the runner
+> up of the other group in semi-final 1 and the winner of the other group shall
+> play the runner of the first group in the semi-final 2. The winners of the
+> semi-finals will compete in a play-off […] The losers of the semi-finals will
+> compete in a play-off and the winner will be awarded the bronze medal."
+
+- **The draw follows those thresholds.** Four or five teams play as one group;
+  six or more split into two. Seeded teams snake across, which puts the first
+  seed in Group A and the second in Group B exactly as the regulation asks.
+- **Every team plays every other once**, in balanced rounds, with an odd number
+  of teams taking a bye and nobody nominally at home every time.
+- **The table is points, then goal difference, then goals scored, then the
+  match between the two teams** — which is the usual last word before a coin
+  toss and is at least decidable from what is on file. A forfeit is a result,
+  not a gap.
+- **The knockout is built from the finished tables**, crossing the groups, and
+  refuses to be built while a group match is outstanding. The play-offs wait by
+  name ("Winner of semi-final 1") until both semi-finals are played, then fill
+  themselves in.
+- **The medals go onto the same scoreboard as the swimming**, so one medal
+  tally covers the whole championship. With a single group there is no knockout
+  at all — the table decides — and the portal says so rather than inventing
+  one.
+
 ### The race card
 
 Seeding puts a name in every lane. What happened in that lane is the next thing
@@ -717,7 +751,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 713 checks: signup for both account types (and that signup
+database and runs 741 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

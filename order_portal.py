@@ -530,6 +530,55 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS tournament_groups (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT NOT NULL DEFAULT 'water_polo',
+    gender         TEXT NOT NULL DEFAULT 'M' CHECK (gender IN ('M','F','X')),
+    age_group      TEXT,
+    name           TEXT NOT NULL,
+    sort_order     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS tournament_teams (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    group_id       INTEGER REFERENCES tournament_groups(id),
+    delegation_id  INTEGER REFERENCES delegations(id),
+    team_name      TEXT NOT NULL,
+    noc_code       TEXT,
+    seed           INTEGER,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (group_id, team_name)
+);
+
+CREATE TABLE IF NOT EXISTS fixtures (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    discipline     TEXT NOT NULL DEFAULT 'water_polo',
+    gender         TEXT NOT NULL DEFAULT 'M' CHECK (gender IN ('M','F','X')),
+    age_group      TEXT,
+    group_id       INTEGER REFERENCES tournament_groups(id),
+    stage          TEXT NOT NULL DEFAULT 'group',
+    round_no       INTEGER,
+    match_no       INTEGER,
+    home_team_id   INTEGER REFERENCES tournament_teams(id),
+    away_team_id   INTEGER REFERENCES tournament_teams(id),
+    home_name      TEXT,
+    away_name      TEXT,
+    home_delegation_id INTEGER REFERENCES delegations(id),
+    away_delegation_id INTEGER REFERENCES delegations(id),
+    session_id     INTEGER REFERENCES competition_sessions(id),
+    scheduled_at   TEXT,
+    venue          TEXT,
+    home_score     INTEGER,
+    away_score     INTEGER,
+    status         TEXT NOT NULL DEFAULT 'scheduled'
+                   CHECK (status IN ('scheduled','played','forfeit_home','forfeit_away','cancelled')),
+    notes          TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS competition_meetings (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -991,6 +1040,10 @@ CREATE INDEX IF NOT EXISTS idx_heats_event ON heat_assignments(competition_event
 CREATE INDEX IF NOT EXISTS idx_heats_competition ON heat_assignments(competition_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_competition ON competition_sessions(competition_id);
 CREATE INDEX IF NOT EXISTS idx_meetings_competition ON competition_meetings(competition_id);
+CREATE INDEX IF NOT EXISTS idx_groups_competition ON tournament_groups(competition_id);
+CREATE INDEX IF NOT EXISTS idx_tteams_group ON tournament_teams(group_id);
+CREATE INDEX IF NOT EXISTS idx_fixtures_competition ON fixtures(competition_id);
+CREATE INDEX IF NOT EXISTS idx_fixtures_group ON fixtures(group_id);
 CREATE INDEX IF NOT EXISTS idx_attendance_meeting ON meeting_attendance(meeting_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
@@ -6966,6 +7019,576 @@ def set_competition_discipline(competition_id, discipline):
     conn.commit()
     row = conn.execute("SELECT * FROM competition_disciplines WHERE id = ?", (row_id,)).fetchone()
     return jsonify(discipline_limit_to_json(row))
+
+
+# --------------------------------------------------------------------------
+# Team sports: the draw, the group tables and the knockout
+#
+#   "If there are four (4) or five (5) teams participating, they shall play in
+#    one (1) group with teams playing in a single round-robin league format.
+#    Three (3) points will be awarded for a win, one (1) for a draw, and zero
+#    (0) for a defeat. At the end of the competition, the team ranked first
+#    with the highest points will be awarded the gold medal […]
+#
+#    If there are six (6) or more teams participating, they shall be divided
+#    into two (2) groups, with each team playing each other in a single
+#    round-robin league format within their own group. […] The winner of one
+#    group shall play the runner up of the other group in semi-final 1 and the
+#    winner of the other group shall play the runner of the first group in the
+#    semi-final 2. The winners of the semi-finals will compete in a play-off
+#    and the winner will be awarded the gold medal and the loser awarded the
+#    silver medal. The losers of the semi-finals will compete in a play-off and
+#    the winner will be awarded the bronze medal."
+#                                      — SEA Games water polo technical handbook
+#
+# Everything above the line is arithmetic on a list of team names. The portal
+# handled individual events well and had nothing at all for a tournament, so a
+# water polo competition was being run on paper beside it.
+# --------------------------------------------------------------------------
+
+MATCH_POINTS = {"win": 3, "draw": 1, "loss": 0}
+
+TOURNAMENT_STAGES = {
+    "group": "Group stage",
+    "semi_final": "Semi-final",
+    "final": "Final",
+    "bronze": "Bronze medal play-off",
+    "classification": "Classification",
+}
+
+
+def round_robin(names):
+    """Every team plays every other once, in balanced rounds.
+
+    The circle method: fix the first team, rotate the rest. With an odd number
+    of teams one sits out each round, which is what a bye is. Returns a list of
+    rounds, each a list of (home, away) pairs.
+    """
+    teams = list(names)
+    if len(teams) < 2:
+        return []
+    bye = None
+    if len(teams) % 2:
+        bye = object()
+        teams.append(bye)
+    half = len(teams) // 2
+    rounds = []
+    for index in range(len(teams) - 1):
+        pairs = []
+        for position in range(half):
+            home, away = teams[position], teams[-1 - position]
+            if bye in (home, away):
+                continue
+            # Alternate who is nominally at home, so no team is always first.
+            pairs.append((home, away) if index % 2 == 0 or position == 0 else (away, home))
+        rounds.append(pairs)
+        teams = [teams[0]] + [teams[-1]] + teams[1:-1]
+    return rounds
+
+
+def group_plan(count):
+    """How many groups, and how big — straight out of the regulation.
+
+    Four or five teams play as one group. Six or more split into two, as evenly
+    as they divide, with the odd team going into the first group.
+    """
+    if count < 2:
+        return []
+    if count <= 5:
+        return [count]
+    first = -(-count // 2)
+    return [first, count - first]
+
+
+def seed_into_groups(teams, sizes):
+    """Snake the seeds across the groups.
+
+    "The gold medal team shall be seeded in Group A and the second-placed team
+    seeded in Group B" — which is what snaking does for the first two, and
+    keeps the rest balanced after them.
+    """
+    groups = [[] for _ in sizes]
+    order, forward = list(range(len(sizes))), True
+    index = 0
+    for team in teams:
+        placed = False
+        while not placed:
+            for slot in (order if forward else list(reversed(order))):
+                if len(groups[slot]) < sizes[slot]:
+                    groups[slot].append(team)
+                    placed = True
+                    break
+            else:
+                placed = True                  # every group full; shouldn't happen
+            forward = not forward
+        index += 1
+    return groups
+
+
+def group_standings(conn, group_id):
+    """The table, ordered the way the regulation orders it.
+
+    Points first, then goal difference, then goals scored, then the result
+    between the teams themselves — which is the usual last word before a coin
+    toss, and is at least decidable from what is on file.
+    """
+    teams = conn.execute(
+        "SELECT * FROM tournament_teams WHERE group_id = ? ORDER BY sort_order, id",
+        (group_id,)).fetchall()
+    table = {t["id"]: {"team_id": t["id"], "team": t["team_name"], "noc_code": t["noc_code"],
+                       "delegation_id": t["delegation_id"], "seed": t["seed"],
+                       "played": 0, "won": 0, "drawn": 0, "lost": 0,
+                       "goals_for": 0, "goals_against": 0, "points": 0} for t in teams}
+    played = conn.execute(
+        """SELECT * FROM fixtures WHERE group_id = ? AND status IN ('played','forfeit_home','forfeit_away')""",
+        (group_id,)).fetchall()
+    head_to_head = {}
+    for match in played:
+        home, away = table.get(match["home_team_id"]), table.get(match["away_team_id"])
+        if not home or not away:
+            continue
+        home_goals, away_goals = (match["home_score"] or 0), (match["away_score"] or 0)
+        if match["status"] == "forfeit_home":
+            home_goals, away_goals = 0, max(away_goals, 5)     # a walkover is still a result
+        elif match["status"] == "forfeit_away":
+            home_goals, away_goals = max(home_goals, 5), 0
+        for side, scored, conceded in ((home, home_goals, away_goals),
+                                       (away, away_goals, home_goals)):
+            side["played"] += 1
+            side["goals_for"] += scored
+            side["goals_against"] += conceded
+            if scored > conceded:
+                side["won"] += 1
+                side["points"] += MATCH_POINTS["win"]
+            elif scored == conceded:
+                side["drawn"] += 1
+                side["points"] += MATCH_POINTS["draw"]
+            else:
+                side["lost"] += 1
+                side["points"] += MATCH_POINTS["loss"]
+        head_to_head[(home["team_id"], away["team_id"])] = home_goals - away_goals
+        head_to_head[(away["team_id"], home["team_id"])] = away_goals - home_goals
+
+    rows = list(table.values())
+    for row in rows:
+        row["goal_difference"] = row["goals_for"] - row["goals_against"]
+    rows.sort(key=lambda r: (-r["points"], -r["goal_difference"], -r["goals_for"], r["team"]))
+    # Where two teams are still level, the match between them decides.
+    for index in range(len(rows) - 1):
+        a, b = rows[index], rows[index + 1]
+        if (a["points"], a["goal_difference"], a["goals_for"]) != \
+                (b["points"], b["goal_difference"], b["goals_for"]):
+            continue
+        margin = head_to_head.get((a["team_id"], b["team_id"]))
+        if margin is not None and margin < 0:
+            rows[index], rows[index + 1] = b, a
+    for position, row in enumerate(rows, start=1):
+        row["position"] = position
+        row["decided"] = all(r["played"] == len(rows) - 1 for r in rows) and len(rows) > 1
+    return rows
+
+
+def fixture_to_json(row):
+    return {
+        "id": row["id"], "competition_id": row["competition_id"], "discipline": row["discipline"],
+        "gender": row["gender"], "gender_label": GENDER_LABELS.get(row["gender"], row["gender"]),
+        "group_id": row["group_id"], "stage": row["stage"],
+        "stage_label": TOURNAMENT_STAGES.get(row["stage"], row["stage"]),
+        "round_no": row["round_no"], "match_no": row["match_no"],
+        "home_team_id": row["home_team_id"], "away_team_id": row["away_team_id"],
+        "home_name": row["home_name"], "away_name": row["away_name"],
+        "home_delegation_id": row["home_delegation_id"],
+        "away_delegation_id": row["away_delegation_id"],
+        "scheduled_at": row["scheduled_at"], "venue": row["venue"],
+        "home_score": row["home_score"], "away_score": row["away_score"],
+        "status": row["status"], "notes": row["notes"],
+        "group_name": row["group_name"] if "group_name" in row.keys() else None,
+        "result": (f"{row['home_score']}-{row['away_score']}"
+                   if row["status"] == "played" and row["home_score"] is not None else None),
+    }
+
+
+def make_draw(conn, competition, discipline, gender, entries, age_group=None):
+    """Make the draw: groups, teams into them, and every fixture.
+
+    `entries` is a list of dicts with at least a team name, optionally a
+    delegation and a seed. Seeded teams are placed first and snaked across the
+    groups, which is how "the gold medal team in Group A, the second-placed
+    team in Group B" comes out.
+    """
+    conn.execute(
+        """DELETE FROM fixtures WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '')""",
+        (competition["id"], discipline, gender, age_group))
+    old = [r["id"] for r in conn.execute(
+        """SELECT id FROM tournament_groups WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '')""",
+        (competition["id"], discipline, gender, age_group))]
+    if old:
+        marks = ",".join("?" * len(old))
+        conn.execute(f"DELETE FROM tournament_teams WHERE group_id IN ({marks})", old)
+        conn.execute(f"DELETE FROM tournament_groups WHERE id IN ({marks})", old)
+
+    ordered = sorted(entries, key=lambda e: (e.get("seed") is None, e.get("seed") or 0,
+                                             e.get("team_name") or ""))
+    sizes = group_plan(len(ordered))
+    if not sizes:
+        raise ApiError("A tournament needs at least two teams")
+    drawn = seed_into_groups(ordered, sizes)
+
+    made, match_no = [], 0
+    for index, members in enumerate(drawn):
+        name = f"Group {chr(ord('A') + index)}" if len(sizes) > 1 else "Group A"
+        group_id = conn.execute(
+            """INSERT INTO tournament_groups (competition_id, discipline, gender, age_group, name,
+                   sort_order) VALUES (?,?,?,?,?,?)""",
+            (competition["id"], discipline, gender, age_group, name, index)).lastrowid
+        ids = {}
+        for position, entry in enumerate(members):
+            ids[position] = conn.execute(
+                """INSERT INTO tournament_teams (competition_id, group_id, delegation_id, team_name,
+                       noc_code, seed, sort_order) VALUES (?,?,?,?,?,?,?)""",
+                (competition["id"], group_id, entry.get("delegation_id"), entry["team_name"],
+                 entry.get("noc_code"), entry.get("seed"), position)).lastrowid
+        for round_no, pairs in enumerate(round_robin(range(len(members))), start=1):
+            for home, away in pairs:
+                match_no += 1
+                conn.execute(
+                    """INSERT INTO fixtures (competition_id, discipline, gender, age_group, group_id,
+                           stage, round_no, match_no, home_team_id, away_team_id, home_name,
+                           away_name, home_delegation_id, away_delegation_id, venue)
+                       VALUES (?,?,?,?,?,'group',?,?,?,?,?,?,?,?,?)""",
+                    (competition["id"], discipline, gender, age_group, group_id, round_no, match_no,
+                     ids[home], ids[away], members[home]["team_name"], members[away]["team_name"],
+                     members[home].get("delegation_id"), members[away].get("delegation_id"),
+                     competition["venue"]))
+        made.append({"group_id": group_id, "name": name,
+                     "teams": [m["team_name"] for m in members]})
+    return {"groups": made, "matches": match_no,
+            "format": ("one group, single round-robin" if len(sizes) == 1
+                       else "two groups, single round-robin, then semi-finals and play-offs")}
+
+
+def build_knockout(conn, competition, discipline, gender, age_group=None):
+    """Semi-finals from the group tables, then the two play-offs.
+
+    "The winner of one group shall play the runner up of the other group in
+    semi-final 1 and the winner of the other group shall play the runner of the
+    first group in the semi-final 2." With a single group there is no knockout
+    at all — the table decides the medals — and this says so rather than
+    inventing one.
+    """
+    groups = conn.execute(
+        """SELECT * FROM tournament_groups WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '') ORDER BY sort_order, id""",
+        (competition["id"], discipline, gender, age_group)).fetchall()
+    if len(groups) < 2:
+        raise ApiError("With one group the table decides the medals — there is no knockout stage")
+    tables = [group_standings(conn, group["id"]) for group in groups]
+    for group, table in zip(groups, tables):
+        outstanding = conn.execute(
+            "SELECT COUNT(*) AS n FROM fixtures WHERE group_id = ? AND status = 'scheduled'",
+            (group["id"],)).fetchone()["n"]
+        if outstanding:
+            raise ApiError(f"{group['name']} still has {outstanding} match(es) to play")
+        if len(table) < 2:
+            raise ApiError(f"{group['name']} has too few teams for a semi-final")
+    conn.execute(
+        """DELETE FROM fixtures WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '') AND stage != 'group'""",
+        (competition["id"], discipline, gender, age_group))
+    highest = conn.execute(
+        """SELECT IFNULL(MAX(match_no), 0) AS n FROM fixtures WHERE competition_id = ?
+           AND discipline = ? AND gender = ?""",
+        (competition["id"], discipline, gender)).fetchone()["n"]
+
+    def add(stage, home, away, match_no, home_name=None, away_name=None):
+        return conn.execute(
+            """INSERT INTO fixtures (competition_id, discipline, gender, age_group, stage, match_no,
+                   home_team_id, away_team_id, home_name, away_name, home_delegation_id,
+                   away_delegation_id, venue)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (competition["id"], discipline, gender, age_group, stage, match_no,
+             home["team_id"] if home else None, away["team_id"] if away else None,
+             home["team"] if home else home_name, away["team"] if away else away_name,
+             home["delegation_id"] if home else None, away["delegation_id"] if away else None,
+             competition["venue"])).lastrowid
+
+    first, second = tables[0], tables[1]
+    semis = [add("semi_final", first[0], second[1], highest + 1),
+             add("semi_final", second[0], first[1], highest + 2)]
+    final = add("final", None, None, highest + 3,
+                home_name="Winner of semi-final 1", away_name="Winner of semi-final 2")
+    bronze = add("bronze", None, None, highest + 4,
+                 home_name="Loser of semi-final 1", away_name="Loser of semi-final 2")
+    return {"semi_finals": semis, "final": final, "bronze": bronze,
+            "seeded_from": [[row["team"] for row in table[:2]] for table in tables]}
+
+
+def fill_knockout_places(conn, competition_id, discipline, gender, age_group=None):
+    """Once the semi-finals are played, put the names into the play-offs."""
+    semis = conn.execute(
+        """SELECT * FROM fixtures WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '') AND stage = 'semi_final'
+           ORDER BY match_no""", (competition_id, discipline, gender, age_group)).fetchall()
+    if len(semis) != 2 or any(s["status"] != "played" for s in semis):
+        return 0
+    winners, losers = [], []
+    for semi in semis:
+        home_won = (semi["home_score"] or 0) > (semi["away_score"] or 0)
+        winners.append(("home" if home_won else "away", semi))
+        losers.append(("away" if home_won else "home", semi))
+
+    def side(pick):
+        which, semi = pick
+        return {"team_id": semi[f"{which}_team_id"], "name": semi[f"{which}_name"],
+                "delegation_id": semi[f"{which}_delegation_id"]}
+
+    filled = 0
+    for stage, picks in (("final", winners), ("bronze", losers)):
+        match = conn.execute(
+            """SELECT * FROM fixtures WHERE competition_id = ? AND discipline = ? AND gender = ?
+               AND IFNULL(age_group, '') = IFNULL(?, '') AND stage = ?""",
+            (competition_id, discipline, gender, age_group, stage)).fetchone()
+        if not match or match["status"] == "played":
+            continue
+        home, away = side(picks[0]), side(picks[1])
+        conn.execute(
+            """UPDATE fixtures SET home_team_id = ?, away_team_id = ?, home_name = ?, away_name = ?,
+                   home_delegation_id = ?, away_delegation_id = ? WHERE id = ?""",
+            (home["team_id"], away["team_id"], home["name"], away["name"],
+             home["delegation_id"], away["delegation_id"], match["id"]))
+        filled += 1
+    return filled
+
+
+def tournament_medals(conn, competition, discipline, gender, age_group=None):
+    """Who finished where, once everything that decides it has been played.
+
+    With two groups the play-offs decide it; with one, the table does — "the
+    team ranked first with the highest points will be awarded the gold medal,
+    the team ranked second awarded the silver medal and the team ranked third
+    awarded the bronze medal".
+    """
+    groups = conn.execute(
+        """SELECT * FROM tournament_groups WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '') ORDER BY sort_order, id""",
+        (competition["id"], discipline, gender, age_group)).fetchall()
+    if not groups:
+        return []
+    if len(groups) == 1:
+        table = group_standings(conn, groups[0]["id"])
+        if not table or not table[0]["decided"]:
+            return []
+        return [dict(row, medal=medal) for row, medal
+                in zip(table[:3], ("gold", "silver", "bronze"))]
+    medals = []
+    for stage, pair in (("final", ("gold", "silver")), ("bronze", ("bronze", None))):
+        match = conn.execute(
+            """SELECT * FROM fixtures WHERE competition_id = ? AND discipline = ? AND gender = ?
+               AND IFNULL(age_group, '') = IFNULL(?, '') AND stage = ? AND status = 'played'""",
+            (competition["id"], discipline, gender, age_group, stage)).fetchone()
+        if not match:
+            continue
+        home_won = (match["home_score"] or 0) > (match["away_score"] or 0)
+        winner = ("home" if home_won else "away")
+        loser = ("away" if home_won else "home")
+        for which, medal in ((winner, pair[0]), (loser, pair[1])):
+            if not medal:
+                continue
+            medals.append({"team": match[f"{which}_name"],
+                           "delegation_id": match[f"{which}_delegation_id"],
+                           "team_id": match[f"{which}_team_id"], "medal": medal})
+    return medals
+
+
+@app.get("/api/competitions/<int:competition_id>/tournament")
+@require_auth
+def get_tournament(competition_id):
+    """The groups, the tables, the fixtures and where the medals stand."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    discipline = request.args.get("discipline") or "water_polo"
+    gender = (request.args.get("gender") or "M").upper()
+    age_group = request.args.get("age_group")
+    groups = conn.execute(
+        """SELECT * FROM tournament_groups WHERE competition_id = ? AND discipline = ? AND gender = ?
+           AND IFNULL(age_group, '') = IFNULL(?, '') ORDER BY sort_order, id""",
+        (competition_id, discipline, gender, age_group)).fetchall()
+    fixtures = conn.execute(
+        """SELECT f.*, g.name AS group_name FROM fixtures f
+           LEFT JOIN tournament_groups g ON g.id = f.group_id
+           WHERE f.competition_id = ? AND f.discipline = ? AND f.gender = ?
+             AND IFNULL(f.age_group, '') = IFNULL(?, '')
+           ORDER BY f.stage != 'group', f.round_no, f.match_no, f.id""",
+        (competition_id, discipline, gender, age_group)).fetchall()
+    return jsonify({
+        "discipline": discipline,
+        "discipline_label": DISCIPLINES.get(discipline, {}).get("label", discipline),
+        "gender": gender, "gender_label": GENDER_LABELS.get(gender, gender),
+        "age_group": age_group,
+        "groups": [{"id": group["id"], "name": group["name"],
+                    "standings": group_standings(conn, group["id"])} for group in groups],
+        "fixtures": [fixture_to_json(f) for f in fixtures],
+        "stages": TOURNAMENT_STAGES,
+        "points": MATCH_POINTS,
+        "medals": tournament_medals(conn, competition, discipline, gender, age_group),
+        "outstanding": sum(1 for f in fixtures if f["status"] == "scheduled"),
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/tournament/draw")
+@require_auth
+@require_role(*STAFF_ROLES)
+def draw_tournament(competition_id):
+    """Make the draw. Teams come from the registered delegations unless named."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    discipline = data.get("discipline") or "water_polo"
+    if discipline not in DISCIPLINES:
+        raise ApiError(f"Discipline must be one of {', '.join(DISCIPLINES)}")
+    gender = (data.get("gender") or "M").upper()
+    if gender not in ("M", "F", "X"):
+        raise ApiError("Gender must be M, F or X")
+    age_group = clean_text(data.get("age_group"), max_length=40) or None
+
+    entries = []
+    for item in (data.get("teams") or []):
+        if isinstance(item, str):
+            entries.append({"team_name": clean_text(item, "Team", required=True, max_length=120)})
+            continue
+        name = clean_text(item.get("team_name"), max_length=120)
+        delegation_id = item.get("delegation_id")
+        if delegation_id and not name:
+            row = conn.execute("SELECT name, noc_code FROM delegations WHERE id = ? AND competition_id = ?",
+                               (delegation_id, competition_id)).fetchone()
+            if not row:
+                raise ApiError("One of those teams is not registered for this competition")
+            name = row["name"]
+            item.setdefault("noc_code", row["noc_code"])
+        if not name:
+            raise ApiError("Every team in the draw needs a name")
+        entries.append({"team_name": name, "delegation_id": delegation_id,
+                        "noc_code": clean_text(item.get("noc_code"), max_length=8) or None,
+                        "seed": int(item["seed"]) if item.get("seed") not in (None, "") else None})
+    if not entries:
+        # Nothing named: draw every team registered for the competition.
+        entries = [{"team_name": r["name"], "delegation_id": r["id"], "noc_code": r["noc_code"]}
+                   for r in conn.execute(
+                       "SELECT * FROM delegations WHERE competition_id = ? ORDER BY name",
+                       (competition_id,))]
+    result = make_draw(conn, competition, discipline, gender, entries, age_group)
+    audit(conn, "tournament.draw", "competition", competition_id,
+          f"{discipline} {gender}: {len(entries)} teams, {result['matches']} matches")
+    conn.commit()
+    return jsonify(result), 201
+
+
+@app.patch("/api/fixtures/<int:fixture_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_fixture(fixture_id):
+    """Record a score, or move a match.
+
+    Filing a result re-reads the group table, fills the play-offs in once the
+    semi-finals are done, and puts the medals on the scoreboard when the final
+    is played — the same closing of the loop the race card does for a swim.
+    """
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM fixtures WHERE id = ?", (fixture_id,)).fetchone()
+    if not row:
+        raise NotFound("Fixture not found")
+    competition = load_competition(conn, row["competition_id"])
+    fields = {}
+    for key in ("home_score", "away_score"):
+        if key in data:
+            fields[key] = (None if str(data[key]).strip() in ("", "None")
+                           else max(0, int(data[key])))
+    if "status" in data:
+        if data["status"] not in ("scheduled", "played", "forfeit_home", "forfeit_away", "cancelled"):
+            raise ApiError("Unknown fixture status")
+        fields["status"] = data["status"]
+    elif fields.get("home_score") is not None and fields.get("away_score") is not None:
+        fields["status"] = "played"
+    for key, length in (("scheduled_at", 25), ("venue", 160), ("notes", 400)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), key, max_length=length) or None
+    if "session_id" in data:
+        fields["session_id"] = int(data["session_id"]) if data["session_id"] else None
+    if fields.get("status") == "played" and (
+            fields.get("home_score", row["home_score"]) is None
+            or fields.get("away_score", row["away_score"]) is None):
+        raise ApiError("A played match needs both scores")
+    if fields:
+        conn.execute(f"UPDATE fixtures SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                     list(fields.values()) + [fixture_id])
+    filled = fill_knockout_places(conn, row["competition_id"], row["discipline"], row["gender"],
+                                  row["age_group"])
+    medals = tournament_medals(conn, competition, row["discipline"], row["gender"], row["age_group"])
+    audit(conn, "fixture.update", "fixture", fixture_id,
+          f"{row['home_name']} v {row['away_name']}: {fields.get('home_score', row['home_score'])}"
+          f"-{fields.get('away_score', row['away_score'])}")
+    conn.commit()
+    updated = conn.execute(
+        """SELECT f.*, g.name AS group_name FROM fixtures f
+           LEFT JOIN tournament_groups g ON g.id = f.group_id WHERE f.id = ?""",
+        (fixture_id,)).fetchone()
+    standings = (group_standings(conn, row["group_id"]) if row["group_id"] else [])
+    return jsonify({"fixture": fixture_to_json(updated), "standings": standings,
+                    "knockout_filled": filled, "medals": medals})
+
+
+@app.post("/api/competitions/<int:competition_id>/tournament/knockout")
+@require_auth
+@require_role(*STAFF_ROLES)
+def make_knockout(competition_id):
+    """Build the semi-finals and the two play-offs from the group tables."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    result = build_knockout(conn, competition, data.get("discipline") or "water_polo",
+                            (data.get("gender") or "M").upper(),
+                            clean_text(data.get("age_group"), max_length=40) or None)
+    audit(conn, "tournament.knockout", "competition", competition_id,
+          f"{len(result['semi_finals'])} semi-final(s)")
+    conn.commit()
+    return jsonify(result), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/tournament/publish")
+@require_auth
+@require_role(*STAFF_ROLES)
+def publish_tournament_medals(competition_id):
+    """Put the tournament's medals onto the scoreboard beside the swimming."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    discipline = data.get("discipline") or "water_polo"
+    gender = (data.get("gender") or "M").upper()
+    age_group = clean_text(data.get("age_group"), max_length=40) or None
+    medals = tournament_medals(conn, competition, discipline, gender, age_group)
+    if not medals:
+        raise ApiError("Nothing is decided yet — the medals come from the play-offs, or from the "
+                       "table once every match in the group has been played")
+    label = (f"{DISCIPLINES.get(discipline, {}).get('label', discipline)} "
+             f"{GENDER_LABELS.get(gender, gender)}" + (f" {age_group}" if age_group else ""))
+    conn.execute(
+        """DELETE FROM competition_results WHERE competition_id = ? AND discipline = ?
+           AND event_name = ? AND source = 'tournament'""",
+        (competition_id, discipline, label))
+    for place, entry in enumerate(medals, start=1):
+        conn.execute(
+            """INSERT INTO competition_results (competition_id, delegation_id, discipline, event_code,
+                   event_name, age_group, team_name, round, place, status, medal, source)
+               VALUES (?,?,?,?,?,?,?,'FIN',?,'OK',?,'tournament')""",
+            (competition_id, entry.get("delegation_id"), discipline,
+             f"{discipline.upper()[:2]}-{gender}", label, age_group, entry["team"],
+             place, entry["medal"]))
+    audit(conn, "tournament.publish", "competition", competition_id, f"{len(medals)} medal(s)")
+    conn.commit()
+    return jsonify({"published": len(medals), "event": label, "medals": medals})
 
 
 # ---- the meetings a championship runs on ------------------------------------
@@ -18376,6 +18999,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
       <button data-pane="timetable">Timetable</button>
+      <button data-pane="tournament">Tournament</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -18641,6 +19265,50 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="tt-list"></div>
         <div id="tt-loose"></div>
         <div id="tt-assign-error" class="field-error" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="pane-tournament" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>The draw</h2>
+          <span class="muted">Water polo and the other team sports</span></div>
+        <p class="muted" style="margin-top:-6px;">"If there are four (4) or five (5) teams
+          participating, they shall play in one (1) group with teams playing in a single round-robin
+          league format. […] If there are six (6) or more teams, they shall be divided into two (2)
+          groups […] The winner of one group shall play the runner up of the other group in
+          semi-final 1." The draw follows those thresholds; the seeded teams go into Group A and
+          Group B in that order.</p>
+        <div class="grid-3">
+          <div><label for="to-discipline">Discipline</label><select id="to-discipline"></select></div>
+          <div><label for="to-gender">Competition</label><select id="to-gender">
+            <option value="M">Men</option><option value="F">Women</option>
+            <option value="X">Mixed</option></select></div>
+          <div><label for="to-age">Age group <span class="muted">(optional)</span></label>
+            <input id="to-age" type="text" /></div>
+        </div>
+        <label for="to-teams">Teams, one per line — put the seeds first</label>
+        <textarea id="to-teams" rows="4"
+          placeholder="Thailand&#10;Singapore&#10;Malaysia&#10;Indonesia"></textarea>
+        <div class="actions">
+          <button class="small" id="to-fill-btn">Use the registered teams</button>
+          <button class="small primary" id="to-draw-btn">Make the draw</button>
+          <button class="small" id="to-load-btn">Show the board</button>
+        </div>
+        <div class="muted" style="font-size:12.5px;">Drawing again replaces the groups and every
+          fixture, results included — so draw once the entries are final.</div>
+        <div id="to-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card" id="to-board-card" style="display:none;">
+        <div class="card-head"><h2 id="to-title"></h2><span class="muted" id="to-note"></span></div>
+        <div id="to-standings"></div>
+        <div id="to-fixtures"></div>
+        <div class="actions">
+          <button class="small" id="to-knockout-btn">Build the semi-finals</button>
+          <button class="small primary" id="to-publish-btn">Put the medals on the scoreboard</button>
+        </div>
+        <div id="to-board-error" class="field-error" style="display:none"></div>
+        <div id="to-board-ok" class="field-ok" style="display:none"></div>
       </div>
     </div>
 
@@ -19474,6 +20142,79 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("mt-list-error", e.message); }
     }
 
+    /* ---------- the tournament board ---------- */
+    let tournament = null;
+
+    function tournamentQuery() {
+      const age = $("to-age").value.trim();
+      return `discipline=${$("to-discipline").value}&gender=${$("to-gender").value}`
+        + (age ? `&age_group=${encodeURIComponent(age)}` : "");
+    }
+
+    async function loadTournament() {
+      try {
+        tournament = await api(`/api/competitions/${competitionId}/tournament?${tournamentQuery()}`);
+        const any = tournament.groups.length || tournament.fixtures.length;
+        show("to-board-card", !!any);
+        if (!any) return;
+        $("to-title").textContent =
+          `${tournament.discipline_label} — ${tournament.gender_label}`
+          + (tournament.age_group ? ` ${tournament.age_group}` : "");
+        $("to-note").textContent = tournament.outstanding
+          ? `${tournament.outstanding} match(es) still to play`
+          : (tournament.medals.length ? "decided" : "every match played");
+        $("to-standings").innerHTML = tournament.groups.map((g) => `
+          <h3 style="margin:14px 0 4px;">${esc(g.name)}</h3>
+          <table class="data"><thead><tr><th style="width:30px;"></th><th>Team</th>
+            <th class="num">P</th><th class="num">W</th><th class="num">D</th><th class="num">L</th>
+            <th class="num">GF</th><th class="num">GA</th><th class="num">GD</th>
+            <th class="num">Pts</th></tr></thead><tbody>${g.standings.map((r) => `<tr>
+            <td class="muted">${r.position}</td>
+            <td>${esc(r.team)}${r.noc_code ? ` <span class="muted">${esc(r.noc_code)}</span>` : ""}</td>
+            <td class="num">${r.played}</td><td class="num">${r.won}</td>
+            <td class="num">${r.drawn}</td><td class="num">${r.lost}</td>
+            <td class="num">${r.goals_for}</td><td class="num">${r.goals_against}</td>
+            <td class="num">${r.goal_difference > 0 ? "+" : ""}${r.goal_difference}</td>
+            <td class="num"><strong>${r.points}</strong></td></tr>`).join("")}</tbody></table>`).join("");
+
+        const byStage = {};
+        tournament.fixtures.forEach((f) => (byStage[f.stage] ||= []).push(f));
+        $("to-fixtures").innerHTML = Object.entries(byStage).map(([stage, list]) => `
+          <h3 style="margin:16px 0 4px;">${esc(tournament.stages[stage] || stage)}</h3>
+          <table class="data"><thead><tr><th style="width:40px;">#</th><th>Match</th>
+            <th style="width:80px;">Home</th><th style="width:80px;">Away</th>
+            <th>Status</th></tr></thead><tbody>${list.map((f) => `<tr>
+            <td class="muted">${f.match_no || ""}</td>
+            <td>${esc(f.home_name || "—")} <span class="muted">v</span> ${esc(f.away_name || "—")}
+              ${f.group_name ? `<div class="muted">${esc(f.group_name)}</div>` : ""}</td>
+            <td><input type="number" min="0" data-goals="${f.id}:home"
+                 value="${f.home_score ?? ""}" style="width:64px;" ${f.home_team_id ? "" : "disabled"} /></td>
+            <td><input type="number" min="0" data-goals="${f.id}:away"
+                 value="${f.away_score ?? ""}" style="width:64px;" ${f.away_team_id ? "" : "disabled"} /></td>
+            <td>${f.status === "played"
+              ? `<span class="muted">${esc(f.result)}</span>`
+              : `<button class="small" data-file="${f.id}">File the score</button>`}</td>
+          </tr>`).join("")}</tbody></table>`).join("");
+
+        $("to-fixtures").querySelectorAll("[data-file]").forEach((b) =>
+          b.addEventListener("click", () => guard("to-board-error", async () => {
+            const id = b.dataset.file;
+            const home = document.querySelector(`[data-goals="${id}:home"]`).value;
+            const away = document.querySelector(`[data-goals="${id}:away"]`).value;
+            if (home === "" || away === "") {
+              showError("to-board-error", "A played match needs both scores."); return;
+            }
+            const filed = await api(`/api/fixtures/${id}`, { method: "PATCH",
+              body: JSON.stringify({ home_score: Number(home), away_score: Number(away) }) });
+            await loadTournament();
+            if (filed.knockout_filled) {
+              $("to-board-ok").textContent = "Both semi-finals are in — the play-offs now have names.";
+              show("to-board-ok", true);
+            }
+          })));
+      } catch (e) { showError("to-error", e.message); }
+    }
+
     /* ---------- the timetable ---------- */
     let timetable = null;
 
@@ -19781,7 +20522,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "startlists", "withdrawals", "reports"]
+         "timetable", "tournament", "startlists", "withdrawals", "reports"]
           .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") { await loadPhases(); await loadMeetings(); }
@@ -19794,6 +20535,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "teams") await loadTeams();
         if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
         if (btn.dataset.pane === "timetable") await loadTimetable();
+        if (btn.dataset.pane === "tournament") await loadTournament();
         if (btn.dataset.pane === "startlists") await loadStartLists();
         if (btn.dataset.pane === "programme") await loadJudges();
       });
@@ -19857,6 +20599,52 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       ["mt-venue", "mt-link", "mt-language"].forEach((id) => { $(id).value = ""; });
       await loadMeetings();
       await loadCompetition();
+    }));
+
+    $("to-fill-btn").addEventListener("click", () => guard("to-error", async () => {
+      const data = await api(`/api/delegations?competition_id=${competitionId}`);
+      $("to-teams").value = (data.items || []).map((d) => d.name).join("\n");
+    }));
+
+    $("to-draw-btn").addEventListener("click", () => guard("to-error", async () => {
+      const teams = $("to-teams").value.split("\n").map((t) => t.trim()).filter(Boolean);
+      if (teams.length < 2) { showError("to-error", "A tournament needs at least two teams."); return; }
+      if (!confirm(`Draw ${teams.length} teams? Any existing groups, fixtures and results for this `
+        + `competition are replaced.`)) return;
+      const result = await api(`/api/competitions/${competitionId}/tournament/draw`,
+        { method: "POST", body: JSON.stringify({
+            discipline: $("to-discipline").value, gender: $("to-gender").value,
+            age_group: $("to-age").value || null,
+            teams: teams.map((name, index) => ({ team_name: name, seed: index < 2 ? index + 1 : null })),
+          }) });
+      await loadTournament();
+      showError("to-error", `${result.format}: ${result.matches} match(es) across `
+        + `${result.groups.length} group(s).`);
+    }));
+
+    $("to-load-btn").addEventListener("click", () => guard("to-error", loadTournament));
+    $("to-gender").addEventListener("change", () => guard("to-error", loadTournament));
+    $("to-discipline").addEventListener("change", () => guard("to-error", loadTournament));
+
+    $("to-knockout-btn").addEventListener("click", () => guard("to-board-error", async () => {
+      const result = await api(`/api/competitions/${competitionId}/tournament/knockout`,
+        { method: "POST", body: JSON.stringify({
+            discipline: $("to-discipline").value, gender: $("to-gender").value,
+            age_group: $("to-age").value || null }) });
+      await loadTournament();
+      $("to-board-ok").textContent =
+        `Semi-finals drawn from ${result.seeded_from.map((g) => g.join(" & ")).join(" and ")}.`;
+      show("to-board-ok", true);
+    }));
+
+    $("to-publish-btn").addEventListener("click", () => guard("to-board-error", async () => {
+      const result = await api(`/api/competitions/${competitionId}/tournament/publish`,
+        { method: "POST", body: JSON.stringify({
+            discipline: $("to-discipline").value, gender: $("to-gender").value,
+            age_group: $("to-age").value || null }) });
+      $("to-board-ok").textContent = `${result.published} medal(s) on the scoreboard as `
+        + `"${result.event}".`;
+      show("to-board-ok", true);
     }));
 
     $("tt-add-btn").addEventListener("click", () => guard("tt-error", async () => {
@@ -20079,7 +20867,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         showError("error", `${e.message}. It may have been removed — go back to all competitions.`);
         document.querySelectorAll(".tabs, #pane-overview, #pane-programme, #pane-schedule, #pane-prices, "
           + "#pane-accreditation, #pane-invitations, #pane-teams, #pane-timetable, "
-          + "#pane-startlists, #pane-withdrawals, #pane-reports")
+          + "#pane-tournament, #pane-startlists, #pane-withdrawals, #pane-reports")
           .forEach((el) => { el.style.display = "none"; });
         $("title").textContent = "Competition not found";
         return;
@@ -20088,6 +20876,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       const disciplineOptions = Object.entries(meta.disciplines)
         .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
       $("ag-discipline").innerHTML = disciplineOptions;
+      $("to-discipline").innerHTML = disciplineOptions;
+      $("to-discipline").value = "water_polo";
       $("matrix-discipline").innerHTML = disciplineOptions;
       try {
         const templates = await api("/api/meta/templates");
@@ -24982,6 +25772,165 @@ def run_selftest():
               status == 200 and [e for e in call("GET", f"/api/competitions/{comp_id}/events",
                                                  staff_token)[1]["items"]
                                  if e["id"] == thin["event_id"]][0]["cancelled"] is False, restored)
+
+        # --- a water polo tournament, start to finish ------------------------------------
+        # "If there are four (4) or five (5) teams participating, they shall
+        # play in one (1) group with teams playing in a single round-robin
+        # league format. Three (3) points will be awarded for a win, one (1)
+        # for a draw, and zero (0) for a defeat."
+        check("the regulation's own thresholds decide the shape of the draw",
+              group_plan(4) == [4] and group_plan(5) == [5] and group_plan(6) == [3, 3]
+              and group_plan(7) == [4, 3] and group_plan(1) == [],
+              {n: group_plan(n) for n in (4, 5, 6, 7)})
+        for size in (4, 5, 6, 7, 8):
+            rounds = round_robin(list(range(size)))
+            pairs = [p for r in rounds for p in r]
+            unique = {frozenset(p) for p in pairs}
+            check(f"{size} teams play each other exactly once",
+                  len(pairs) == len(unique) == size * (size - 1) // 2,
+                  {"matches": len(pairs), "expected": size * (size - 1) // 2})
+
+        polo = [{"team_name": name, "seed": seed} for name, seed in (
+            ("Thailand", 1), ("Singapore", 2), ("Malaysia", None), ("Indonesia", None),
+            ("Philippines", None), ("Vietnam", None))]
+        status, drawn = call("POST", f"/api/competitions/{comp_id}/tournament/draw", admin_token,
+                             {"discipline": "water_polo", "gender": "M", "teams": polo})
+        check("six teams are drawn into two groups, with 15 matches between them",
+              status == 201 and len(drawn["groups"]) == 2 and drawn["matches"] == 6, drawn)
+        check("\"the gold medal team seeded in Group A and the second-placed team in Group B\"",
+              drawn["groups"][0]["teams"][0] == "Thailand"
+              and drawn["groups"][1]["teams"][0] == "Singapore",
+              [g["teams"] for g in drawn["groups"]])
+        status, four = call("POST", f"/api/competitions/{comp_id}/tournament/draw", admin_token,
+                            {"discipline": "water_polo", "gender": "F",
+                             "teams": ["Thailand", "Singapore", "Malaysia", "Indonesia"]})
+        check("four teams play as one group instead",
+              len(four["groups"]) == 1 and four["matches"] == 6
+              and "one group" in four["format"], four)
+        status, alone = call("POST", f"/api/competitions/{comp_id}/tournament/draw", admin_token,
+                             {"discipline": "water_polo", "gender": "X", "teams": ["Only One"]})
+        check("and one team is not a tournament", status == 400, alone)
+        status, _ = call("POST", f"/api/competitions/{comp_id}/tournament/draw", biz_admin_token,
+                         {"teams": ["A", "B", "C", "D"]})
+        check("a team does not make the draw", status == 403, status)
+
+        status, board = call("GET", f"/api/competitions/{comp_id}/tournament?gender=M", staff_token)
+        check("the board comes back as groups, tables and fixtures",
+              status == 200 and len(board["groups"]) == 2 and len(board["fixtures"]) == 6
+              and board["outstanding"] == 6, {"groups": len(board["groups"]),
+                                              "fixtures": len(board["fixtures"])})
+        check("and the points are the regulation's three, one and nothing",
+              board["points"] == {"win": 3, "draw": 1, "loss": 0}, board["points"])
+
+        status, early = call("POST", f"/api/competitions/{comp_id}/tournament/knockout",
+                             staff_token, {"gender": "M"})
+        check("the knockout can't be built while matches are outstanding",
+              status == 400 and "still has" in early.get("error", ""), early)
+
+        # Play the group stage. Scored off the draw as it actually came out
+        # rather than off an assumption about it: in every group the team drawn
+        # first wins both, and the other two draw with each other.
+        order = {g["name"]: g["teams"] for g in drawn["groups"]}
+        def score_for(fixture):
+            members = order[fixture["group_name"]]
+            top = members[0]
+            if fixture["home_name"] == top:
+                return 10, 4
+            if fixture["away_name"] == top:
+                return 4, 10
+            return 6, 6                        # the two below the top draw
+        for fixture in board["fixtures"]:
+            goals = score_for(fixture)
+            call("PATCH", f"/api/fixtures/{fixture['id']}", staff_token,
+                 {"home_score": goals[0], "away_score": goals[1]})
+        check("filing the last score leaves no match outstanding",
+              call("GET", f"/api/competitions/{comp_id}/tournament?gender=M",
+                   staff_token)[1]["outstanding"] == 0)
+        status, board = call("GET", f"/api/competitions/{comp_id}/tournament?gender=M", staff_token)
+        group_a = board["groups"][0]["standings"]
+        check("the team that won both tops the table on six points",
+              group_a[0]["team"] == order["Group A"][0] and group_a[0]["points"] == 6
+              and group_a[0]["won"] == 2, [(r["team"], r["points"]) for r in group_a])
+        check("a draw is one point each, and counted as played",
+              group_a[1]["drawn"] == 1 and group_a[2]["drawn"] == 1
+              and all(r["played"] == 2 for r in group_a),
+              [(r["team"], r["played"], r["drawn"]) for r in group_a])
+        check("and the table is ordered on points, then goal difference, then goals scored",
+              [r["points"] for r in group_a] == sorted((r["points"] for r in group_a), reverse=True)
+              and group_a[0]["goal_difference"] > group_a[1]["goal_difference"],
+              [(r["team"], r["points"], r["goal_difference"]) for r in group_a])
+
+        status, knockout = call("POST", f"/api/competitions/{comp_id}/tournament/knockout",
+                                staff_token, {"gender": "M"})
+        tops = [table[0]["team"] for table in
+                [board["groups"][0]["standings"], board["groups"][1]["standings"]]]
+        seconds = [table[1]["team"] for table in
+                   [board["groups"][0]["standings"], board["groups"][1]["standings"]]]
+        check("the knockout is seeded off the finished tables",
+              status == 201 and knockout["seeded_from"] == [[tops[0], seconds[0]],
+                                                            [tops[1], seconds[1]]],
+              knockout["seeded_from"])
+        status, board = call("GET", f"/api/competitions/{comp_id}/tournament?gender=M", staff_token)
+        semis = [f for f in board["fixtures"] if f["stage"] == "semi_final"]
+        check("winner of one group against the runner-up of the other, both ways",
+              {(s["home_name"], s["away_name"]) for s in semis}
+              == {(tops[0], seconds[1]), (tops[1], seconds[0])},
+              [(s["home_name"], s["away_name"]) for s in semis])
+        final = [f for f in board["fixtures"] if f["stage"] == "final"][0]
+        check("and the play-offs are waiting on them by name",
+              final["home_name"] == "Winner of semi-final 1"
+              and final["away_name"] == "Winner of semi-final 2", final)
+
+        call("PATCH", f"/api/fixtures/{semis[0]['id']}", staff_token,
+             {"home_score": 11, "away_score": 7})
+        status, second = call("PATCH", f"/api/fixtures/{semis[1]['id']}", staff_token,
+                              {"home_score": 6, "away_score": 9})
+        check("playing both semi-finals fills the play-offs in",
+              second["knockout_filled"] == 2, second)
+        status, board = call("GET", f"/api/competitions/{comp_id}/tournament?gender=M", staff_token)
+        final = [f for f in board["fixtures"] if f["stage"] == "final"][0]
+        bronze = [f for f in board["fixtures"] if f["stage"] == "bronze"][0]
+        check("the semi-final winners go to the final and the losers to the bronze match",
+              {final["home_name"], final["away_name"]}
+              == {semis[0]["home_name"], semis[1]["away_name"]}
+              and {bronze["home_name"], bronze["away_name"]}
+              == {semis[0]["away_name"], semis[1]["home_name"]},
+              [(final["home_name"], final["away_name"]),
+               (bronze["home_name"], bronze["away_name"])])
+
+        call("PATCH", f"/api/fixtures/{bronze['id']}", staff_token,
+             {"home_score": 8, "away_score": 5})
+        status, decided = call("PATCH", f"/api/fixtures/{final['id']}", staff_token,
+                               {"home_score": 12, "away_score": 10})
+        medals = {m["medal"]: m["team"] for m in decided["medals"]}
+        check("and the final decides gold and silver, the play-off bronze",
+              medals.get("gold") == final["home_name"]
+              and medals.get("silver") == final["away_name"]
+              and medals.get("bronze") == bronze["home_name"], medals)
+
+        status, published = call("POST", f"/api/competitions/{comp_id}/tournament/publish",
+                                 staff_token, {"gender": "M"})
+        check("the tournament's medals go onto the same scoreboard as the swimming",
+              status == 200 and published["published"] == 3
+              and published["event"] == "Water polo Men", published)
+        status, tally = call("GET", f"/api/competitions/{comp_id}/medals", staff_token)
+        check("and show up in the medal tally",
+              any(m["event_name"] == "Water polo Men" for m in tally["medallists"]),
+              [m["event_name"] for m in tally["medallists"][:3]])
+
+        # One group decides its own medals — no knockout to build.
+        status, refused = call("POST", f"/api/competitions/{comp_id}/tournament/knockout",
+                               staff_token, {"gender": "F"})
+        check("with one group the table decides the medals, and it says so",
+              status == 400 and "no knockout" in refused.get("error", ""), refused)
+        status, women = call("GET", f"/api/competitions/{comp_id}/tournament?gender=F", staff_token)
+        for index, fixture in enumerate(women["fixtures"]):
+            call("PATCH", f"/api/fixtures/{fixture['id']}", staff_token,
+                 {"home_score": 10 - index, "away_score": index})
+        status, women = call("GET", f"/api/competitions/{comp_id}/tournament?gender=F", staff_token)
+        check("so the top three of a single group take gold, silver and bronze",
+              [m["medal"] for m in women["medals"]] == ["gold", "silver", "bronze"],
+              [(m["team"], m["medal"]) for m in women["medals"]])
 
         # --- the meetings a championship runs on -----------------------------------------
         # "The clubs must send a team manager or representative. If a club

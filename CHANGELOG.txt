@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 25,605. The dependency list has not
+The file started at 1,230 lines and is now 26,554. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,20 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Run a water polo tournament — 741 checks
+----------------------------------------
+
+The portal did individual events well and had nothing at all for a tournament,
+so the water polo was being run on paper beside it. The format is written down
+in full — four or five teams in one group, six or more in two, three points
+for a win, the winner of one group against the runner-up of the other in the
+semi-finals, then play-offs for gold and bronze — and all of it is arithmetic
+on a list of team names. The draw, the round-robin, the tables (points, goal
+difference, goals scored, then the match between the two teams), the knockout
+built off the finished tables, and the medals onto the same scoreboard as the
+swimming. A single group has no knockout and says so rather than inventing
+one.
 
 Have the file check its own shape — 713 checks
 ----------------------------------------------
