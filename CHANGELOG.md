@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **27,539**. The dependency list
+The file started at **1,230 lines** and is now **27,802**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,13 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Give accommodation the detail the regulation gives it — 782 checks
+A price and a description could not answer what a federation actually asks:
+which hotel, how many stars, how many to a room, whether meals are in it,
+whether the bus is in it, and how far the pool is. All of that is on the line
+now, reads back as one sentence, and groups by hotel — the hotel first, then
+the room in it, which is the order somebody chooses in.
 
 ### Read a flight off a boarding pass — 772 checks
 The last of the three auto-fill items from the original list. A team's travel

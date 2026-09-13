@@ -421,6 +421,13 @@ CREATE TABLE IF NOT EXISTS competition_rates (
     pricing_unit   TEXT NOT NULL DEFAULT 'per_unit',
     unit_capacity  INTEGER,
     notes          TEXT,
+    hotel_name     TEXT,
+    star_rating    INTEGER,
+    room_type      TEXT,
+    board_basis    TEXT,
+    includes_transport INTEGER NOT NULL DEFAULT 0,
+    distance_km    REAL,
+    min_nights     INTEGER,
     mandatory      INTEGER NOT NULL DEFAULT 0,
     sort_order     INTEGER NOT NULL DEFAULT 0,
     is_active      INTEGER NOT NULL DEFAULT 1
@@ -1187,6 +1194,15 @@ COLUMN_ADDITIONS = {
         ("judge_shortfall_fee", "REAL NOT NULL DEFAULT 0"),
         ("judge_designations", "TEXT"),
         ("judge_note", "TEXT"),
+    ],
+    "competition_rates": [
+        ("hotel_name", "TEXT"),
+        ("star_rating", "INTEGER"),
+        ("room_type", "TEXT"),
+        ("board_basis", "TEXT"),
+        ("includes_transport", "INTEGER NOT NULL DEFAULT 0"),
+        ("distance_km", "REAL"),
+        ("min_nights", "INTEGER"),
     ],
     "competition_designations": [
         ("assignable_by", "TEXT NOT NULL DEFAULT 'team'"),
@@ -11751,6 +11767,119 @@ def restore_cancelled_event(event_id, competition_id):
 
 # ---- prices that come from the regulation -----------------------------------
 
+# ---- accommodation, in the detail the regulation gives it --------------------
+#
+#     Hotel                     || Room Type || Rates (USD/Night/Person)
+#     Maple Hotel (4*)          || Single    || 150
+#                               || Twin      || 130
+#     Divalux Resort & Spa (5*) || Single    || 180
+#                               || Twin      || 150
+#     Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch, Dinner).
+#                                        — 46th SEA Age Group 2024
+#
+# A price and a description were not enough to answer the questions a
+# federation actually asks: which hotel, how many stars, how many to a room,
+# whether meals are in it, whether the bus is in it, and how far the pool is.
+
+ROOM_TYPES = {
+    "single": {"label": "Single", "sleeps": 1},
+    "twin": {"label": "Twin", "sleeps": 2},
+    "double": {"label": "Double", "sleeps": 2},
+    "triple": {"label": "Triple", "sleeps": 3},
+    "quad": {"label": "Quad", "sleeps": 4},
+    "dormitory": {"label": "Dormitory", "sleeps": None},
+}
+
+# What the rate includes. The wording is the regulations' own.
+BOARD_BASIS = {
+    "room_only": {"label": "Room only", "about": "No meals included."},
+    "breakfast": {"label": "Bed & breakfast", "about": "Breakfast only."},
+    "half_board": {"label": "Half board", "about": "Breakfast and one other meal."},
+    "full_board": {"label": "Full board",
+                   "about": "\"Inclusive of 3 Meals package/day (Breakfast, Lunch, Dinner).\""},
+    "all_inclusive": {"label": "Full board and transport",
+                      "about": "Meals and the bus between hotel, venue and airport."},
+}
+
+
+def describe_rate(row):
+    """The line a federation reads when it is choosing.
+
+    "Maple Hotel (4*) · Twin, full board · 130 USD per person per night ·
+    transport included · 4.2 km from the venue."
+    """
+    if (row["category"] if "category" in row.keys() else None) != "accommodation":
+        return None
+    parts = []
+    hotel = row["hotel_name"]
+    if hotel:
+        stars = f" ({int(row['star_rating'])}*)" if row["star_rating"] else ""
+        parts.append(f"{hotel}{stars}")
+    room = ROOM_TYPES.get(row["room_type"] or "", {}).get("label")
+    board = BOARD_BASIS.get(row["board_basis"] or "", {}).get("label")
+    middle = ", ".join(x for x in (room, (board or "").lower() if board else None) if x)
+    if middle:
+        parts.append(middle)
+    parts.append(f"{row['unit_price']:.0f} {row['currency']} "
+                 f"{pricing_unit_label(row['pricing_unit']).lower()}")
+    if row["includes_transport"]:
+        parts.append("transport included")
+    if row["distance_km"]:
+        parts.append(f"{float(row['distance_km']):g} km from the venue")
+    if row["min_nights"]:
+        parts.append(f"minimum {int(row['min_nights'])} nights")
+    return " · ".join(parts)
+
+
+@app.get("/api/competitions/<int:competition_id>/accommodation")
+@require_auth
+def competition_accommodation(competition_id):
+    """The hotels, grouped the way the regulation prints them.
+
+    A federation chooses a hotel and then a room type in it, so that is the
+    shape this comes back in rather than a flat price list.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT * FROM competition_rates WHERE competition_id = ? AND category = 'accommodation'
+           AND is_active = 1 ORDER BY hotel_name IS NULL, hotel_name, sort_order, unit_price DESC""",
+        (competition_id,)).fetchall()
+    fx = request_fx(conn)
+    hotels = []
+    for row in rows:
+        name = row["hotel_name"] or "Not yet named"
+        if not hotels or hotels[-1]["hotel"] != name:
+            hotels.append({"hotel": name, "star_rating": row["star_rating"],
+                           "distance_km": row["distance_km"], "rooms": []})
+        hotels[-1]["rooms"].append({
+            "id": row["id"], "code": row["code"], "description": row["description"],
+            "room_type": row["room_type"],
+            "room_label": ROOM_TYPES.get(row["room_type"] or "", {}).get("label", row["room_type"]),
+            "sleeps": ROOM_TYPES.get(row["room_type"] or "", {}).get("sleeps") or row["unit_capacity"],
+            "board_basis": row["board_basis"],
+            "board_label": BOARD_BASIS.get(row["board_basis"] or "", {}).get("label"),
+            "board_about": BOARD_BASIS.get(row["board_basis"] or "", {}).get("about"),
+            "unit_price": row["unit_price"], "currency": row["currency"],
+            "pricing_unit": row["pricing_unit"],
+            "pricing_unit_label": pricing_unit_label(row["pricing_unit"]),
+            "includes_transport": bool(row["includes_transport"]),
+            "min_nights": row["min_nights"], "mandatory": bool(row["mandatory"]),
+            "notes": row["notes"], "summary": describe_rate(row),
+            "approx_thb": approx_thb(row["unit_price"], row["currency"], fx),
+        })
+    return jsonify({
+        "hotels": hotels,
+        "room_types": ROOM_TYPES, "board_basis": BOARD_BASIS,
+        "currency": competition["currency"],
+        "fx": fx,
+        "note": ("Teams must stay in the hotels the organising committee has arranged."
+                 if any(r["mandatory"] for r in rows) else None),
+    })
+
+
+
+
 @app.get("/api/competitions/<int:competition_id>/rates")
 @require_auth
 def list_competition_rates(competition_id):
@@ -11764,9 +11893,14 @@ def list_competition_rates(competition_id):
         "pricing_unit_label": pricing_unit_label(r["pricing_unit"]),
         "category_label": CATALOGUE_CATEGORIES.get(r["category"], r["category"].title()),
         "is_active": bool(r["is_active"]), "mandatory": bool(r["mandatory"]),
+        "includes_transport": bool(r["includes_transport"]),
+        "room_label": ROOM_TYPES.get(r["room_type"] or "", {}).get("label"),
+        "board_label": BOARD_BASIS.get(r["board_basis"] or "", {}).get("label"),
+        "summary": describe_rate(r),
         "approx_thb": approx_thb(r["unit_price"], r["currency"], fx)} for r in rows],
         "currency": row["currency"], "categories": CATALOGUE_CATEGORIES,
-        "pricing_units": PRICING_UNITS, "fx": fx})
+        "pricing_units": PRICING_UNITS, "room_types": ROOM_TYPES, "board_basis": BOARD_BASIS,
+        "fx": fx})
 
 
 @app.post("/api/competitions/<int:competition_id>/rates")
@@ -11788,20 +11922,33 @@ def add_competition_rate(competition_id):
     category = data.get("category") or "other"
     if category not in CATALOGUE_CATEGORIES:
         raise ApiError(f"Category must be one of: {', '.join(CATALOGUE_CATEGORIES)}")
+    room_type = clean_text(data.get("room_type"), max_length=20) or None
+    if room_type and room_type not in ROOM_TYPES:
+        raise ApiError(f"Room type must be one of: {', '.join(ROOM_TYPES)}")
+    board = clean_text(data.get("board_basis"), max_length=20) or None
+    if board and board not in BOARD_BASIS:
+        raise ApiError(f"Board basis must be one of: {', '.join(BOARD_BASIS)}")
     order = conn.execute(
         "SELECT COALESCE(MAX(sort_order), 0) + 1 AS n FROM competition_rates WHERE competition_id = ?",
         (competition_id,)).fetchone()["n"]
     cur = conn.execute(
         """INSERT INTO competition_rates (competition_id, code, category, description, unit_price, currency,
-                                          pricing_unit, unit_capacity, notes, mandatory, sort_order)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                                          pricing_unit, unit_capacity, notes, mandatory, sort_order,
+                                          hotel_name, star_rating, room_type, board_basis,
+                                          includes_transport, distance_km, min_nights)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (competition_id, code, category,
          clean_text(data.get("description"), "Description", required=True, max_length=300),
          parse_money(data.get("unit_price"), "unit_price"),
          (data.get("currency") or row["currency"]).upper()[:3], pricing_unit,
          int(data["unit_capacity"]) if data.get("unit_capacity") else None,
          clean_text(data.get("notes"), max_length=500) or None,
-         1 if data.get("mandatory") else 0, order))
+         1 if data.get("mandatory") else 0, order,
+         clean_text(data.get("hotel_name"), max_length=160) or None,
+         int(data["star_rating"]) if data.get("star_rating") else None,
+         room_type, board, 1 if data.get("includes_transport") else 0,
+         float(data["distance_km"]) if data.get("distance_km") else None,
+         int(data["min_nights"]) if data.get("min_nights") else None))
     audit(conn, "competition.rate", "competition", competition_id, f"{code} added")
     conn.commit()
     return jsonify(dict(conn.execute("SELECT * FROM competition_rates WHERE id = ?", (cur.lastrowid,)).fetchone())), 201
@@ -11817,19 +11964,36 @@ def update_competition_rate(rate_id):
     if not row:
         raise NotFound("Rate not found")
     unit_price = parse_money(data.get("unit_price", row["unit_price"]), "unit_price")
+    room_type = clean_text(data.get("room_type", row["room_type"]), max_length=20) or None
+    if room_type and room_type not in ROOM_TYPES:
+        raise ApiError(f"Room type must be one of: {', '.join(ROOM_TYPES)}")
+    board = clean_text(data.get("board_basis", row["board_basis"]), max_length=20) or None
+    if board and board not in BOARD_BASIS:
+        raise ApiError(f"Board basis must be one of: {', '.join(BOARD_BASIS)}")
     conn.execute(
         """UPDATE competition_rates SET description = ?, unit_price = ?, notes = ?, mandatory = ?,
-               unit_capacity = ?, is_active = ? WHERE id = ?""",
+               unit_capacity = ?, is_active = ?, hotel_name = ?, star_rating = ?, room_type = ?,
+               board_basis = ?, includes_transport = ?, distance_km = ?, min_nights = ?
+           WHERE id = ?""",
         (clean_text(data.get("description", row["description"]), "Description", required=True, max_length=300),
          unit_price, clean_text(data.get("notes", row["notes"]), max_length=500) or None,
          1 if data.get("mandatory", row["mandatory"]) else 0,
          int(data["unit_capacity"]) if data.get("unit_capacity") else row["unit_capacity"],
-         1 if data.get("is_active", row["is_active"]) else 0, rate_id))
+         1 if data.get("is_active", row["is_active"]) else 0,
+         clean_text(data.get("hotel_name", row["hotel_name"]), max_length=160) or None,
+         int(data["star_rating"]) if data.get("star_rating") else row["star_rating"],
+         room_type, board,
+         1 if data.get("includes_transport", row["includes_transport"]) else 0,
+         float(data["distance_km"]) if data.get("distance_km") else row["distance_km"],
+         int(data["min_nights"]) if data.get("min_nights") else row["min_nights"],
+         rate_id))
     if unit_price != row["unit_price"]:
         audit(conn, "competition.reprice", "competition", row["competition_id"],
               f"{row['code']}: {row['unit_price']} -> {unit_price}")
     conn.commit()
-    return jsonify(dict(conn.execute("SELECT * FROM competition_rates WHERE id = ?", (rate_id,)).fetchone()))
+    updated = conn.execute("SELECT * FROM competition_rates WHERE id = ?", (rate_id,)).fetchone()
+    return jsonify(dict(updated) | {"summary": describe_rate(updated),
+                                    "includes_transport": bool(updated["includes_transport"])})
 
 
 # ---- accreditation categories ------------------------------------------------
@@ -19844,6 +20008,26 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <div><label for="r-capacity">People per unit <span class="muted">(rooms)</span></label><input id="r-capacity" type="number" /></div>
           <div><label class="inline" for="r-mandatory"><input type="checkbox" id="r-mandatory" /> Mandatory in the regulation</label></div>
         </div>
+        <div id="r-hotel-box" style="display:none;">
+          <p class="muted" style="font-size:12.5px;margin-bottom:6px;">"Hotel || Room Type || Rates
+            (USD/Night/Person) — Maple Hotel (4*) || Twin || 130. Room Rates are inclusive of 3 Meals
+            package/day." A federation chooses on the hotel, the room and what is in the rate, so put
+            those in and they are what it sees.</p>
+          <div class="grid-3">
+            <div><label for="r-hotel">Hotel</label><input id="r-hotel" type="text" placeholder="Maple Hotel" /></div>
+            <div><label for="r-stars">Stars</label><input id="r-stars" type="number" min="1" max="7" /></div>
+            <div><label for="r-distance">Km from the venue</label>
+              <input id="r-distance" type="number" step="0.1" min="0" /></div>
+            <div><label for="r-room">Room</label><select id="r-room"></select></div>
+            <div><label for="r-board">Rate includes</label><select id="r-board"></select></div>
+            <div><label for="r-min-nights">Minimum nights</label>
+              <input id="r-min-nights" type="number" min="1" /></div>
+          </div>
+          <div class="actions">
+            <label class="check"><input type="checkbox" id="r-transport" />
+              Transport between hotel, venue and airport is in the rate</label>
+          </div>
+        </div>
         <label for="r-description">Description</label><input id="r-description" type="text" />
         <label for="r-notes">Note <span class="muted">(e.g. regulation article)</span></label><input id="r-notes" type="text" />
         <div class="actions"><button class="small primary" id="add-rate-btn">Add price</button></div>
@@ -20519,7 +20703,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           rates.items.map((r) => `<tr>
             <td><strong>${esc(r.code)}</strong>${r.mandatory ? ` <span class="badge plain">mandatory</span>` : ""}
               <div class="muted">${esc(r.category_label)}</div></td>
-            <td>${esc(r.description)}${r.notes ? `<div class="muted">${esc(r.notes)}</div>` : ""}</td>
+            <td>${esc(r.description)}
+              ${r.summary ? `<div class="muted">${esc(r.summary)}</div>` : ""}
+              ${r.notes ? `<div class="muted">${esc(r.notes)}</div>` : ""}</td>
             <td class="muted">${esc(r.pricing_unit_label)}${r.unit_capacity ? ` · ${r.unit_capacity} per unit` : ""}</td>
             <td class="num">${formatMoney(r.unit_price, r.currency)}
               ${r.approx_thb ? `<div class="muted" style="font-size:12px;">≈ THB ${Math.round(r.approx_thb).toLocaleString()}</div>` : ""}</td>
@@ -20528,6 +20714,11 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       if (!$("r-category").options.length) {
         $("r-category").innerHTML = Object.entries(rates.categories).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
         $("r-unit").innerHTML = Object.entries(rates.pricing_units).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+        $("r-room").innerHTML = `<option value="">—</option>` + Object.entries(rates.room_types)
+          .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+        $("r-board").innerHTML = `<option value="">—</option>` + Object.entries(rates.board_basis)
+          .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join("");
+        show("r-hotel-box", $("r-category").value === "accommodation");
       }
     }
 
@@ -21546,13 +21737,26 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
     $("discipline-filter").addEventListener("change", renderEvents);
 
+    // Hotel detail only makes sense on an accommodation line.
+    $("r-category").addEventListener("change", () => {
+      show("r-hotel-box", $("r-category").value === "accommodation");
+    });
+
     $("add-rate-btn").addEventListener("click", () => guard("rate-error", async () => {
       await api(`/api/competitions/${competitionId}/rates`, { method: "POST", body: JSON.stringify({
         code: $("r-code").value, category: $("r-category").value, pricing_unit: $("r-unit").value,
         unit_price: Number($("r-price").value || 0), unit_capacity: $("r-capacity").value || null,
         description: $("r-description").value, notes: $("r-notes").value,
-        mandatory: $("r-mandatory").checked }) });
-      ["r-code", "r-price", "r-capacity", "r-description", "r-notes"].forEach((id) => { $(id).value = ""; });
+        mandatory: $("r-mandatory").checked,
+        hotel_name: $("r-hotel").value || null,
+        star_rating: $("r-stars").value || null,
+        room_type: $("r-room").value || null,
+        board_basis: $("r-board").value || null,
+        includes_transport: $("r-transport").checked,
+        distance_km: $("r-distance").value || null,
+        min_nights: $("r-min-nights").value || null }) });
+      ["r-code", "r-price", "r-capacity", "r-description", "r-notes", "r-min-nights"]
+        .forEach((id) => { $(id).value = ""; });
       $("r-mandatory").checked = false;
       await Promise.all([loadRates(), loadCompetition()]);
     }));
@@ -26168,6 +26372,65 @@ def run_selftest():
         check("a lane that isn't on the start list is reported, not silently dropped",
               nonsense["problems"] and "not on this start list" in nonsense["problems"][0],
               nonsense.get("problems"))
+
+        # --- accommodation in the detail the regulation gives it -------------------------
+        # "Hotel || Room Type || Rates (USD/Night/Person) — Maple Hotel (4*) ||
+        # Twin || 130. Room Rates are inclusive of 3 Meals package/day."
+        for code, hotel, stars, room, price, board, km in (
+                ("ACC-MAPLE-S", "Maple Hotel", 4, "single", 150, "full_board", 4.2),
+                ("ACC-MAPLE-T", "Maple Hotel", 4, "twin", 130, "full_board", 4.2),
+                ("ACC-DIVA-S", "Divalux Resort & Spa", 5, "single", 180, "full_board", 11.0),
+                ("ACC-DIVA-T", "Divalux Resort & Spa", 5, "twin", 150, "full_board", 11.0)):
+            status, rate = call("POST", f"/api/competitions/{comp_id}/rates", admin_token,
+                                {"code": code, "category": "accommodation",
+                                 "description": f"{hotel} {room}", "unit_price": price,
+                                 "pricing_unit": "per_person_day", "hotel_name": hotel,
+                                 "star_rating": stars, "room_type": room, "board_basis": board,
+                                 "distance_km": km, "includes_transport": True,
+                                 "min_nights": 3, "mandatory": True})
+        check("a room rate carries the hotel, the stars, the room and what is in it",
+              status == 201 and rate["hotel_name"] == "Divalux Resort & Spa"
+              and rate["room_type"] == "twin" and rate["board_basis"] == "full_board",
+              {k: rate.get(k) for k in ("hotel_name", "star_rating", "room_type", "board_basis")})
+        status, bad_room = call("POST", f"/api/competitions/{comp_id}/rates", admin_token,
+                                {"code": "ACC-NONSENSE", "category": "accommodation",
+                                 "description": "x", "unit_price": 1, "room_type": "hammock"})
+        check("an invented room type is refused", status == 400, bad_room)
+        status, bad_board = call("POST", f"/api/competitions/{comp_id}/rates", admin_token,
+                                 {"code": "ACC-NONSENSE2", "category": "accommodation",
+                                  "description": "x", "unit_price": 1, "board_basis": "picnic"})
+        check("and so is an invented board basis", status == 400, bad_board)
+
+        status, priced = call("GET", f"/api/competitions/{comp_id}/rates", staff_token)
+        twin = [r for r in priced["items"] if r["code"] == "ACC-DIVA-T"][0]
+        check("and it reads back as the line a federation chooses on",
+              "Divalux Resort & Spa (5*)" in twin["summary"]
+              and "Twin, full board" in twin["summary"]
+              and "transport included" in twin["summary"]
+              and "11 km from the venue" in twin["summary"], twin["summary"])
+
+        status, hotels = call("GET", f"/api/competitions/{comp_id}/accommodation", biz_admin_token)
+        named = {h["hotel"]: h for h in hotels["hotels"] if h["star_rating"]}
+        check("the hotels come back grouped, the way the regulation prints them",
+              status == 200 and set(named) == {"Divalux Resort & Spa", "Maple Hotel"}
+              and all(len(h["rooms"]) == 2 for h in named.values()),
+              [(h["hotel"], len(h["rooms"])) for h in hotels["hotels"]])
+        check("and a rate with no hotel on it is still listed, said to be unnamed",
+              any(h["hotel"] == "Not yet named" for h in hotels["hotels"]),
+              [h["hotel"] for h in hotels["hotels"]])
+        maple = named["Maple Hotel"]
+        check("with each room type under its hotel, dearest first",
+              [r["room_type"] for r in maple["rooms"]] == ["single", "twin"]
+              and maple["star_rating"] == 4 and maple["distance_km"] == 4.2,
+              [(r["room_type"], r["unit_price"]) for r in maple["rooms"]])
+        check("a twin sleeps two, and the portal knows it without being told",
+              [r["sleeps"] for r in maple["rooms"]] == [1, 2],
+              [(r["room_label"], r["sleeps"]) for r in maple["rooms"]])
+        check("full board is spelled out in the regulation's own words",
+              "Breakfast, Lunch, Dinner" in maple["rooms"][0]["board_about"],
+              maple["rooms"][0]["board_about"])
+        check("and where the rooms are mandatory it says so",
+              hotels["note"] and "arranged" in hotels["note"], hotels["note"])
 
         # --- reading a flight off a boarding pass ----------------------------------------
         # The barcode is IATA Resolution 792, a published fixed-width format —

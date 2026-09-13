@@ -485,6 +485,30 @@ happen — clearing one takes the result away rather than filing an empty one.
 Typing over a lane corrects it instead of doubling it, and a lane that is not
 on the start list is reported rather than silently dropped.
 
+### Accommodation
+
+A regulation prints accommodation as a table, and a price with a description
+could not answer the questions a federation actually asks of it:
+
+```
+Hotel                     || Room Type || Rates (USD/Night/Person)
+Maple Hotel (4*)          || Single    || 150
+                          || Twin      || 130
+Divalux Resort & Spa (5*) || Single    || 180
+                          || Twin      || 150
+Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch, Dinner).
+```
+
+So an accommodation line now carries the **hotel and its stars**, the **room
+type** (single, twin, double, triple, quad, dormitory — each of which knows how
+many it sleeps), **what the rate includes** (room only, bed & breakfast, half
+board, full board, or full board and transport), whether the **bus between
+hotel, venue and airport** is in it, **how far the pool is**, and any **minimum
+stay**. It reads back as one line — "Maple Hotel (4*) · Twin, full board · 130
+USD per person / day · transport included · 4.2 km from the venue · minimum 3
+nights" — and `/api/competitions/<id>/accommodation` groups it by hotel, which
+is how a federation chooses: the hotel first, then the room in it.
+
 ### Results, medals and records
 
 `/results.html` is the scoreboard, and the place staff load results from
@@ -805,7 +829,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 772 checks: signup for both account types (and that signup
+database and runs 782 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
