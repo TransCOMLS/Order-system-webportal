@@ -7078,6 +7078,10 @@ AAGC_2026 = {
     "label": "12th Asian Age Group Championships 2026 (Bangkok)",
     "note": "Age groups, squad limits and the full event table from the R&R of 30 April 2026.",
     "as_of_date": "2026-12-31",
+    # When this championship itself started. Deadlines below are rebased onto
+    # whatever dates the competition being built actually runs on, so applying
+    # this to next year's edition doesn't stamp last year's closed deadlines.
+    "start_date": "2026-07-16",
     "age_groups": [
         ("swimming", "A", "17-18 years", 17, 18, 2008, 2009, "X"),
         ("swimming", "B", "15-16 years", 15, 16, 2010, 2011, "X"),
@@ -7127,6 +7131,33 @@ AAGC_2026 = {
 COMPETITION_TEMPLATES = {AAGC_2026["key"]: AAGC_2026}
 
 
+def template_date_shift(template, competition):
+    """How far to move a template's deadlines to fit this competition.
+
+    A template carries the dates its own championship ran on. Applied to next
+    year's edition those deadlines are already in the past, which silently
+    locks every team out of a meet that hasn't happened yet. So the whole
+    schedule slides by the difference between the two start dates, keeping the
+    intervals the regulation chose.
+    """
+    if not competition["start_date"] or not template.get("start_date"):
+        return 0
+    try:
+        return (date.fromisoformat(competition["start_date"])
+                - date.fromisoformat(template["start_date"])).days
+    except ValueError:
+        return 0
+
+
+def shift_date(value, days):
+    if not value or not days:
+        return value
+    try:
+        return (date.fromisoformat(value) + timedelta(days=days)).isoformat()
+    except ValueError:
+        return value
+
+
 @app.get("/api/meta/templates")
 @require_auth
 @require_role(*STAFF_ROLES)
@@ -7144,7 +7175,7 @@ def apply_template(competition_id):
     """Lay a whole championship down at once: age groups, squad limits and the
     event table. Anything already there is left alone."""
     conn = db()
-    load_competition(conn, competition_id)
+    competition = load_competition(conn, competition_id)
     key = clean_text(body().get("template"), "Template", required=True, max_length=60)
     template = COMPETITION_TEMPLATES.get(key)
     if not template:
@@ -7201,19 +7232,25 @@ def apply_template(competition_id):
                      gender, distance, stroke, relay_count, "LCM", code, band_id,
                      "age_group" if relay_count > 1 else None, mix, 0,
                      caps["relay"] if relay_count > 1 else caps["individual"], sort_order))
+    shift = template_date_shift(template, competition)
+    phases_set = []
     for phase, label, deadline in template["phases"]:
+        moved = shift_date(deadline, shift)
         if conn.execute("SELECT 1 FROM competition_phases WHERE competition_id = ? AND phase = ?",
                         (competition_id, phase)).fetchone():
             continue
         conn.execute(
             """INSERT INTO competition_phases (competition_id, phase, label, closes_on, sort_order)
                VALUES (?,?,?,?,?)""",
-            (competition_id, phase, label, deadline, REGISTRATION_PHASES[phase]["order"]))
+            (competition_id, phase, label, moved, REGISTRATION_PHASES[phase]["order"]))
+        phases_set.append({"key": phase, "label": label, "deadline": moved, "template_deadline": deadline})
     audit(conn, "competition.template", "competition", competition_id,
           f"{template['label']}: {len(bands)} age group(s), {added} event(s)")
     conn.commit()
     return jsonify({"template": template["label"], "age_groups": len(bands), "events_added": added,
-                    "phases": [{"key": k, "label": l, "deadline": d} for k, l, d in template["phases"]]}), 201
+                    "phases": phases_set, "days_shifted": shift,
+                    "note": (f"Deadlines moved {shift:+d} days to match this competition's dates."
+                             if shift else None)}), 201
 
 
 # --------------------------------------------------------------------------
@@ -18346,6 +18383,24 @@ def run_selftest():
                             {"template": "asian_age_group_2026"})
         check("a template lays the whole championship down at once",
               status == 201 and laid["age_groups"] == 12 and laid["events_added"] == 118, laid)
+        check("its deadlines keep the intervals the regulation chose",
+              [p["deadline"] for p in laid["phases"]] == [p["template_deadline"] for p in laid["phases"]]
+              and laid["days_shifted"] == 0, laid["phases"][:2])
+
+        # The same template on next year's edition must not stamp this year's
+        # deadlines, or every team is locked out of a meet that hasn't happened.
+        status, next_year = call("POST", "/api/competitions", admin_token,
+                                 {"name": "13th Asian Age Group Championships 2028", "short_name": "AAGC28",
+                                  "start_date": "2028-07-16", "end_date": "2028-07-25"})
+        status, rebased = call("POST", f"/api/competitions/{next_year['id']}/template", admin_token,
+                               {"template": "asian_age_group_2026"})
+        check("applied to a later edition, the whole schedule slides with it",
+              rebased["days_shifted"] == 731
+              and [p["deadline"] for p in rebased["phases"]][0] == "2028-04-16", rebased["phases"][:2])
+        status, future_phases = call("GET", f"/api/competitions/{next_year['id']}/phases", staff_token)
+        check("so its forms are still ahead rather than long closed",
+              all(p["state"] in ("upcoming", "open") for p in future_phases["items"]),
+              [(p["phase"], p["state"]) for p in future_phases["items"]])
         status, aagc_events = call("GET", f"/api/competitions/{aagc}/events", staff_token)
         by_code = {e["code"]: e for e in aagc_events["items"]}
         check("its event table matches the regulation star for star",
