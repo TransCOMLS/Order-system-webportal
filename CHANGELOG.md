@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **21,178**. The dependency list
+The file started at **1,230 lines** and is now **22,047**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,22 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Take protests properly, deposit and all — 602 checks
+Thirty minutes from the end of the event, in writing, from the team manager
+only, with a deposit — returned if the protest is upheld, forfeited if it is
+rejected. All of those are settings, and the clock is timed from when the race
+actually ended rather than from when somebody got round to typing it, so a late
+protest is marked late instead of quietly accepted. A protest against a
+decision of fact is refused in the regulation's own words rather than taken and
+thrown out later, and a rejection cannot be saved without its reasons, because
+the team needs them to appeal.
+
+An appeal goes to the Jury of Appeal inside a window counted from the written
+decision, is filed under the protest it is against, carries no second deposit,
+and cannot itself be appealed — the jury's decision is final. Each team
+nominates its own jury representative off its own team list. Every deposit,
+withdrawal fee and no-show penalty lands on one report for the finance desk.
 
 ### Charge withdrawals the way the regulation charges them — 580 checks
 Free at the team managers' meeting, an administrative fee after it, a higher

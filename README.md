@@ -173,6 +173,30 @@ separately and carries what a sanctioned event needs:
   charged to the federation, at one rate after entries close and a higher one
   after the draw, and taking it back puts exactly the entries it pulled back on
   the start list. The fee list comes out as a report for the finance desk.
+- **A protest holds a deposit, and the decision decides where it goes.** "Any
+  written protest must first be made and submitted by the Chef de Mission or
+  Team Manager to the Technical Delegate within thirty (30) minutes after the
+  end of the event in which the protest is generated, with the payment of a
+  Protest Fee of USD 200.00 per protest. […] The protest fee shall be refunded
+  if the protest is upheld; it will be forfeited if the protest is rejected."
+  The window, the deposit, and whether protests go to the referee or the
+  technical delegate are settings. The window is timed from **when the event
+  ended**, not from when the protest was typed, so a late one is marked late
+  rather than quietly accepted. The grounds are the four the regulations list
+  — the rules were not observed, conditions endanger the competition or the
+  athletes, a ruling by an official, an athlete's eligibility — and a protest
+  **against a decision of fact is refused outright**, in the regulation's own
+  words, instead of being taken and then thrown out. A rejection cannot be
+  saved without its reasons, because the team needs them to appeal.
+- **Appeals go to the Jury of Appeal, and stop there.** A rejected protest can
+  be appealed within the window counted from the written decision; the appeal
+  is filed under the protest it is against, carries no second deposit, and
+  there is no appeal against an appeal. Each team nominates its own
+  representative to the jury off its own team list, where the technical
+  delegate chairs it. Upholding a protest returns the deposit, rejecting it
+  forfeits it to the organising committee, and the finance desk pulls the
+  whole lot — withdrawal fees, no-show penalties and protest deposits — as one
+  report.
 - **An event that did not fill is cancelled properly.** Set a minimum — for the
   meet, or on one event — and the organisers can see at a glance what is short
   and who is entered in it. Cancelling does the three things the regulation

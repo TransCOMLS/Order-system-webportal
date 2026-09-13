@@ -246,6 +246,11 @@ CREATE TABLE IF NOT EXISTS competitions (
     team_withdrawal_fee_late REAL NOT NULL DEFAULT 0,
     withdrawals_to    TEXT NOT NULL DEFAULT 'referee',
     draw_at           TEXT,
+    protest_window_minutes INTEGER NOT NULL DEFAULT 30,
+    protest_deposit   REAL NOT NULL DEFAULT 0,
+    protests_to       TEXT NOT NULL DEFAULT 'referee',
+    appeal_window_minutes INTEGER NOT NULL DEFAULT 60,
+    appeal_decision_hours REAL NOT NULL DEFAULT 2,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
@@ -506,6 +511,42 @@ CREATE TABLE IF NOT EXISTS withdrawals (
     decided_at           TEXT,
     decision_note        TEXT,
     reinstate_entries    TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS protests (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id       INTEGER NOT NULL REFERENCES competitions(id),
+    delegation_id        INTEGER REFERENCES delegations(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    participant_id       INTEGER REFERENCES participants(id),
+    result_id            INTEGER REFERENCES competition_results(id),
+    parent_id            INTEGER REFERENCES protests(id),
+    kind                 TEXT NOT NULL DEFAULT 'protest'
+                         CHECK (kind IN ('protest','appeal')),
+    ground               TEXT NOT NULL,
+    statement            TEXT,
+    lodged_by            INTEGER REFERENCES users(id),
+    lodged_by_name       TEXT,
+    lodged_role          TEXT,
+    verbal_notice_at     TEXT,
+    event_ended_at       TEXT,
+    lodged_at            TEXT NOT NULL DEFAULT (datetime('now')),
+    deadline_at          TEXT,
+    is_late              INTEGER NOT NULL DEFAULT 0,
+    submitted_to         TEXT,
+    heard_by             TEXT,
+    decide_by            TEXT,
+    deposit              REAL NOT NULL DEFAULT 0,
+    currency             TEXT,
+    deposit_state        TEXT NOT NULL DEFAULT 'held'
+                         CHECK (deposit_state IN ('held','returned','forfeited','waived')),
+    decision             TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (decision IN ('pending','upheld','rejected','withdrawn')),
+    decision_reason      TEXT,
+    decided_by           INTEGER REFERENCES users(id),
+    decided_at           TEXT,
+    form_attachment_id   INTEGER REFERENCES attachments(id),
     created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -849,6 +890,8 @@ CREATE INDEX IF NOT EXISTS idx_entries_delegation ON athlete_entries(delegation_
 CREATE INDEX IF NOT EXISTS idx_entries_event ON athlete_entries(competition_event_id);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_competition ON withdrawals(competition_id);
 CREATE INDEX IF NOT EXISTS idx_withdrawals_delegation ON withdrawals(delegation_id);
+CREATE INDEX IF NOT EXISTS idx_protests_competition ON protests(competition_id);
+CREATE INDEX IF NOT EXISTS idx_protests_delegation ON protests(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_participants_order ON participants(order_id);
 CREATE INDEX IF NOT EXISTS idx_assignments_item ON participant_assignments(order_item_id);
@@ -958,6 +1001,11 @@ COLUMN_ADDITIONS = {
         ("team_withdrawal_fee_late", "REAL NOT NULL DEFAULT 0"),
         ("withdrawals_to", "TEXT NOT NULL DEFAULT 'referee'"),
         ("draw_at", "TEXT"),
+        ("protest_window_minutes", "INTEGER NOT NULL DEFAULT 30"),
+        ("protest_deposit", "REAL NOT NULL DEFAULT 0"),
+        ("protests_to", "TEXT NOT NULL DEFAULT 'referee'"),
+        ("appeal_window_minutes", "INTEGER NOT NULL DEFAULT 60"),
+        ("appeal_decision_hours", "REAL NOT NULL DEFAULT 2"),
     ],
     "withdrawals": [
         ("reinstate_entries", "TEXT"),
@@ -6211,6 +6259,7 @@ def competition_to_json(conn, row, detail=False):
             (row["id"],))]
         data["readiness"] = competition_readiness(conn, row)
         data["withdrawal_rules"] = competition_withdrawal_rules(row)
+        data["protest_rules"] = competition_protest_rules(row)
     return data
 
 
@@ -6384,6 +6433,17 @@ def update_competition(competition_id):
     for key in ("withdrawal_free_until", "draw_at"):
         if key in data:
             fields[key] = clean_text(data.get(key), key, max_length=25) or None
+    # Protests: the window, the deposit, and who hears them.
+    for key in ("protest_window_minutes", "appeal_window_minutes"):
+        if key in data:
+            fields[key] = int(data[key] or 0)
+    for key in ("protest_deposit", "appeal_decision_hours"):
+        if key in data:
+            fields[key] = round(float(data[key] or 0), 2)
+    if "protests_to" in data:
+        if data["protests_to"] not in WITHDRAWAL_RECEIVERS:
+            raise ApiError("Unknown person to submit protests to")
+        fields["protests_to"] = data["protests_to"]
     if fields:
         assignments = ", ".join(f"{k} = ?" for k in fields)
         conn.execute(f"UPDATE competitions SET {assignments}, updated_at = datetime('now') WHERE id = ?",
@@ -7758,6 +7818,8 @@ OFFICIAL_FUNCTIONS = {
     "CLERK": "Clerk of Course",
     "JUDGE": "Judge",
     "TC": "Technical Controller",
+    "JOACH": "Jury of Appeal, Chairman",
+    "JOA": "Jury of Appeal, Member",
     "SUP": "Support Staff",
 }
 
@@ -8515,6 +8577,409 @@ def delete_withdrawal(withdrawal_id):
     return jsonify({"deleted": True})
 
 
+# --------------------------------------------------------------------------
+# Protests, appeals and the deposit that rides on them
+#
+#   "Any written protest, written on the AQUA Form, must first be made and
+#    submitted by the Chef de Mission or Team Manager to the Technical Delegate
+#    within thirty (30) minutes after the end of the event in which the protest
+#    is generated with the payment of a Protest Fee of USD 200.00 per protest.
+#    If conditions causing a potential protest are noted prior to the start of
+#    the event, a written protest must be lodged before the signal to start the
+#    event is given. […] However, no protests/appeals shall be allowed against
+#    decisions of facts. […] Any Chef de Mission or Team Manager dissatisfied
+#    with the decision of the Technical Delegate may appeal to the Jury of
+#    Appeal by submitting the written appeal to the TD within sixty (60)
+#    minutes of receipt of the TD's written decision. The appeal must be heard
+#    and decided by the Jury of Appeal within two (2) hours. […] The protest
+#    fee shall be refunded if the protest is upheld; it will be forfeited if
+#    the protest is rejected."
+#                                — SEA Games technical handbook, swimming
+#
+# The deposit is the part that matters here: it is real money, held from the
+# moment the protest is lodged and either returned or forfeited by the
+# decision. It was being tracked on paper at the desk.
+# --------------------------------------------------------------------------
+
+# What a protest may be about. The fourth is the one that is always refused,
+# and it is listed because teams try it and need to be told why.
+PROTEST_GROUNDS = {
+    "rules": {
+        "label": "The rules were not observed",
+        "about": "The rules and regulations for the conduct of the competition were not followed.",
+        "allowed": True,
+    },
+    "safety": {
+        "label": "Conditions endanger the competition or the athletes",
+        "about": "Water, equipment, timing or crowd conditions that put the competition or a "
+                 "competitor at risk.",
+        "allowed": True,
+    },
+    "decision": {
+        "label": "Against a decision of the referee or a judge",
+        "about": "A ruling made by an official — a disqualification, a placing, an eligibility call.",
+        "allowed": True,
+    },
+    "eligibility": {
+        "label": "Against an athlete's eligibility",
+        "about": "Age group, nationality or registration. Usually heard at the team managers' "
+                 "meeting rather than during the competition.",
+        "allowed": True,
+    },
+    "fact": {
+        "label": "Against a decision of fact",
+        "about": "Whether a swimmer touched, which lane finished first, what the clock read. "
+                 "Every regulation here refuses these outright.",
+        "allowed": False,
+    },
+}
+
+PROTEST_DECISIONS = {
+    "pending": "Not yet decided",
+    "upheld": "Upheld — the deposit is returned",
+    "rejected": "Rejected — the deposit is forfeited",
+    "withdrawn": "Withdrawn by the team",
+}
+
+DEPOSIT_STATES = {
+    "held": "Held by the organising committee",
+    "returned": "Returned to the team",
+    "forfeited": "Forfeited to the organising committee",
+    "waived": "No deposit taken",
+}
+
+
+def competition_protest_rules(competition):
+    receiver = competition["protests_to"] or "referee"
+    return {
+        "window_minutes": int(competition["protest_window_minutes"] or 0),
+        "deposit": float(competition["protest_deposit"] or 0),
+        "currency": competition["currency"],
+        "receiver": receiver,
+        "receiver_label": WITHDRAWAL_RECEIVERS.get(receiver, receiver),
+        "appeal_window_minutes": int(competition["appeal_window_minutes"] or 0),
+        "appeal_decision_hours": float(competition["appeal_decision_hours"] or 0),
+        "grounds": PROTEST_GROUNDS,
+        "decisions": PROTEST_DECISIONS,
+        "deposit_states": DEPOSIT_STATES,
+    }
+
+
+def add_minutes(moment, minutes):
+    if not moment or not minutes:
+        return moment
+    try:
+        return (datetime.fromisoformat(moment) + timedelta(minutes=float(minutes))) \
+            .isoformat(timespec="seconds")
+    except ValueError:
+        return moment
+
+
+def protest_to_json(row, children=()):
+    ground = PROTEST_GROUNDS.get(row["ground"], {})
+    return {
+        "id": row["id"], "competition_id": row["competition_id"],
+        "delegation_id": row["delegation_id"], "parent_id": row["parent_id"],
+        "competition_event_id": row["competition_event_id"], "participant_id": row["participant_id"],
+        "kind": row["kind"], "kind_label": "Appeal" if row["kind"] == "appeal" else "Protest",
+        "ground": row["ground"], "ground_label": ground.get("label", row["ground"]),
+        "statement": row["statement"],
+        "lodged_by_name": row["lodged_by_name"], "lodged_role": row["lodged_role"],
+        "verbal_notice_at": row["verbal_notice_at"], "event_ended_at": row["event_ended_at"],
+        "lodged_at": row["lodged_at"], "deadline_at": row["deadline_at"],
+        "decide_by": row["decide_by"], "is_late": bool(row["is_late"]),
+        "submitted_to": row["submitted_to"],
+        "submitted_to_label": WITHDRAWAL_RECEIVERS.get(row["submitted_to"] or "", row["submitted_to"]),
+        "heard_by": row["heard_by"],
+        "deposit": row["deposit"], "currency": row["currency"],
+        "deposit_state": row["deposit_state"],
+        "deposit_state_label": DEPOSIT_STATES.get(row["deposit_state"], row["deposit_state"]),
+        "decision": row["decision"],
+        "decision_label": PROTEST_DECISIONS.get(row["decision"], row["decision"]),
+        "decision_reason": row["decision_reason"], "decided_at": row["decided_at"],
+        "form_attachment_id": row["form_attachment_id"],
+        "athlete_name": row["athlete_name"] if "athlete_name" in row.keys() else None,
+        "delegation_name": row["delegation_name"] if "delegation_name" in row.keys() else None,
+        "event_name": row["event_name"] if "event_name" in row.keys() else None,
+        "appealable": row["kind"] == "protest" and row["decision"] == "rejected",
+        "appeals": [protest_to_json(c) for c in children],
+    }
+
+
+PROTEST_SELECT = """
+    SELECT pr.*, p.full_name AS athlete_name, d.name AS delegation_name, e.name AS event_name
+      FROM protests pr
+      LEFT JOIN participants p ON p.id = pr.participant_id
+      LEFT JOIN delegations d ON d.id = pr.delegation_id
+      LEFT JOIN competition_events e ON e.id = pr.competition_event_id
+"""
+
+
+@app.get("/api/competitions/<int:competition_id>/protests")
+@require_auth
+def list_protests(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    user = g.current_user
+    params, where = [competition_id], "WHERE pr.competition_id = ?"
+    if not is_staff(user):
+        mine = [t["id"] for t in user_delegations(conn, user).values()
+                if t["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        where += f" AND pr.delegation_id IN ({','.join('?' * len(mine))})"
+        params += mine
+    rows = conn.execute(PROTEST_SELECT + where + " ORDER BY pr.lodged_at, pr.id", params).fetchall()
+    by_parent = {}
+    for row in rows:
+        if row["parent_id"]:
+            by_parent.setdefault(row["parent_id"], []).append(row)
+    items = [protest_to_json(r, by_parent.get(r["id"], ())) for r in rows if not r["parent_id"]]
+    held = sum(r["deposit"] for r in rows if r["deposit_state"] == "held")
+    forfeited = sum(r["deposit"] for r in rows if r["deposit_state"] == "forfeited")
+    return jsonify({
+        "items": items,
+        "rules": competition_protest_rules(competition),
+        "jury": [official_to_json(o) for o in conn.execute(
+            """SELECT * FROM competition_officials WHERE competition_id = ?
+               AND function IN ('JOA','JOACH') ORDER BY function DESC, full_name""",
+            (competition_id,))],
+        "deposits": {"held": round(held, 2), "forfeited": round(forfeited, 2),
+                     "returned": round(sum(r["deposit"] for r in rows
+                                           if r["deposit_state"] == "returned"), 2),
+                     "currency": competition["currency"]},
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/protests")
+@require_auth
+def lodge_protest(competition_id):
+    """Lodge a protest, with the deposit held from that moment.
+
+    Only the team manager or chef de mission may lodge one, the clock runs from
+    the end of the event, and a protest against a decision of fact is refused
+    in the regulation's own words rather than accepted and then thrown out.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rules = competition_protest_rules(competition)
+    ground = (data.get("ground") or "").strip()
+    if ground not in PROTEST_GROUNDS:
+        raise ApiError(f"A protest has to be on one of: "
+                       f"{', '.join(v['label'] for v in PROTEST_GROUNDS.values() if v['allowed'])}")
+    if not PROTEST_GROUNDS[ground]["allowed"]:
+        raise ApiError("No protest shall be allowed against decisions of fact — whether a swimmer "
+                       "touched, which lane finished first, what the clock read. Protest the "
+                       "conduct of the competition, the conditions, or a ruling instead.")
+    delegation = load_delegation(conn, int(data["delegation_id"]))
+    require_delegation_access(conn, g.current_user, delegation)
+    if delegation["competition_id"] != competition_id:
+        raise ApiError("That team is not at this competition")
+    statement = clean_text(data.get("statement"), "Supporting facts", required=True, max_length=4000)
+
+    event = None
+    if data.get("competition_event_id"):
+        event = conn.execute("SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+                             (data["competition_event_id"], competition_id)).fetchone()
+        if not event:
+            raise ApiError("That event isn't on this competition's programme")
+    # "within thirty (30) minutes after the end of the event in which the
+    # protest is generated" — timed from when the event actually ended, which
+    # the referee gives us, falling back to when it was lodged.
+    ended = clean_text(data.get("event_ended_at"), max_length=25) or None
+    lodged_at = datetime.now().isoformat(timespec="seconds")
+    deadline = add_minutes(ended, rules["window_minutes"]) if ended else None
+    late = bool(deadline and lodged_at > deadline)
+    manager = clean_text(data.get("lodged_by_name"), "Team manager", required=True, max_length=120)
+    role = clean_text(data.get("lodged_role"), max_length=60) or "Team Manager"
+    deposit = rules["deposit"]
+    cur = conn.execute(
+        """INSERT INTO protests (competition_id, delegation_id, competition_event_id, participant_id,
+                                 result_id, kind, ground, statement, lodged_by, lodged_by_name,
+                                 lodged_role, verbal_notice_at, event_ended_at, lodged_at, deadline_at,
+                                 is_late, submitted_to, decide_by, deposit, currency, deposit_state,
+                                 form_attachment_id)
+           VALUES (?,?,?,?,?,'protest',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, delegation["id"], event["id"] if event else None,
+         data.get("participant_id"), data.get("result_id"), ground, statement,
+         g.current_user["sub"], manager, role,
+         clean_text(data.get("verbal_notice_at"), max_length=25) or None,
+         ended, lodged_at, deadline, 1 if late else 0, rules["receiver"],
+         add_minutes(lodged_at, rules["appeal_decision_hours"] * 60), deposit,
+         rules["currency"], "held" if deposit else "waived",
+         data.get("form_attachment_id")))
+    audit(conn, "protest.lodge", "competition", competition_id,
+          f"{delegation['name']}: {PROTEST_GROUNDS[ground]['label']}")
+    notify(conn, [u["id"] for u in conn.execute(
+        "SELECT id FROM users WHERE role IN ('admin','staff') AND is_active = 1")],
+        "protest", f"{delegation['name']} has lodged a protest at {competition['name']}: "
+                   f"{PROTEST_GROUNDS[ground]['label']}.")
+    conn.commit()
+    row = conn.execute(PROTEST_SELECT + "WHERE pr.id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(protest_to_json(row)), 201
+
+
+@app.post("/api/protests/<int:protest_id>/appeal")
+@require_auth
+def appeal_protest(protest_id):
+    """Appeal a rejected protest to the Jury of Appeal, whose decision is final.
+
+    "within sixty (60) minutes of receipt of the TD's written decision" — the
+    clock runs from the decision, not from the race.
+    """
+    data = body()
+    conn = db()
+    parent = conn.execute("SELECT * FROM protests WHERE id = ?", (protest_id,)).fetchone()
+    if not parent:
+        raise NotFound("Protest not found")
+    if parent["kind"] != "protest":
+        raise ApiError("An appeal is against a protest, not against another appeal")
+    if parent["decision"] != "rejected":
+        raise ApiError("There is nothing to appeal until the protest has been rejected")
+    delegation = load_delegation(conn, parent["delegation_id"])
+    require_delegation_access(conn, g.current_user, delegation)
+    competition = load_competition(conn, parent["competition_id"])
+    rules = competition_protest_rules(competition)
+    lodged_at = datetime.now().isoformat(timespec="seconds")
+    deadline = add_minutes(parent["decided_at"], rules["appeal_window_minutes"])
+    late = bool(deadline and lodged_at > deadline)
+    cur = conn.execute(
+        """INSERT INTO protests (competition_id, delegation_id, competition_event_id, participant_id,
+                                 result_id, parent_id, kind, ground, statement, lodged_by,
+                                 lodged_by_name, lodged_role, lodged_at, deadline_at, is_late,
+                                 submitted_to, heard_by, decide_by, deposit, currency, deposit_state)
+           VALUES (?,?,?,?,?,?,'appeal',?,?,?,?,?,?,?,?,?,'Jury of Appeal',?,0,?,'waived')""",
+        (parent["competition_id"], parent["delegation_id"], parent["competition_event_id"],
+         parent["participant_id"], parent["result_id"], parent["id"], parent["ground"],
+         clean_text(data.get("statement"), "Grounds for the appeal", required=True, max_length=4000),
+         g.current_user["sub"],
+         clean_text(data.get("lodged_by_name"), max_length=120) or parent["lodged_by_name"],
+         clean_text(data.get("lodged_role"), max_length=60) or parent["lodged_role"],
+         lodged_at, deadline, 1 if late else 0, rules["receiver"],
+         add_minutes(lodged_at, rules["appeal_decision_hours"] * 60), competition["currency"]))
+    audit(conn, "protest.appeal", "protest", protest_id, delegation["name"])
+    notify(conn, [u["id"] for u in conn.execute(
+        "SELECT id FROM users WHERE role IN ('admin','staff') AND is_active = 1")],
+        "protest", f"{delegation['name']} has appealed to the Jury of Appeal at {competition['name']}.")
+    conn.commit()
+    row = conn.execute(PROTEST_SELECT + "WHERE pr.id = ?", (cur.lastrowid,)).fetchone()
+    return jsonify(protest_to_json(row)), 201
+
+
+@app.patch("/api/protests/<int:protest_id>")
+@require_auth
+def decide_protest(protest_id):
+    """Uphold it or reject it — and the deposit follows the decision.
+
+    "The protest fee shall be refunded if the protest is upheld; it will be
+    forfeited if the protest is rejected." A rejection has to state its
+    reasons, because the team needs them to appeal.
+    """
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM protests WHERE id = ?", (protest_id,)).fetchone()
+    if not row:
+        raise NotFound("Protest not found")
+    decision = data.get("decision", row["decision"])
+    if decision not in PROTEST_DECISIONS:
+        raise ApiError("A protest is upheld, rejected or withdrawn")
+    if decision == "withdrawn":
+        # A team may take its own protest back; the deposit comes back with it.
+        delegation = load_delegation(conn, row["delegation_id"])
+        require_delegation_access(conn, g.current_user, delegation)
+    elif not is_staff(g.current_user):
+        raise Forbidden("A protest is decided by the referee or the technical delegate, not by a team")
+    reason = clean_text(data.get("decision_reason"), max_length=2000) or row["decision_reason"]
+    if decision == "rejected" and not reason:
+        raise ApiError("A rejection has to state its reasons — the team needs them to appeal")
+    state = {"upheld": "returned", "rejected": "forfeited", "withdrawn": "returned"}.get(
+        decision, row["deposit_state"])
+    if not row["deposit"]:
+        state = "waived"
+    if "deposit_state" in data and data["deposit_state"] in DEPOSIT_STATES and is_staff(g.current_user):
+        state = data["deposit_state"]
+    heard_by = clean_text(data.get("heard_by"), max_length=120) or row["heard_by"]
+    conn.execute(
+        """UPDATE protests SET decision = ?, decision_reason = ?, deposit_state = ?, heard_by = ?,
+                  decided_by = ?, decided_at = ? WHERE id = ?""",
+        (decision, reason, state, heard_by, g.current_user["sub"],
+         datetime.now().isoformat(timespec="seconds") if decision != "pending" else None, protest_id))
+    audit(conn, "protest.decide", "protest", protest_id, f"{decision} ({state})")
+    delegation = conn.execute("SELECT * FROM delegations WHERE id = ?", (row["delegation_id"],)).fetchone()
+    if delegation and delegation["contact_user_id"] and is_staff(g.current_user):
+        what = "Appeal" if row["kind"] == "appeal" else "Protest"
+        money = (f" The deposit of {row['deposit']:.2f} {row['currency']} is "
+                 f"{DEPOSIT_STATES[state].lower()}." if row["deposit"] else "")
+        appeal = (" You may appeal to the Jury of Appeal." if decision == "rejected"
+                  and row["kind"] == "protest" else "")
+        notify(conn, [delegation["contact_user_id"]], "protest",
+               f"{what} {decision}: {reason or 'no reason given'}.{money}{appeal}")
+    conn.commit()
+    updated = conn.execute(PROTEST_SELECT + "WHERE pr.id = ?", (protest_id,)).fetchone()
+    return jsonify(protest_to_json(updated))
+
+
+@app.delete("/api/protests/<int:protest_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_protest(protest_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM protests WHERE id = ?", (protest_id,)).fetchone()
+    if not row:
+        raise NotFound("Protest not found")
+    conn.execute("DELETE FROM protests WHERE parent_id = ?", (protest_id,))
+    conn.execute("DELETE FROM protests WHERE id = ?", (protest_id,))
+    audit(conn, "protest.delete", "protest", protest_id, row["ground"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/delegations/<int:delegation_id>/jury")
+@require_auth
+def nominate_jury_member(delegation_id):
+    """"Each country is to nominate a team official in their team list as the
+    Jury of Appeal." So the nomination comes off the team list, not out of thin
+    air — and the same person keeps their own accreditation."""
+    data = body()
+    conn = db()
+    delegation = load_delegation(conn, delegation_id)
+    require_delegation_access(conn, g.current_user, delegation)
+    person = conn.execute("SELECT * FROM participants WHERE id = ? AND delegation_id = ?",
+                          (data.get("participant_id"), delegation_id)).fetchone()
+    if not person:
+        raise ApiError("Pick somebody from your own team list")
+    designation = conn.execute(
+        "SELECT * FROM competition_designations WHERE competition_id = ? AND code = ?",
+        (delegation["competition_id"], person["designation_code"])).fetchone()
+    if designation and designation["counts_as"] == "athlete":
+        raise ApiError("The Jury of Appeal is a team official, not an athlete")
+    function = "JOACH" if (data.get("chair") and is_staff(g.current_user)) else "JOA"
+    existing = conn.execute(
+        """SELECT id FROM competition_officials WHERE competition_id = ? AND nominated_by = ?
+           AND function IN ('JOA','JOACH')""",
+        (delegation["competition_id"], delegation["name"])).fetchone()
+    if existing:
+        conn.execute(
+            """UPDATE competition_officials SET full_name = ?, participant_id = ?, function = ?,
+                      country = ?, email = ? WHERE id = ?""",
+            (person["full_name"], person["id"], function, delegation["country"],
+             person["email"], existing["id"]))
+        official_id = existing["id"]
+    else:
+        official_id = conn.execute(
+            """INSERT INTO competition_officials (competition_id, full_name, given_name, family_name,
+                   function, country, email, participant_id, nominated_by, designation_code)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (delegation["competition_id"], person["full_name"], person["given_name"],
+             person["family_name"], function, delegation["country"], person["email"],
+             person["id"], delegation["name"], person["designation_code"])).lastrowid
+    audit(conn, "jury.nominate", "delegation", delegation_id, person["full_name"])
+    conn.commit()
+    row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()
+    return jsonify(official_to_json(row)), 201
+
+
 # ---- events that did not draw enough entries --------------------------------
 
 def event_minimum(competition, event):
@@ -9137,6 +9602,7 @@ def delegation_to_json(conn, row, detail=False):
                            "currency": competition["currency"],
                            "rules_edition": competition["rules_edition"],
                            "withdrawal_rules": competition_withdrawal_rules(competition),
+                           "protest_rules": competition_protest_rules(competition),
                            "results_published": bool(competition["results_published"])} if competition else None
     counts = conn.execute(
         """SELECT COUNT(*) AS people,
@@ -11871,8 +12337,9 @@ REPORT_KINDS = {
                   "about": "What was invoiced, what has been received, and what is outstanding."},
     "accommodation": {"label": "Accommodation & rooming", "scope": "own",
                       "about": "Rooms booked and who is in each of them."},
-    "withdrawals": {"label": "Withdrawals & fees", "scope": "own",
-                    "about": "Every withdrawal and no-show, what it cost, and what was waived."},
+    "withdrawals": {"label": "Withdrawals, protests & fees", "scope": "own",
+                    "about": "Every withdrawal, no-show and protest — what it cost, what was waived, "
+                             "and where each deposit ended up."},
 }
 REPORT_FORMATS = ["csv", "xlsx", "pdf"]
 
@@ -12026,12 +12493,46 @@ def _withdrawal_report(conn, competition, delegation_ids):
         """SELECT event_no, name, cancelled_reason, cancelled_at FROM competition_events
            WHERE competition_id = ? AND cancelled = 1 ORDER BY sort_order, id""",
         (competition["id"],)).fetchall()
+    # Protest deposits are the other money that changes hands at the desk:
+    # held when lodged, then returned or forfeited by the decision.
+    protest_clause, protest_params = _team_clause(delegation_ids, column="pr.delegation_id")
+    protests = conn.execute(
+        f"""SELECT pr.*, d.name AS team, e.name AS event_name, p.full_name AS athlete_name
+            FROM protests pr
+            LEFT JOIN delegations d ON d.id = pr.delegation_id
+            LEFT JOIN competition_events e ON e.id = pr.competition_event_id
+            LEFT JOIN participants p ON p.id = pr.participant_id
+            WHERE pr.competition_id = ?{protest_clause}
+            ORDER BY pr.lodged_at, pr.id""",
+        [competition["id"], *protest_params]).fetchall()
+    held = sum(float(r["deposit"] or 0) for r in protests if r["deposit_state"] == "held")
+    forfeited = sum(float(r["deposit"] or 0) for r in protests if r["deposit_state"] == "forfeited")
+    returned = sum(float(r["deposit"] or 0) for r in protests if r["deposit_state"] == "returned")
+    protest_rows = [[
+        r["team"] or "", "Appeal" if r["kind"] == "appeal" else "Protest",
+        (r["lodged_at"] or "").replace("T", " ")[:16], "yes" if r["is_late"] else "",
+        PROTEST_GROUNDS.get(r["ground"], {}).get("label", r["ground"]),
+        r["event_name"] or "", r["athlete_name"] or "", r["lodged_by_name"] or "",
+        (r["statement"] or "")[:300],
+        f"{float(r['deposit'] or 0):.2f}", DEPOSIT_STATES.get(r["deposit_state"], r["deposit_state"]),
+        PROTEST_DECISIONS.get(r["decision"], r["decision"]), (r["decision_reason"] or "")[:300],
+        (r["decided_at"] or "").replace("T", " ")[:16], r["heard_by"] or ""] for r in protests]
+    summary += [["", ""],
+                ["Protests and appeals", len(protests)],
+                ["Deposits held", f"{held:.2f} {currency}"],
+                ["Deposits forfeited to the organising committee", f"{forfeited:.2f} {currency}"],
+                ["Deposits returned", f"{returned:.2f} {currency}"]]
     sheets = [("Withdrawals", headers, table),
+              ("Protests & appeals",
+               ["Team", "Kind", "Lodged", "Late", "Ground", "Event", "Athlete", "Lodged by",
+                "Supporting facts", "Deposit", "Where the deposit went", "Decision", "Reason",
+                "Decided", "Heard by"],
+               protest_rows),
               ("Summary", ["", ""], summary),
               ("Cancelled events", ["No.", "Event", "Why", "When"],
                [[c["event_no"] or "", c["name"], c["cancelled_reason"] or "",
                  (c["cancelled_at"] or "")[:16]] for c in cancelled])]
-    return "Withdrawals & fees", headers, table, sheets
+    return "Withdrawals, protests & fees", headers, table, sheets
 
 
 def _results_report(conn, competition, _delegation_ids):
@@ -15678,7 +16179,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="accreditation">Accreditation</button>
       <button data-pane="invitations">Invitations</button>
       <button data-pane="teams">Teams</button>
-      <button data-pane="withdrawals">Withdrawals</button>
+      <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
     </div>
 
@@ -15921,6 +16422,41 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="card-head"><h2>Declared withdrawals</h2><span class="muted" id="wd-totals"></span></div>
         <div id="wd-list"></div>
         <div id="wd-error" class="field-error" style="display:none"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pr-totals"></span></div>
+        <p class="muted" style="margin-top:-6px;">"Any written protest must first be made and submitted by
+          the Chef de Mission or Team Manager within thirty (30) minutes after the end of the event, with
+          the payment of a protest fee. […] The protest fee shall be refunded if the protest is upheld; it
+          will be forfeited if the protest is rejected." Deposits are held here from the moment a protest
+          is lodged, and follow the decision.</p>
+        <div class="grid-2">
+          <div><label for="pr-window">Protest window, in minutes</label>
+            <input id="pr-window" type="number" min="0" step="5" />
+            <div class="muted" style="font-size:12.5px;">After the end of the event concerned.</div></div>
+          <div><label for="pr-deposit">Deposit per protest</label>
+            <input id="pr-deposit" type="number" min="0" step="0.01" /></div>
+          <div><label for="pr-to">Protests submitted to</label><select id="pr-to"></select></div>
+          <div><label for="pr-appeal-window">Appeal window, in minutes</label>
+            <input id="pr-appeal-window" type="number" min="0" step="5" />
+            <div class="muted" style="font-size:12.5px;">From receipt of the written decision.</div></div>
+          <div><label for="pr-appeal-hours">Jury of Appeal must decide within, in hours</label>
+            <input id="pr-appeal-hours" type="number" min="0" step="0.5" /></div>
+        </div>
+        <div class="actions"><button class="small primary" id="pr-save-btn">Save protest rules</button></div>
+        <div id="pr-settings-error" class="field-error" style="display:none"></div>
+        <div id="pr-settings-ok" class="field-ok" style="display:none"></div>
+
+        <h3 style="margin-top:18px;">Jury of Appeal</h3>
+        <p class="muted" style="margin-top:-6px;font-size:12.5px;">"The Jury of Appeal shall comprise of one
+          representative from each participating NOC. The Technical Delegate will act as its chairman."
+          Each team nominates theirs from their own team list; their decision is final.</p>
+        <div id="pr-jury"></div>
+
+        <h3 style="margin-top:18px;">Lodged</h3>
+        <div id="pr-list"></div>
+        <div id="pr-error" class="field-error" style="display:none"></div>
       </div>
     </div>
 
@@ -16510,6 +17046,83 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("wd-error", e.message); }
     }
 
+    function fillProtestSettings() {
+      const r = competition.protest_rules || {};
+      $("pr-to").innerHTML = Object.entries(WD_RECEIVERS)
+        .map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+      $("pr-to").value = r.receiver || "referee";
+      $("pr-window").value = r.window_minutes ?? 30;
+      $("pr-deposit").value = r.deposit ?? 0;
+      $("pr-appeal-window").value = r.appeal_window_minutes ?? 60;
+      $("pr-appeal-hours").value = r.appeal_decision_hours ?? 2;
+    }
+
+    function protestRow(pr, depth) {
+      const pad = depth ? ` style="padding-left:${18 * depth}px;"` : "";
+      return `<tr>
+        <td${pad}>${esc((pr.lodged_at || "").replace("T", " ").slice(0, 16))}
+          ${pr.is_late ? `<span class="badge" style="background:var(--st-blocked-bg);color:var(--st-blocked-ink)">late</span>` : ""}
+          <div class="muted">${esc(pr.kind_label)}${depth ? " — to the Jury of Appeal" : ""}</div></td>
+        <td>${esc(pr.delegation_name || "")}<div class="muted">${esc(pr.lodged_by_name || "")}
+          ${pr.lodged_role ? `(${esc(pr.lodged_role)})` : ""}</div></td>
+        <td>${esc(pr.ground_label)}<div class="muted">${esc((pr.statement || "").slice(0, 140))}</div>
+          ${pr.event_name ? `<div class="muted">${esc(pr.event_name)}</div>` : ""}</td>
+        <td>${pr.deposit ? `${esc(money(pr.deposit, pr.currency))}
+            <div class="muted">${esc(pr.deposit_state_label)}</div>` : `<span class="muted">none</span>`}</td>
+        <td>${esc(pr.decision_label)}
+          ${pr.decision_reason ? `<div class="muted">${esc(pr.decision_reason)}</div>` : ""}</td>
+        <td class="right">${pr.decision === "pending"
+          ? `<button class="small primary" data-uphold="${pr.id}">Uphold</button>
+             <button class="small danger" data-reject="${pr.id}">Reject</button>`
+          : `<button class="small danger" data-drop="${pr.id}">Delete</button>`}</td>
+      </tr>` + (pr.appeals || []).map((a) => protestRow(a, depth + 1)).join("");
+    }
+
+    async function loadProtests() {
+      fillProtestSettings();
+      try {
+        const data = await api(`/api/competitions/${competitionId}/protests`);
+        const cur = data.deposits.currency || "";
+        $("pr-totals").textContent = data.items.length
+          ? `${data.items.length} lodged · ${money(data.deposits.held, cur)} held · `
+            + `${money(data.deposits.forfeited, cur)} forfeited`
+          : "";
+        $("pr-jury").innerHTML = data.jury.length
+          ? `<table class="data"><tbody>` + data.jury.map((j) => `<tr>
+              <td>${esc(j.full_name)}</td><td class="muted">${esc(j.country || "")}</td>
+              <td class="muted">${esc(j.function_label)}</td>
+              <td class="muted">${esc(j.nominated_by || "")}</td></tr>`).join("") + `</tbody></table>`
+          : `<p class="muted">No jury nominated yet. Each team names theirs from their own team list,
+             and the technical delegate chairs it.</p>`;
+        $("pr-list").innerHTML = data.items.length ? `<table class="data"><thead><tr>
+            <th>Lodged</th><th>Team</th><th>Ground</th><th>Deposit</th><th>Decision</th><th></th>
+          </tr></thead><tbody>` + data.items.map((pr) => protestRow(pr, 0)).join("") + `</tbody></table>`
+          : `<p class="muted">Nothing protested.</p>`;
+        const decide = (id, decision) => guard("pr-error", async () => {
+          const reason = prompt(decision === "rejected"
+            ? "Rejecting. State the reasons — the team needs them to appeal."
+            : "Upholding. What did you find?");
+          if (reason === null) return;
+          if (decision === "rejected" && !reason.trim()) {
+            showError("pr-error", "A rejection has to state its reasons."); return;
+          }
+          await api(`/api/protests/${id}`, { method: "PATCH",
+            body: JSON.stringify({ decision, decision_reason: reason }) });
+          await loadProtests();
+        });
+        $("pr-list").querySelectorAll("[data-uphold]").forEach((b) =>
+          b.addEventListener("click", () => decide(b.dataset.uphold, "upheld")));
+        $("pr-list").querySelectorAll("[data-reject]").forEach((b) =>
+          b.addEventListener("click", () => decide(b.dataset.reject, "rejected")));
+        $("pr-list").querySelectorAll("[data-drop]").forEach((b) =>
+          b.addEventListener("click", () => guard("pr-error", async () => {
+            if (!confirm("Delete this protest and any appeal against it?")) return;
+            await api(`/api/protests/${b.dataset.drop}`, { method: "DELETE" });
+            await loadProtests();
+          })));
+      } catch (e) { showError("pr-error", e.message); }
+    }
+
     function renderReview() {
       if (!review) { $("wd-review").innerHTML = ""; show("wd-cancel-actions", false); return; }
       if (!review.below.length) {
@@ -16567,7 +17180,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         }
         if (btn.dataset.pane === "invitations") await loadInvitations();
         if (btn.dataset.pane === "teams") await loadTeams();
-        if (btn.dataset.pane === "withdrawals") await loadWithdrawals();
+        if (btn.dataset.pane === "withdrawals") { await loadWithdrawals(); await loadProtests(); }
       });
     });
 
@@ -16589,6 +17202,21 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("wd-settings-ok").textContent = "Saved.";
       show("wd-settings-ok", true);
       setTimeout(() => show("wd-settings-ok", false), 2500);
+    }));
+
+    $("pr-save-btn").addEventListener("click", () => guard("pr-settings-error", async () => {
+      await api(`/api/competitions/${competitionId}`, { method: "PATCH", body: JSON.stringify({
+        protest_window_minutes: Number($("pr-window").value || 0),
+        protest_deposit: Number($("pr-deposit").value || 0),
+        protests_to: $("pr-to").value,
+        appeal_window_minutes: Number($("pr-appeal-window").value || 0),
+        appeal_decision_hours: Number($("pr-appeal-hours").value || 0),
+      }) });
+      await loadCompetition();
+      fillProtestSettings();
+      $("pr-settings-ok").textContent = "Saved.";
+      show("pr-settings-ok", true);
+      setTimeout(() => show("pr-settings-ok", false), 2500);
     }));
 
     $("wd-review-btn").addEventListener("click", () => guard("wd-review-error", async () => {
@@ -16890,6 +17518,38 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       <div class="card section-title"><div class="card-head"><h2>Entries</h2><span class="muted" id="entry-count"></span></div>
         <div id="entries-list"></div>
         <div id="entries-note" class="muted" style="font-size:12.5px;margin-top:10px;"></div></div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pt-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">A protest comes from the team manager or chef de mission,
+          in writing, with the supporting facts, within the window after the event ends. No protest is
+          allowed against a decision of fact &mdash; whether a swimmer touched, which lane finished first,
+          what the clock read.</p>
+        <div class="grid-2">
+          <div><label for="pt-ground">What is the protest about?</label><select id="pt-ground"></select></div>
+          <div><label for="pt-event">Event (if it is about one)</label><select id="pt-event"></select></div>
+          <div><label for="pt-manager">Lodged by</label>
+            <input id="pt-manager" type="text" placeholder="Team manager's name" /></div>
+          <div><label for="pt-ended">The event ended at</label>
+            <input id="pt-ended" type="datetime-local" />
+            <div class="muted" style="font-size:12.5px;">The window is timed from here.</div></div>
+        </div>
+        <label for="pt-statement">Supporting facts</label>
+        <textarea id="pt-statement" rows="3" placeholder="What happened, and which rule it breaches"></textarea>
+        <div class="actions"><button class="small primary" id="pt-lodge-btn">Lodge the protest</button></div>
+        <div id="pt-ground-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="pt-error" class="field-error" style="display:none"></div>
+        <div id="pt-list" style="margin-top:14px;"></div>
+
+        <h3 style="margin-top:18px;">Your Jury of Appeal representative</h3>
+        <p class="muted" style="margin-top:-6px;font-size:12.5px;">Each country nominates one team official
+          to sit on the Jury of Appeal, whose decision on an appeal is final.</p>
+        <div class="toolbar">
+          <select id="pt-jury-pick" class="grow"></select>
+          <button class="small" id="pt-jury-btn">Nominate</button>
+        </div>
+        <div id="pt-jury-note" class="field-ok" style="display:none"></div>
+      </div>
     </div>
 
     <div id="pane-travel" style="display:none;">
@@ -17120,6 +17780,73 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         : "";
     }
 
+    /* ---------- protests ---------- */
+    function renderProtestForm() {
+      const rules = delegation.competition.protest_rules || {};
+      const grounds = rules.grounds || {};
+      $("pt-ground").innerHTML = Object.entries(grounds)
+        .map(([key, spec]) => `<option value="${key}"${spec.allowed ? "" : " data-blocked=\"1\""}>`
+          + `${esc(spec.label)}${spec.allowed ? "" : " — never allowed"}</option>`).join("");
+      $("pt-event").innerHTML = `<option value="">Not about one event</option>`
+        + (delegation.events || []).map((e) =>
+            `<option value="${e.id}">${esc(e.code)} — ${esc(e.name)}</option>`).join("");
+      const describe = () => {
+        const spec = grounds[$("pt-ground").value] || {};
+        $("pt-ground-note").textContent = spec.about || "";
+      };
+      $("pt-ground").onchange = describe;
+      describe();
+      $("pt-note").textContent = rules.deposit
+        ? `${rules.window_minutes} minutes after the event, `
+          + `${money(rules.deposit, rules.currency)} deposit, to the ${rules.receiver_label}`
+        : "";
+      const officials = delegation.roster.filter((p) => p.counts_as !== "athlete");
+      $("pt-jury-pick").innerHTML = officials.length
+        ? officials.map((p) => `<option value="${p.id}">${esc(p.full_name)}`
+            + ` — ${esc(p.designation_name || "")}</option>`).join("")
+        : `<option value="">Add a team official first</option>`;
+    }
+
+    async function loadProtests() {
+      try {
+        const data = await api(`/api/competitions/${delegation.competition.id}/protests`);
+        const render = (pr, depth) => `<tr>
+          <td style="padding-left:${18 * depth}px;">${esc((pr.lodged_at || "").replace("T", " ").slice(0, 16))}
+            <div class="muted">${esc(pr.kind_label)}</div></td>
+          <td>${esc(pr.ground_label)}
+            <div class="muted">${esc((pr.statement || "").slice(0, 160))}</div></td>
+          <td>${pr.deposit ? `${esc(money(pr.deposit, pr.currency))}
+            <div class="muted">${esc(pr.deposit_state_label)}</div>` : `<span class="muted">none</span>`}</td>
+          <td>${esc(pr.decision_label)}
+            ${pr.decision_reason ? `<div class="muted">${esc(pr.decision_reason)}</div>` : ""}</td>
+          <td class="num">${pr.appealable
+            ? `<button class="small" data-appeal="${pr.id}">Appeal</button>` : ""}
+            ${pr.decision === "pending"
+              ? `<button class="small danger" data-pull="${pr.id}">Withdraw</button>` : ""}</td>
+        </tr>` + (pr.appeals || []).map((a) => render(a, depth + 1)).join("");
+        $("pt-list").innerHTML = data.items.length
+          ? `<table class="data"><thead><tr><th>Lodged</th><th>Ground</th><th>Deposit</th>
+             <th>Decision</th><th></th></tr></thead><tbody>`
+            + data.items.map((pr) => render(pr, 0)).join("") + `</tbody></table>`
+          : `<p class="muted">Nothing protested.</p>`;
+        $("pt-list").querySelectorAll("[data-appeal]").forEach((b) =>
+          b.addEventListener("click", () => guard("pt-error", async () => {
+            const why = prompt("Appealing to the Jury of Appeal. On what grounds?");
+            if (!why) return;
+            await api(`/api/protests/${b.dataset.appeal}/appeal`, { method: "POST",
+              body: JSON.stringify({ statement: why }) });
+            await loadProtests();
+          })));
+        $("pt-list").querySelectorAll("[data-pull]").forEach((b) =>
+          b.addEventListener("click", () => guard("pt-error", async () => {
+            if (!confirm("Withdraw this protest? The deposit comes back.")) return;
+            await api(`/api/protests/${b.dataset.pull}`, { method: "PATCH",
+              body: JSON.stringify({ decision: "withdrawn" }) });
+            await loadProtests();
+          })));
+      } catch (e) { $("pt-list").innerHTML = ""; }
+    }
+
     async function withdrawEntry(id) {
       const reason = prompt("Withdrawing. Why? (the organisers see this)");
       if (reason === null) return;
@@ -17193,6 +17920,8 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       await api(`/api/participants/${id}`, { method: "DELETE" });
       await load();
     }
+
+    const money = (value, cur) => `${Number(value || 0).toFixed(2)} ${cur || ""}`.trim();
 
     async function removeEntry(id) {
       await api(`/api/entries/${id}`, { method: "DELETE" });
@@ -17311,6 +18040,26 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       await load();
     }));
 
+    $("pt-lodge-btn").addEventListener("click", () => guard("pt-error", async () => {
+      await api(`/api/competitions/${delegation.competition.id}/protests`, { method: "POST",
+        body: JSON.stringify({
+          delegation_id: delegation.id, ground: $("pt-ground").value,
+          competition_event_id: $("pt-event").value || null,
+          lodged_by_name: $("pt-manager").value,
+          event_ended_at: $("pt-ended").value || null,
+          statement: $("pt-statement").value,
+        }) });
+      $("pt-statement").value = "";
+      await loadProtests();
+    }));
+
+    $("pt-jury-btn").addEventListener("click", () => guard("pt-error", async () => {
+      const person = await api(`/api/delegations/${delegationId}/jury`, { method: "POST",
+        body: JSON.stringify({ participant_id: Number($("pt-jury-pick").value) }) });
+      $("pt-jury-note").textContent = `${person.full_name} is your Jury of Appeal representative.`;
+      show("pt-jury-note", true);
+    }));
+
     $("add-entry-btn").addEventListener("click", () => guard("entry-error", async () => {
       await api(`/api/delegations/${delegationId}/entries`, { method: "POST", body: JSON.stringify({
         participant_id: Number($("e-athlete").value), competition_event_id: Number($("e-event").value),
@@ -17332,6 +18081,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
     function renderAll() {
       renderHeader(); renderChecklist(); renderMoney(); renderRoster(); renderEntries(); renderTravel();
+      renderProtestForm(); loadProtests();
       loadTeamResults(); loadPhases(); loadTeamReports();
       if (!window.__draftsWatched) {
         window.__draftsWatched = true;
@@ -20838,6 +21588,125 @@ def run_selftest():
               status == 200 and [e for e in call("GET", f"/api/competitions/{comp_id}/events",
                                                  staff_token)[1]["items"]
                                  if e["id"] == thin["event_id"]][0]["cancelled"] is False, restored)
+
+        # --- protests, appeals and the deposit --------------------------------------------
+        # The SEA Games handbook's own numbers: 30 minutes, 200 USD, an appeal
+        # within 60 minutes, the jury deciding within 2 hours.
+        status, pr_rules = call("PATCH", f"/api/competitions/{comp_id}", admin_token,
+                                {"protest_window_minutes": 30, "protest_deposit": 200,
+                                 "protests_to": "technical_delegate",
+                                 "appeal_window_minutes": 60, "appeal_decision_hours": 2})
+        check("the protest rules come off the regulation too",
+              status == 200 and pr_rules["protest_rules"]["deposit"] == 200
+              and pr_rules["protest_rules"]["receiver_label"] == "Technical Delegate"
+              and pr_rules["protest_rules"]["window_minutes"] == 30,
+              pr_rules.get("protest_rules"))
+
+        status, fact = call("POST", f"/api/competitions/{comp_id}/protests", biz_admin_token,
+                            {"delegation_id": delegation_id, "ground": "fact",
+                             "statement": "The clock was wrong", "lodged_by_name": "Coach Lim"})
+        check("a protest against a decision of fact is refused, in the regulation's own words",
+              status == 400 and "decisions of fact" in fact.get("error", ""), fact)
+        status, nothing = call("POST", f"/api/competitions/{comp_id}/protests", biz_admin_token,
+                               {"delegation_id": delegation_id, "ground": "rules",
+                                "lodged_by_name": "Coach Lim"})
+        check("and one with no supporting facts is refused", status == 400, nothing)
+
+        ended = (datetime.now() - timedelta(minutes=5)).isoformat(timespec="seconds")
+        status, protest = call("POST", f"/api/competitions/{comp_id}/protests", biz_admin_token,
+                               {"delegation_id": delegation_id, "ground": "rules",
+                                "competition_event_id": codes["SW-50FR-M"]["id"],
+                                "statement": "Lane 4 was started before the field was still",
+                                "lodged_by_name": "Coach Lim", "lodged_role": "Team Manager",
+                                "event_ended_at": ended})
+        check("a team manager lodges a protest and the deposit is held from that moment",
+              status == 201 and protest["deposit"] == 200
+              and protest["deposit_state"] == "held" and protest["decision"] == "pending", protest)
+        check("the thirty minutes run from the end of the event, not from the protest",
+              protest["deadline_at"] == (datetime.fromisoformat(ended)
+                                         + timedelta(minutes=30)).isoformat(timespec="seconds")
+              and protest["is_late"] is False, protest["deadline_at"])
+        check("and it is submitted to whoever the regulation names",
+              protest["submitted_to_label"] == "Technical Delegate", protest["submitted_to_label"])
+
+        late_end = (datetime.now() - timedelta(minutes=90)).isoformat(timespec="seconds")
+        status, stale = call("POST", f"/api/competitions/{comp_id}/protests", biz_admin_token,
+                             {"delegation_id": delegation_id, "ground": "safety",
+                              "statement": "The water was too cold", "lodged_by_name": "Coach Lim",
+                              "event_ended_at": late_end})
+        check("one lodged after the window is taken but marked late",
+              status == 201 and stale["is_late"] is True, stale)
+        call("DELETE", f"/api/protests/{stale['id']}", staff_token)
+
+        status, _ = call("PATCH", f"/api/protests/{protest['id']}", biz_admin_token,
+                         {"decision": "upheld", "decision_reason": "We were right"})
+        check("a team can't decide its own protest", status == 403, status)
+        status, no_reason = call("PATCH", f"/api/protests/{protest['id']}", staff_token,
+                                 {"decision": "rejected"})
+        check("and a rejection without reasons is refused — the team needs them to appeal",
+              status == 400 and "reasons" in no_reason.get("error", ""), no_reason)
+
+        status, rejected = call("PATCH", f"/api/protests/{protest['id']}", staff_token,
+                                {"decision": "rejected",
+                                 "decision_reason": "The starter's recall was within the rules",
+                                 "heard_by": "Tanon SAENGNAK, Technical Delegate"})
+        check("rejecting a protest forfeits the deposit to the organising committee",
+              status == 200 and rejected["decision"] == "rejected"
+              and rejected["deposit_state"] == "forfeited" and rejected["appealable"] is True,
+              rejected)
+
+        status, appeal = call("POST", f"/api/protests/{protest['id']}/appeal", biz_admin_token,
+                              {"statement": "The recall was after the signal"})
+        check("a rejected protest can be appealed to the Jury of Appeal",
+              status == 201 and appeal["kind"] == "appeal"
+              and appeal["heard_by"] == "Jury of Appeal" and appeal["deposit"] == 0, appeal)
+        check("and the sixty minutes run from the written decision, not from the race",
+              appeal["deadline_at"] == (datetime.fromisoformat(rejected["decided_at"])
+                                        + timedelta(minutes=60)).isoformat(timespec="seconds"),
+              appeal["deadline_at"])
+        status, again = call("POST", f"/api/protests/{appeal['id']}/appeal", biz_admin_token,
+                             {"statement": "Still unhappy"})
+        check("there is no appeal against an appeal — the jury's decision is final", status == 400, again)
+
+        status, upheld = call("PATCH", f"/api/protests/{appeal['id']}", staff_token,
+                              {"decision": "upheld", "decision_reason": "The recall came too late",
+                               "heard_by": "Jury of Appeal"})
+        check("the jury upholds it", status == 200 and upheld["decision"] == "upheld", upheld)
+        status, put_back = call("PATCH", f"/api/protests/{protest['id']}", staff_token,
+                                {"decision": "upheld", "deposit_state": "returned",
+                                 "decision_reason": "Overturned on appeal"})
+        check("and the original protest's deposit comes back with it",
+              put_back["deposit_state"] == "returned", put_back)
+
+        status, listed = call("GET", f"/api/competitions/{comp_id}/protests", staff_token)
+        check("the appeal is filed under the protest it is against, not beside it",
+              len(listed["items"]) == 1 and len(listed["items"][0]["appeals"]) == 1,
+              [(i["kind"], len(i["appeals"])) for i in listed["items"]])
+        check("and the deposits are totalled for the finance desk",
+              listed["deposits"]["returned"] == 200 and listed["deposits"]["held"] == 0,
+              listed["deposits"])
+        check("a team sees its own protests and no one else's",
+              call("GET", f"/api/competitions/{comp_id}/protests", biz_admin_token)[0] == 200
+              and call("GET", f"/api/competitions/{comp_id}/protests", customer_token)[0] == 403)
+
+        # "Each country is to nominate a team official in their team list as
+        # the Jury of Appeal."
+        status, juror = call("POST", f"/api/delegations/{delegation_id}/jury", biz_admin_token,
+                             {"participant_id": coach["id"]})
+        check("a team nominates its jury representative off its own team list",
+              status == 201 and juror["function"] == "JOA"
+              and juror["full_name"] == "Coach Lim", juror)
+        status, data = call("POST", f"/api/delegations/{delegation_id}/jury", biz_admin_token,
+                            {"participant_id": swimmer["id"]})
+        check("but not an athlete", status == 400 and "official" in data.get("error", ""), data)
+        status, panel = call("GET", f"/api/competitions/{comp_id}/protests", staff_token)
+        check("and the jury shows up on the competition's own panel",
+              any(j["full_name"] == "Coach Lim" for j in panel["jury"]), panel["jury"])
+
+        response = client.get(f"/api/competitions/{comp_id}/reports/withdrawals?format=csv",
+                              headers={"Authorization": f"Bearer {admin_token}"})
+        check("and the protest goes onto the fee report with the rest of the money",
+              response.status_code == 200, response.status_code)
 
         # --- the minus-one rule ----------------------------------------------------------
         check("three starters and the minus-one rule means two medals",
