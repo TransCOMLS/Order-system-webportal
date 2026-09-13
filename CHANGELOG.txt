@@ -6,7 +6,7 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 31,999. The dependency list has not
+The file started at 1,230 lines and is now 32,418. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
@@ -35,6 +35,34 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Stop anybody having to read a password out — 925 checks
+-------------------------------------------------------
+
+An administrator created an account, read the generated password off the
+screen and passed it on, and somebody who forgot theirs had to ask staff for a
+new one. During a championship that is a team manager at a hotel desk in
+another country at ten at night. It was the last item but three in the "not
+yet built" list, and the thing it described — emailing somebody their password
+— is not worth building.
+
+A single-use link instead. A new account gets one good for three days;
+"forgotten your password?" on the sign-in page sends one good for four hours.
+Only the hash of the token is stored, so a copy of the database is not a way
+in. The old password keeps working until the link is used, so a reset sent by
+mistake locks nobody out, and asking for a second link kills the first. The
+forgotten-password form answers identically whether or not the address is
+known, and goes through the same throttle as signing in, so it cannot be used
+to walk a list of addresses or to mail-bomb one.
+
+Where no mail server is configured the link comes back to the administrator to
+pass on — still a link that works once, never a password. Nothing in the
+system now holds or displays anybody's password at any point.
+
+One thing it turned up: every link in every outgoing email is relative unless
+PORTAL_BASE_URL is set, which makes them unclickable — true of invitations and
+order notifications too, and silent until now. The outbox view says so, and so
+does the server on start-up.
 
 A record book that carries across meets — 909 checks
 ----------------------------------------------------

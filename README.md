@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (909 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (925 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -43,6 +43,29 @@ an **organisation** (which creates the organisation and makes them its
 administrator). Signup can only ever produce a customer account — staff and
 administrator logins exist solely through *Accounts*, which only an
 administrator can reach.
+
+### Passwords
+
+Nothing here ever holds somebody's password, so nobody — including the
+administrator who created their account — is ever shown one.
+
+- **A new account gets a link, not a password.** It is single-use, expires in
+  three days, and lets the person set their own. Where a mail server is
+  configured it goes to them and nobody else sees it; where one is not, it
+  comes back to the administrator to pass on, which is still a link that works
+  once rather than a password read down a phone.
+- **"Forgotten your password?"** on the sign-in page sends the same kind of
+  link, good for four hours. It answers identically whether or not the address
+  has an account here, because which of a list of addresses does is worth
+  knowing on its own, and it goes through the same throttle as signing in so
+  the form cannot be used to mail-bomb somebody or walk a list.
+- **The old password keeps working until the link is used**, so a reset sent by
+  mistake locks nobody out. Asking for a second link kills the first.
+- **Only the hash of the token is stored.** A copy of the database is not a way
+  into anybody's account.
+- Using a link signs the person straight in — they have just proved they can
+  read the address the account is registered to, which is what the sign-in form
+  asks of them — and clears any sign-in throttle against that account.
 
 ### What signup asks for
 
@@ -1028,13 +1051,11 @@ current one.
   channel would hook in).
 - A real payment gateway: `POST /api/orders/:id/pay` simulates a successful
   charge rather than redirecting and waiting on a webhook.
-- Emailing a customer their temporary password: an administrator reads it off
-  the screen once and passes it on.
 
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 909 checks: signup for both account types (and that signup
+database and runs 925 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

@@ -1163,6 +1163,20 @@ CREATE TABLE IF NOT EXISTS email_outbox (
     sent_at     TEXT
 );
 
+CREATE TABLE IF NOT EXISTS password_resets (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id        INTEGER NOT NULL REFERENCES users(id),
+    -- Only the hash is kept. A stolen database does not hand anybody a live
+    -- link, and nothing in here can print somebody's way into their account.
+    token_hash     TEXT NOT NULL UNIQUE,
+    purpose        TEXT NOT NULL DEFAULT 'reset',
+    expires_at     TEXT NOT NULL,
+    used_at        TEXT,
+    created_by     INTEGER REFERENCES users(id),
+    created_ip     TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS login_attempts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     email       TEXT NOT NULL,
@@ -1233,6 +1247,7 @@ CREATE INDEX IF NOT EXISTS idx_attachments_order ON attachments(order_id);
 CREATE INDEX IF NOT EXISTS idx_attachments_payment ON attachments(payment_id);
 CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity, entity_id);
 CREATE INDEX IF NOT EXISTS idx_login_attempts ON login_attempts(email, created_at);
+CREATE INDEX IF NOT EXISTS idx_password_resets ON password_resets(user_id, expires_at);
 """
 
 # Columns added after the original release; applied to existing databases by
@@ -4337,8 +4352,17 @@ def email_outbox():
                         params + [limit, offset]).fetchall()
     counts = {r["status"]: r["n"] for r in conn.execute(
         "SELECT status, COUNT(*) AS n FROM email_outbox GROUP BY status")}
+    # Every link in an outgoing email is built with portal_link(), which can
+    # only make an absolute URL if PORTAL_BASE_URL is set. Without it the mail
+    # goes out with "/set-password.html?token=…" in it, which nobody can click.
+    # That is silent unless somebody is told, so: told.
+    warnings = []
+    if email_enabled() and not BASE_URL:
+        warnings.append("PORTAL_BASE_URL is not set, so links in outgoing email are relative and "
+                        "cannot be clicked. Set it to this portal's address.")
     return jsonify({"items": [dict(r) for r in rows], "counts": counts, "configured": email_enabled(),
-                    "host": SMTP_HOST, "from": SMTP_FROM})
+                    "host": SMTP_HOST, "from": SMTP_FROM, "base_url": BASE_URL or None,
+                    "warnings": warnings})
 
 
 @app.post("/api/email/outbox/retry")
@@ -4350,6 +4374,213 @@ def retry_outbox():
     conn.commit()
     sent, failed = drain_outbox(conn)
     return jsonify({"sent": sent, "failed": failed})
+
+
+# ---- setting a password without anybody reading one out -----------------------
+#
+# An administrator used to create an account, read the generated password off
+# the screen and pass it on, and somebody who forgot theirs had to ask staff
+# for a new one. During a championship that is a team manager at a hotel desk
+# in another country at ten at night.
+#
+# So: a single-use link, good for a few hours, that lets a person set their own
+# password. The password itself is never emailed, never logged and never shown
+# to anybody — including the administrator who created the account. Only the
+# hash of the token is stored, so a copy of the database is not a way in.
+
+RESET_TTL_HOURS = float(os.environ.get("PORTAL_RESET_TTL_HOURS") or 4)
+INVITE_TTL_HOURS = float(os.environ.get("PORTAL_INVITE_TTL_HOURS") or 72)
+RESET_PURPOSES = {
+    "reset": ("Set a new password", RESET_TTL_HOURS),
+    "invite": ("Set your password and sign in", INVITE_TTL_HOURS),
+}
+
+
+def hash_reset_token(token):
+    """A plain SHA-256: the token is 256 bits of randomness already, so there
+    is nothing to slow a guess down for — unlike a password, which is not."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_password_link(conn, user, purpose="reset", created_by=None):
+    """Mint a single-use link for one account and email it.
+
+    Any link already outstanding for that account is spent first, so a second
+    request invalidates the first — a link in an old email should not still
+    work after somebody has asked for another.
+    """
+    if purpose not in RESET_PURPOSES:
+        raise ApiError(f"Purpose must be one of: {', '.join(RESET_PURPOSES)}")
+    label, ttl = RESET_PURPOSES[purpose]
+    conn.execute(
+        "UPDATE password_resets SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL",
+        (user["id"],))
+    token = secrets.token_urlsafe(32)
+    expires = (utc_now() + timedelta(hours=ttl)).strftime("%Y-%m-%dT%H:%M:%S")
+    conn.execute(
+        """INSERT INTO password_resets (user_id, token_hash, purpose, expires_at, created_by, created_ip)
+           VALUES (?,?,?,?,?,?)""",
+        (user["id"], hash_reset_token(token), purpose, expires, created_by,
+         (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+         if request else None))
+    link = portal_link(f"/set-password.html?token={token}")
+    hours = int(ttl) if float(ttl).is_integer() else ttl
+    if purpose == "invite":
+        subject = f"{COMPANY['name']}: set your password"
+        message = (f"Hello {user['name']},\n\n"
+                   f"An account has been opened for you at {COMPANY['name']}.\n\n"
+                   f"Set your password here — the link works once and expires in {hours} hours:\n"
+                   f"{link}\n\n"
+                   f"If you were not expecting this, ignore it and nothing happens.\n\n"
+                   f"— {COMPANY['name']}\n{COMPANY['email']} · {COMPANY['phone']}")
+    else:
+        subject = f"{COMPANY['name']}: set a new password"
+        message = (f"Hello {user['name']},\n\n"
+                   f"Somebody asked to reset the password for this account.\n\n"
+                   f"Set a new one here — the link works once and expires in {hours} hours:\n"
+                   f"{link}\n\n"
+                   f"If that was not you, ignore this. Your current password still works and "
+                   f"nobody has been let in.\n\n"
+                   f"— {COMPANY['name']}\n{COMPANY['email']} · {COMPANY['phone']}")
+    queued = queue_email(conn, user["email"], subject, message, to_name=user["name"],
+                         kind="password")
+    return token, expires, label, bool(queued)
+
+
+def link_handover(token, email, emailed):
+    """How the administrator is told the link went out.
+
+    With a mail server configured the link goes to the person and nobody else
+    sees it. Without one there is no mail server to lose it in, so the link
+    comes back here for the administrator to pass on — still a single-use link
+    that expires, never a password, and never something anybody can sign in
+    with twice.
+    """
+    if emailed:
+        return {"emailed": True,
+                "message": (f"A link to set a password is on its way to {email}. It works once. "
+                            "Nobody, including you, is shown the password.")}
+    return {"emailed": False,
+            "set_password_url": portal_link(f"/set-password.html?token={token}"),
+            "message": ("No mail server is configured, so pass this link on yourself. It works "
+                        "once and then expires. It is not a password — nobody can sign in with "
+                        "it twice, and nothing here has ever held their password.")}
+
+
+def consume_reset_token(conn, token):
+    """Find the account a live token belongs to, or say why it does not."""
+    if not token or not isinstance(token, str) or len(token) < 20:
+        raise ApiError("That link isn't one of ours. Ask for another.")
+    row = conn.execute("SELECT * FROM password_resets WHERE token_hash = ?",
+                       (hash_reset_token(token),)).fetchone()
+    if not row:
+        raise ApiError("That link isn't one of ours. Ask for another.")
+    if row["used_at"]:
+        raise ApiError("That link has already been used. Ask for another.")
+    if row["expires_at"] < utc_now().strftime("%Y-%m-%dT%H:%M:%S"):
+        raise ApiError("That link has expired. Ask for another.")
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+    if not user or not user["is_active"]:
+        raise ApiError("That account is closed.")
+    return row, user
+
+
+@app.post("/api/auth/forgot")
+def request_password_link():
+    """Ask for a link. Answers the same either way.
+
+    Whether an email is on file is not something this endpoint will tell an
+    anonymous caller, because that alone is worth having: it says which of a
+    list of addresses has an account here.
+    """
+    data = body()
+    email = (clean_text(data.get("email"), max_length=200) or "").strip().lower()
+    conn = db()
+    same_for_everyone = {
+        "ok": True,
+        "message": ("If that address has an account here, a link to set a new password is on "
+                    "its way. It works once and expires in "
+                    f"{int(RESET_TTL_HOURS) if float(RESET_TTL_HOURS).is_integer() else RESET_TTL_HOURS}"
+                    " hours."),
+    }
+    if not email:
+        return jsonify(same_for_everyone)
+    # The same throttle the login route uses, on the same table: a reset form
+    # is otherwise a way to mail-bomb somebody, or to walk a list of addresses.
+    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+    if login_is_throttled(conn, email, ip):
+        conn.commit()
+        return jsonify(same_for_everyone)
+    record_login_attempt(conn, email, ip, False)
+    user = conn.execute("SELECT * FROM users WHERE lower(email) = ? AND is_active = 1",
+                        (email,)).fetchone()
+    if user:
+        issue_password_link(conn, user, "reset")
+        audit(conn, "account.reset_requested", "user", user["id"], email)
+    conn.commit()
+    return jsonify(same_for_everyone)
+
+
+@app.get("/api/auth/reset")
+def check_password_link():
+    """Is this link still good? Asked by the page before it shows the form."""
+    conn = db()
+    row, user = consume_reset_token(conn, request.args.get("token"))
+    label, _ttl = RESET_PURPOSES[row["purpose"]]
+    return jsonify({"ok": True, "name": user["name"], "email": user["email"],
+                    "purpose": row["purpose"], "heading": label,
+                    "expires_at": row["expires_at"]})
+
+
+@app.post("/api/auth/reset")
+def use_password_link():
+    """Set the password and spend the link.
+
+    Everything else outstanding for that account is spent too, and the sign-in
+    throttle is cleared, so somebody locked out by a run of wrong guesses is
+    not locked out of the account they have just proved they can reach.
+    """
+    data = body()
+    conn = db()
+    row, user = consume_reset_token(conn, data.get("token"))
+    password = validate_password(data.get("password"))
+    pw_hash, salt = hash_password(password)
+    conn.execute("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?",
+                 (pw_hash, salt, user["id"]))
+    conn.execute("UPDATE password_resets SET used_at = datetime('now') WHERE user_id = ? "
+                 "AND used_at IS NULL", (user["id"],))
+    conn.execute("DELETE FROM login_attempts WHERE email = ?", (user["email"].lower(),))
+    notify(conn, [user["id"]], "account", "Your password was changed.")
+    audit(conn, "account.password_set", "user", user["id"], row["purpose"])
+    conn.commit()
+    # Signed in straight away: they have just proved they can read the address
+    # the account is registered to, which is what the sign-in form asks of them.
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return jsonify({"ok": True, "token": generate_token(user),
+                    "user": {"id": user["id"], "name": user["name"], "email": user["email"],
+                             "role": user["role"], "org_id": user["org_id"]}})
+
+
+@app.post("/api/team/<int:user_id>/password-link")
+@require_auth
+def send_password_link(user_id):
+    """An administrator sends somebody a link rather than reading one out."""
+    actor = g.current_user
+    if not assignable_roles(actor):
+        raise Forbidden("Only administrators send these")
+    conn = db()
+    user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not user:
+        raise NotFound("Account not found")
+    if actor["role"] == "business_admin" and user["org_id"] != actor.get("org_id"):
+        raise Forbidden("That account isn't in your organisation")
+    if not user["is_active"]:
+        raise ApiError("That account is closed — reopen it first")
+    token, expires, _label, emailed = issue_password_link(conn, user, "invite", actor["sub"])
+    audit(conn, "account.invited", "user", user_id, user["email"])
+    conn.commit()
+    return jsonify({"ok": True, "email": user["email"], "expires_at": expires,
+                    **link_handover(token, user["email"], emailed)}), 201
 
 
 @app.post("/api/auth/password")
@@ -6353,12 +6584,11 @@ def create_team_member():
     email = validate_email(data.get("email"))
     if conn.execute("SELECT 1 FROM users WHERE lower(email) = ?", (email,)).fetchone():
         raise ApiError("An account with that email already exists", 409)
-    # A generated password is shown to the creator once, to pass on.
-    temporary = None
-    if data.get("password"):
-        password = validate_password(data.get("password"))
-    else:
-        password = temporary = secrets.token_urlsafe(9)
+    # Nobody is shown a password, not even the administrator creating the
+    # account: an unusable one goes in and a single-use link goes out, so the
+    # person sets their own and it is never read aloud or written down.
+    invite = not data.get("password")
+    password = validate_password(data.get("password")) if not invite else secrets.token_urlsafe(32)
     skills = [clean_text(x, max_length=60) for x in (data.get("skills") or []) if clean_text(x, max_length=60)]
 
     pw_hash, salt = hash_password(password)
@@ -6371,13 +6601,16 @@ def create_team_member():
     notify(conn, [cur.lastrowid], "account",
            f"{actor['name']} created your {ROLE_LABELS.get(role, role)} account.")
     audit(conn, "account.created", "user", cur.lastrowid, f"{email} as {role}")
-    conn.commit()
     row = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
                           LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
                        (cur.lastrowid,)).fetchone()
     result = team_member_json(row)
-    if temporary:
-        result["temporary_password"] = temporary
+    if invite:
+        token, expires, _label, emailed = issue_password_link(conn, row, "invite", actor["sub"])
+        result["invited"] = True
+        result["invite_expires_at"] = expires
+        result.update(link_handover(token, email, emailed))
+    conn.commit()
     return jsonify(result), 201
 
 
@@ -6418,20 +6651,26 @@ def update_team_member(user_id):
         audit(conn, "account.deactivated" if not is_active else "account.reactivated", "user", user_id, row["email"])
     if role != row["role"]:
         audit(conn, "account.role_changed", "user", user_id, f"{row['role']} -> {role}")
-    temporary = None
+    # A reset does not mint a password for anybody to read out: it sends the
+    # person a single-use link and leaves their current password alone until
+    # they use it, so a reset sent by mistake locks nobody out.
+    handover = None
     if data.get("reset_password"):
-        temporary = secrets.token_urlsafe(9)
-        pw_hash, salt = hash_password(temporary)
-        conn.execute("UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?", (pw_hash, salt, user_id))
+        token, expires, _label, emailed = issue_password_link(conn, row, "reset", user_id_of(g.current_user))
+        handover = {"password_link_expires_at": expires, **link_handover(token, row["email"], emailed)}
         audit(conn, "account.password_reset", "user", user_id, row["email"])
     conn.commit()
     updated = conn.execute("""SELECT u.*, org.name AS org_name FROM users u
                               LEFT JOIN organizations org ON org.id = u.org_id WHERE u.id = ?""",
                            (user_id,)).fetchone()
     result = team_member_json(updated)
-    if temporary:
-        result["temporary_password"] = temporary
+    if handover:
+        result.update(handover)
     return jsonify(result)
+
+
+def user_id_of(user):
+    return user["sub"] if user else None
 
 
 @app.get("/api/organizations")
@@ -19893,6 +20132,66 @@ function renderPager(containerId, state, onChange) {
 '''
 
 
+SET_PASSWORD_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Set your password — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="login-shell">
+    <div class="card login-card">
+      <h1>Order Portal</h1>
+      <p class="muted" style="margin-top:-8px;" id="subtitle">Checking the link&hellip;</p>
+      <div id="error" style="display:none" class="error-banner"></div>
+      <div id="ok" style="display:none" class="field-ok"></div>
+      <form id="set-form" style="display:none;">
+        <p class="muted" id="who"></p>
+        <label for="password">New password</label>
+        <input id="password" type="password" required autocomplete="new-password" />
+        <label for="confirm" style="margin-top:10px;">Type it again</label>
+        <input id="confirm" type="password" required autocomplete="new-password" />
+        <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">
+          Set it and sign in</button>
+      </form>
+      <p class="hint" id="hint"><a href="/login.html">Back to sign in</a></p>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    const token = new URLSearchParams(window.location.search).get("token") || "";
+    function fail(message) {
+      $("subtitle").textContent = "That link cannot be used";
+      showError("error", message);
+      show("set-form", false);
+    }
+    (async () => {
+      if (!token) { fail("This page needs the link from your email."); return; }
+      try {
+        const data = await api(`/api/auth/reset?token=${encodeURIComponent(token)}`);
+        $("subtitle").textContent = data.heading;
+        $("who").innerHTML = `For <strong>${esc(data.email)}</strong>. `
+          + `Choose something only you know &mdash; nobody here is shown it, and this link `
+          + `stops working once you have used it.`;
+        show("set-form", true);
+      } catch (e) { fail(e.message); }
+    })();
+    $("set-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      guard("error", async () => {
+        if ($("password").value !== $("confirm").value) {
+          showError("error", "The two passwords are not the same.");
+          return;
+        }
+        const done = await api("/api/auth/reset", { method: "POST",
+          body: JSON.stringify({ token, password: $("password").value }) });
+        // Signed in already; the sign-in page knows where each role belongs,
+        // so let it do the forwarding rather than repeating that here.
+        setToken(done.token);
+        window.location.href = "/login.html";
+      });
+    });
+  </script>
+</body></html>'''
+
+
 LOGIN_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Sign in — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
@@ -19915,6 +20214,16 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         <div id="fields"></div>
         <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">Sign in</button>
       </form>
+      <p id="forgot-row" style="margin:12px 0 0;text-align:center;">
+        <button class="link" id="forgot-btn" type="button">Forgotten your password?</button></p>
+      <div id="forgot-box" style="display:none;margin-top:12px;">
+        <label for="forgot-email">The email your account is under</label>
+        <input id="forgot-email" type="email" autocomplete="username" />
+        <button class="small primary" id="forgot-send" style="margin-top:10px;">Send me a link</button>
+        <p class="muted" style="font-size:12.5px;margin:8px 0 0;">A link to set a new password,
+          good once. Your current password keeps working until you use it.</p>
+      </div>
+      <div id="forgot-ok" class="field-ok" style="display:none;margin-top:10px;"></div>
       <p class="hint" id="hint"></p>
     </div>
   </div>
@@ -20007,6 +20316,20 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         $("submit-btn").disabled = false;
       }
     });
+
+    $("forgot-btn").addEventListener("click", () => {
+      show("forgot-box", true);
+      show("forgot-row", false);
+      $("forgot-email").value = ($("email") && $("email").value) || "";
+      $("forgot-email").focus();
+    });
+    $("forgot-send").addEventListener("click", () => guard("error", async () => {
+      const sent = await api("/api/auth/forgot",
+        { method: "POST", body: JSON.stringify({ email: $("forgot-email").value.trim() }) });
+      show("forgot-box", false);
+      $("forgot-ok").textContent = sent.message;
+      show("forgot-ok", true);
+    }));
 
     (async () => {
       spec = await (await fetch("/api/meta/registration")).json();
@@ -21774,12 +22097,15 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
         <div id="org-wrap"><label for="u-org">Organisation</label><select id="u-org"></select></div>
         <div><label for="u-phone">Phone <span class="muted">(optional)</span></label><input id="u-phone" type="tel" /></div>
         <div><label for="u-password">Password <span class="muted">(optional)</span></label>
-          <input id="u-password" type="text" placeholder="Leave blank to generate one" /></div>
+          <input id="u-password" type="text" placeholder="Leave blank — they set their own" /></div>
       </div>
       <div id="skills-wrap" style="display:none;">
         <label for="u-skills">Skills <span class="muted">(comma separated, staff only)</span></label>
         <input id="u-skills" type="text" placeholder="en-th translation, venue coordination" />
       </div>
+      <p class="muted" style="font-size:12.5px;margin:6px 0 0;">Leave the password blank and they
+        get a link to set their own, good once. Nothing here ever holds somebody's password, so
+        nobody &mdash; including you &mdash; is ever shown one.</p>
       <div class="actions"><button class="primary small" id="save-btn">Create account</button><button class="small" id="cancel-btn">Cancel</button></div>
       <div id="form-error" class="field-error" style="display:none"></div>
     </div>
@@ -21825,6 +22151,14 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
 
     function showNotice(text) { $("notice").textContent = text; show("notice", true); }
 
+    // Nobody here is ever shown somebody else's password, because nothing here
+    // ever holds one. What there is to pass on is a link that works once.
+    function passwordNotice(name, result) {
+      if (!result || !result.message) return "";
+      if (result.emailed) return result.message;
+      return `${result.message} ${result.set_password_url || ""}`.trim();
+    }
+
     async function toggleActive(id, active) {
       hideError("error");
       try { await api(`/api/team/${id}`, { method: "PATCH", body: JSON.stringify({ is_active: active }) }); await load(); }
@@ -21835,7 +22169,7 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
       hideError("error");
       try {
         const updated = await api(`/api/team/${id}`, { method: "PATCH", body: JSON.stringify({ reset_password: true }) });
-        showNotice(`Temporary password for ${updated.name}: ${updated.temporary_password} — pass it on and ask them to change it.`);
+        showNotice(passwordNotice(updated.name, updated));
         await load();
       } catch (e) { showError("error", e.message); }
     }
@@ -21865,11 +22199,7 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
       const created = await api("/api/team", { method: "POST", body: JSON.stringify(payload) });
       show("form-card", false);
       ["u-name", "u-email", "u-phone", "u-password", "u-skills"].forEach((id) => { $(id).value = ""; });
-      if (created.temporary_password) {
-        showNotice(`${created.name}'s account is ready. Temporary password: ${created.temporary_password} — pass it on and ask them to change it.`);
-      } else {
-        showNotice(`${created.name}'s account is ready.`);
-      }
+      showNotice(`${created.name}'s account is ready. ` + passwordNotice(created.name, created));
       await load();
     }));
 
@@ -27260,6 +27590,7 @@ def render_page(template):
 
 PAGES = {
     "/login.html": render_page(LOGIN_TEMPLATE),
+    "/set-password.html": render_page(SET_PASSWORD_TEMPLATE),
     "/orders.html": render_page(ORDERS_TEMPLATE),
     "/staff.html": render_page(STAFF_TEMPLATE),
     "/order.html": render_page(ORDER_TEMPLATE),
@@ -27940,10 +28271,37 @@ def run_selftest():
                             {"name": "Kaew Staffer", "email": "kaew@portal.local", "role": "staff",
                              "skills": ["logistics"]})
         check("an administrator creates a staff account", status == 201 and data["role"] == "staff", data)
-        check("a temporary password comes back once", bool(data.get("temporary_password")), list(data))
-        kaew_password, kaew_id = data["temporary_password"], data["id"]
+        check("and nobody is shown a password — not even the administrator",
+              "temporary_password" not in data and "password" not in data and data["invited"],
+              [k for k in data if "pass" in k])
+        kaew_id = data["id"]
+        kaew_link = data["set_password_url"]
+        check("with no mail server configured the link comes back to be passed on",
+              data["emailed"] is False and "/set-password.html?token=" in kaew_link
+              and "not a password" in data["message"], data.get("message"))
+        kaew_token = kaew_link.split("token=")[1]
+        status, before = call("GET", f"/api/auth/reset?token={kaew_token}")
+        check("the link says who it is for before anybody types anything",
+              status == 200 and before["email"] == "kaew@portal.local"
+              and before["purpose"] == "invite", before)
+        status, refused = call("POST", "/api/auth/reset",
+                               payload={"token": kaew_token, "password": "short"})
+        check("and it still refuses a password that is too weak", status == 400, refused)
+        kaew_password = "kaew-sets-this-one"
+        status, used = call("POST", "/api/auth/reset",
+                            payload={"token": kaew_token, "password": kaew_password})
+        check("using it sets the password and signs them straight in",
+              status == 200 and used["token"] and used["user"]["email"] == "kaew@portal.local",
+              list(used))
+        status, spent = call("POST", "/api/auth/reset",
+                             payload={"token": kaew_token, "password": "another-one-entirely"})
+        check("a link works once and once only",
+              status == 400 and "already been used" in spent.get("error", ""), spent)
+        status, nonsense = call("GET", "/api/auth/reset?token=not-a-real-token-at-all")
+        check("and a link that was never ours is turned away",
+              status == 400 and "isn't one of ours" in nonsense.get("error", ""), nonsense)
         status, _ = call("POST", "/api/auth/login", payload={"email": "kaew@portal.local", "password": kaew_password})
-        check("the new staff member can sign in", status == 200, status)
+        check("the new staff member can sign in with what they chose", status == 200, status)
 
         status, data = call("POST", "/api/team", staff_token,
                             {"name": "Rogue", "email": "rogue@portal.local", "role": "staff"})
@@ -27973,8 +28331,37 @@ def run_selftest():
         status, data = call("POST", "/api/auth/login",
                             payload={"email": "kaew@portal.local", "password": kaew_password})
         check("a deactivated account can't sign in", status == 403, status)
+        call("PATCH", f"/api/team/{kaew_id}", admin_token, {"is_active": True})
         status, data = call("PATCH", f"/api/team/{kaew_id}", admin_token, {"reset_password": True})
-        check("a password can be reset", status == 200 and bool(data.get("temporary_password")), list(data))
+        check("a reset sends a link rather than minting a password",
+              status == 200 and "temporary_password" not in data
+              and "/set-password.html?token=" in data["set_password_url"], list(data))
+        status, _ = call("POST", "/api/auth/login",
+                         payload={"email": "kaew@portal.local", "password": kaew_password})
+        check("and the old password still works until the link is used, "
+              "so a reset sent by mistake locks nobody out", status == 200, status)
+        reset_token = data["set_password_url"].split("token=")[1]
+        status, second = call("PATCH", f"/api/team/{kaew_id}", admin_token, {"reset_password": True})
+        status, stale = call("POST", "/api/auth/reset",
+                             payload={"token": reset_token, "password": "yet-another-password"})
+        check("asking for a second link kills the first",
+              status == 400 and "already been used" in stale.get("error", ""), stale)
+        status, fresh = call("POST", "/api/auth/reset",
+                             payload={"token": second["set_password_url"].split("token=")[1],
+                                      "password": "kaew-picks-again-now"})
+        check("and the newest one works", status == 200, fresh)
+        call("PATCH", f"/api/team/{kaew_id}", admin_token, {"is_active": False})
+
+        # "I forgot mine" answers the same whether or not the address is known,
+        # because which addresses have accounts here is worth knowing.
+        status, known = call("POST", "/api/auth/forgot", payload={"email": "kaew@portal.local"})
+        status2, unknown = call("POST", "/api/auth/forgot",
+                                payload={"email": "nobody@nowhere.example"})
+        check("a forgotten password answers the same either way",
+              status == status2 == 200 and known == unknown
+              and "If that address has an account" in known["message"], (known, unknown))
+        check("and it never says whether the address is on file",
+              "set_password_url" not in known and "set_password_url" not in unknown, list(known))
         admin_id = call("GET", "/api/auth/me", admin_token)[1]["id"]
         status, data = call("PATCH", f"/api/team/{admin_id}", admin_token, {"is_active": False})
         check("an administrator can't lock themselves out", status == 400, data)
@@ -28443,8 +28830,37 @@ def run_selftest():
                   failed == 1 and row["status"] == "queued" and "refused" in row["last_error"], dict(row))
             conn.close()
 
+            # With a mail server configured the link goes to the person and
+            # nobody else ever sees it — not the administrator, not the outbox
+            # viewer, not this response.
+            smtplib.SMTP = FakeSMTP
+            status, invited = call("POST", "/api/team", admin_token,
+                                   {"name": "Mailed Staffer", "email": "mailed@portal.local",
+                                    "role": "staff"})
+            check("with a mail server the link goes to the person, not to the screen",
+                  status == 201 and invited["emailed"] is True
+                  and "set_password_url" not in invited, list(invited))
+            conn = connect_db()
+            letter = conn.execute(
+                "SELECT * FROM email_outbox WHERE to_email = ? ORDER BY id DESC LIMIT 1",
+                ("mailed@portal.local",)).fetchone()
+            conn.close()
+            check("and the email carries a link, never a password",
+                  letter and "/set-password.html?token=" in letter["body"]
+                  and "password:" not in (letter["body"] or "").lower(), dict(letter) if letter else None)
+            mailed_token = letter["body"].split("token=")[1].split()[0]
+            status, mailed_used = call("POST", "/api/auth/reset",
+                                       payload={"token": mailed_token,
+                                                "password": "mailed-picks-this"})
+            check("and the link out of the email works",
+                  status == 200 and mailed_used["user"]["email"] == "mailed@portal.local",
+                  mailed_used.get("user"))
+
             status, outbox_view = call("GET", "/api/email/outbox", admin_token)
             check("an administrator can see the outbox", status == 200 and outbox_view["configured"], outbox_view)
+            check("and is warned when email is on but the links in it would be unclickable",
+                  any("PORTAL_BASE_URL" in w for w in outbox_view["warnings"]) is (not BASE_URL),
+                  {"base_url": outbox_view["base_url"], "warnings": outbox_view["warnings"]})
             status, _ = call("GET", "/api/email/outbox", staff_token)
             check("ordinary staff can't", status == 403, status)
         finally:
@@ -31993,6 +32409,9 @@ if __name__ == "__main__":
     if opts["email"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         if start_email_worker():
             print(f"Email: queued and sent through {SMTP_HOST}:{SMTP_PORT} every {EMAIL_INTERVAL_SECONDS:g}s")
+            if not BASE_URL:
+                print("! PORTAL_BASE_URL is not set, so links in outgoing email will be relative "
+                      "and unclickable. Set it to this portal's address.")
         else:
             print("Email: no SMTP host set — notifications stay inside the portal.")
     print(f"Order Portal on http://{opts['host']}:{opts['port']}  (database: {DB_PATH})")
