@@ -693,7 +693,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 532 checks: signup for both account types (and that signup
+database and runs 698 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -708,4 +708,26 @@ imported from a Lenex file and from CSV (including the ranking, the medal
 tally, record flagging, replacing a re-imported race and undoing an import),
 invoicing a team for a competition and the receipt that follows,
 and the schema upgrade path — including rebuilding an older `orders` table in
-place. It makes no network calls. Run it after any change in here.
+place. The meet-day half is covered too: seeding heats and lanes in all three
+styles, the foreign-swimmer cap on a final, filing a race card and the ranking
+that follows it, withdrawals and their fees, protests and their deposits, the
+judging obligation and the charge for missing it, the timetable and the
+deadlines that hang off it, and the certificates. It makes no network calls.
+Run it after any change in here.
+
+### Speed
+
+Measured against a full championship — 30 federations, 750 people, 1,064
+entries, 118 events, the whole meet seeded into 96 start lists:
+
+| | |
+|---|---|
+| Any competition, team or programme read | 2–7 ms |
+| Entries CSV, athletes report (CSV/Excel) | 12–27 ms |
+| Seeding every event in the meet | under 100 ms |
+| The whole meet's start lists (367 KB of JSON) | 18 ms |
+| Filing a race card — times, ranking, records, medal tally | 8 ms |
+| A 750-page PDF of certificates | 32 ms |
+
+SQLite on one file, and nothing in the read paths grows worse than linearly
+with the number of teams.
