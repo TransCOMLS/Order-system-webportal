@@ -9,7 +9,9 @@ and money follows either a pay-now or bill-monthly path.
 **Stack:** Python + Flask + SQLite, vanilla HTML/CSS/JS frontend, no build step.
 
 [CHANGELOG.md](CHANGELOG.md) traces how this grew from the single file that
-was uploaded to what is here now.
+was uploaded to what is here now. The same history as a plain text file, for
+reading away from a Markdown renderer, is [CHANGELOG.txt](CHANGELOG.txt) —
+regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 
 ## Run it
 
