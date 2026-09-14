@@ -380,6 +380,53 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+### Training pools
+
+> *"FCI-01B  Training Facility  Pool (Swimming) — Assumption University  330 USD/Day
+> FCI-02B  Training Facility  Pool (Swimming) — Thammasat University  20 USD/Person/Day"*
+> — the organising committee's own price list
+>
+> *"Local Transportation … between hotel and the swimming training venues, as
+> shuttles, free of charge for all athletes and team officials."*
+> — Thailand Age Group Swimming Championships 2025, clause 13
+
+The portal has been selling training since the price list went in, and never
+once said which team is in which lanes at what hour. Thirty federations turn up
+to a pool with eight lanes and somebody sorts it out on the deck.
+
+- **A pool is lanes × hours.** Each one carries its lane count, its opening and
+  closing times, how many swimmers a lane holds, and how far it is from the
+  hotel — which is the figure the transport plan needs.
+- **Lanes come from the squad, not from the request.** About eight to a lane is
+  what circle swimming holds, so a team of twenty-five gets four lanes whether
+  or not its manager asked for six. Rounded up, and never nought: a team of one
+  still occupies a lane.
+- **No instant may claim more lanes than the pool has.** What is counted is the
+  peak across a span, not the total booked that day — two teams in the morning
+  and two in the afternoon is four slots and never more than two lanes-worth at
+  once. Spans are half-open, so a session ending at 08:00 hands over to one
+  starting at 08:00 rather than clashing with it; testing them as closed would
+  refuse every back-to-back pair a pool timetable is made of.
+- **Whoever was given the latest water goes first tomorrow.** A team that asked
+  to be early is placed before one that did not, but *inside* every group it is
+  fairness that decides — the same rule the duty roster uses, and here for the
+  same reason: nobody minds an early slot, everybody minds always having it.
+  Sorting a group by squad size instead hands 06:00 to the same federation all
+  week, which is the unfairness the rule exists to stop wearing a different hat.
+- **A slot fixed by hand survives a replan.** The plan is a proposal until
+  somebody has a reason to overrule it; after that it is a fixture.
+- **The sheet re-checks itself.** The allocator never overfills a pool, but
+  slots can be moved by hand afterwards — and the whole point of a plan is that
+  somebody is allowed to overrule it. So any instant over the lane count is
+  reported rather than trusted, one line per clash rather than one per slot in
+  it.
+- **Anything the water could not hold is named**, with the day and the window
+  it needed, rather than silently dropped.
+
+The pool sheet prints in all three formats — the timetable, what each team
+asked for, the pools with their lane-hours booked against lane-hours available,
+and anything over the lanes.
+
 ### Qualifying times
 
 > *"11.3 Qualifying time for every foreign swimmer."*
@@ -1367,7 +1414,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,086 checks: signup for both account types (and that signup
+database and runs 1,109 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1395,7 +1442,8 @@ not leak, the duty roster and the clashes it refuses to write down, the
 transport plan and the runs it groups flights into, the visa checks and the
 invitation letters that follow them, the caterer's headcount and the dietary
 text it reads, the qualifying standards and what a time in the wrong pool can
-and cannot prove, and the certificates. It makes no network calls.
+and cannot prove, the training pools and the lanes they will and will not
+hold, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
@@ -1430,7 +1478,7 @@ entries, 118 events, the whole meet seeded into 96 start lists and then raced:
 | Changing the podium rule, which redoes every medal in the meet | 16 ms |
 | 60 dive sheets (360 dives) read back | 7 ms |
 | Scoring one dive — strike, multiply, re-place the event | 5 ms |
-| Any of the eighteen reports, in any of the three formats | 3–54 ms |
+| Any of the nineteen reports, in any of the three formats | 3–54 ms |
 | 750 flights grouped into 43 vehicle runs | 28 ms |
 | The whole transport plan read back (43 runs, 750 flights) | 16 ms |
 | 750 passports checked against the visa routes | 22 ms |

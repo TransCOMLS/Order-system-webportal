@@ -430,6 +430,55 @@ CREATE TABLE IF NOT EXISTS run_passengers (
     UNIQUE (run_id, participant_id, direction)
 );
 
+CREATE TABLE IF NOT EXISTS training_venues (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    name           TEXT NOT NULL,
+    discipline     TEXT,
+    course         TEXT,
+    lanes          INTEGER NOT NULL DEFAULT 8,
+    opens_at       TEXT,
+    closes_at      TEXT,
+    lane_capacity  INTEGER,
+    travel_minutes INTEGER,
+    catalogue_code TEXT,
+    note           TEXT,
+    is_active      INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS training_requests (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    delegation_id  INTEGER NOT NULL REFERENCES delegations(id),
+    venue_id       INTEGER REFERENCES training_venues(id),
+    swimmers       INTEGER,
+    minutes_per_day INTEGER NOT NULL DEFAULT 90,
+    sessions_per_day INTEGER NOT NULL DEFAULT 1,
+    first_day      TEXT,
+    last_day       TEXT,
+    prefers        TEXT,
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_id, delegation_id, venue_id)
+);
+
+CREATE TABLE IF NOT EXISTS training_slots (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    venue_id       INTEGER NOT NULL REFERENCES training_venues(id),
+    delegation_id  INTEGER REFERENCES delegations(id),
+    slot_date      TEXT NOT NULL,
+    starts_at      TEXT NOT NULL,
+    ends_at        TEXT NOT NULL,
+    lanes          INTEGER NOT NULL DEFAULT 1,
+    lane_from      INTEGER,
+    swimmers       INTEGER,
+    locked         INTEGER NOT NULL DEFAULT 0,
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS qualifying_standards (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id       INTEGER NOT NULL REFERENCES competitions(id),
@@ -1363,6 +1412,9 @@ CREATE INDEX IF NOT EXISTS idx_runs_competition ON transport_runs(competition_id
 CREATE INDEX IF NOT EXISTS idx_visa_letters_competition ON visa_letters(competition_id);
 CREATE INDEX IF NOT EXISTS idx_visa_rules_country ON visa_rules(country);
 CREATE INDEX IF NOT EXISTS idx_standards_competition ON qualifying_standards(competition_id);
+CREATE INDEX IF NOT EXISTS idx_training_venues ON training_venues(competition_id);
+CREATE INDEX IF NOT EXISTS idx_training_slots ON training_slots(competition_id, slot_date);
+CREATE INDEX IF NOT EXISTS idx_training_requests ON training_requests(competition_id);
 CREATE INDEX IF NOT EXISTS idx_run_passengers ON run_passengers(run_id);
 CREATE INDEX IF NOT EXISTS idx_duties_official ON session_duties(official_id);
 CREATE INDEX IF NOT EXISTS idx_panel_competition ON session_panel(competition_id);
@@ -9827,6 +9879,554 @@ def delete_run(run_id):
     conn.execute("DELETE FROM run_passengers WHERE run_id = ?", (run_id,))
     conn.execute("DELETE FROM transport_runs WHERE id = ?", (run_id,))
     audit(conn, "transport.delete", "competition", row["competition_id"], f"run {run_id}")
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+# ---- training pools -----------------------------------------------------------
+#
+#   "FCI-01B  Training Facility  Pool (Swimming) — Assumption University   330 USD/Day
+#    FCI-02B  Training Facility  Pool (Swimming) — Thammasat University     20 USD/Person/Day"
+#       — the organising committee's own price list
+#
+#   "Local Transportation … between hotel and the swimming training venues, as
+#    shuttles, free of charge for all athletes and team officials."
+#       — Thailand Age Group Swimming Championships 2025, clause 13
+#
+# The portal has been selling training since the price list went in, and has
+# never once said which team is in which lanes at what hour. Thirty federations
+# turn up to a pool with eight lanes and somebody sorts it out on the deck.
+#
+# The allocation is the job. A pool is lanes × hours, a squad needs a certain
+# number of lanes for a certain number of minutes, and the constraint is simply
+# that no instant may have more lanes claimed than the pool has. Which makes it
+# a packing problem, and packing problems are where a plausible-looking loop
+# quietly produces nonsense.
+#
+# Two rules keep it honest. Lanes are worked out from the squad rather than
+# asked for — eight to a lane is what circle swimming holds, and a team of
+# twenty-five gets four lanes whether or not its manager asked for six. And the
+# order teams are placed in rotates by day: laid out biggest-first every
+# morning, the same federation takes the 06:00 slot all week. Whoever went
+# earliest yesterday goes last today, which is the same fairness the duty
+# roster uses and for the same reason — nobody minds an early slot, everybody
+# minds always having it.
+
+# Circle swimming in a warm-up lane holds about eight. More than that and the
+# lane is a traffic jam rather than a training session.
+SWIMMERS_PER_LANE = 8
+# The grid the day is cut into. Fifteen minutes is fine enough for a 90-minute
+# session to start at a quarter past and coarse enough that the sheet is
+# readable.
+TRAINING_GRID_MINUTES = 15
+TRAINING_PREFERENCES = {
+    "any": "Any time",
+    "early": "Earlier in the day",
+    "late": "Later in the day",
+}
+
+
+def clock_minutes(text, fallback=None):
+    """"06:30" as minutes past midnight, or the fallback."""
+    parts = str(text or "").strip().split(":")
+    try:
+        return int(parts[0]) * 60 + int(parts[1])
+    except (IndexError, ValueError):
+        return fallback
+
+
+def minutes_clock(total):
+    """The other way: 390 -> "06:30"."""
+    total = max(0, int(total))
+    return f"{total // 60 % 24:02d}:{total % 60:02d}"
+
+
+def lanes_needed(swimmers, per_lane=SWIMMERS_PER_LANE):
+    """How much water a squad actually needs.
+
+    Rounded up, and never nought: a team of one still occupies a lane, and a
+    team of twenty-five needs four rather than the three that 25/8 truncates to.
+    """
+    if not swimmers or swimmers <= 0:
+        return 1
+    return max(1, math.ceil(swimmers / max(1, per_lane)))
+
+
+def overlaps(one_from, one_to, other_from, other_to):
+    """Do two half-open spans share any instant?
+
+    Half-open on purpose: a slot ending at 08:00 and one starting at 08:00 do
+    not overlap, they hand over. Testing them as closed would refuse every
+    back-to-back session a pool timetable is made of.
+    """
+    return one_from < other_to and other_from < one_to
+
+
+def lanes_in_use(slots, day, starts, ends, ignore_id=None):
+    """The most lanes claimed at any instant of a span, on one day.
+
+    The peak, not the sum: two teams in the morning and two in the afternoon is
+    four slots and never more than two lanes-worth at once. The peak can only
+    change where something starts, so it is enough to look at the span's own
+    beginning and at every slot that begins inside it.
+    """
+    live = [(clock_minutes(s["starts_at"], 0), clock_minutes(s["ends_at"], 0), s["lanes"])
+            for s in slots
+            if s["slot_date"] == day and s["id"] != ignore_id]
+    live = [(a, b, n) for a, b, n in live if overlaps(starts, ends, a, b)]
+    if not live:
+        return 0
+    instants = {starts} | {a for a, _b, _n in live if starts < a < ends}
+    return max(sum(n for a, b, n in live if a <= moment < b) for moment in instants)
+
+
+def training_days(competition, request, venue=None):
+    """The days a team wants water, inside the days the meet has."""
+    start = parse_date(request["first_day"]) or parse_date(competition["start_date"])
+    end = parse_date(request["last_day"]) or parse_date(competition["end_date"])
+    if not start or not end or end < start:
+        return []
+    days, day = [], start
+    while day <= end:
+        days.append(day.isoformat())
+        day = date.fromordinal(day.toordinal() + 1)
+    return days
+
+
+def first_free_start(slots, day, opens, closes, minutes, lanes, capacity, backwards=False):
+    """The earliest (or latest) start on this day where the water is free.
+
+    Walks the day on the grid rather than trying to be clever: a pool is one
+    room for one week, the grid is a few dozen steps, and a loop somebody can
+    read beats a scheduler somebody has to trust.
+    """
+    if minutes <= 0 or closes - opens < minutes:
+        return None
+    steps = range(closes - minutes, opens - 1, -TRAINING_GRID_MINUTES) if backwards \
+        else range(opens, closes - minutes + 1, TRAINING_GRID_MINUTES)
+    for start in steps:
+        if lanes_in_use(slots, day, start, start + minutes) + lanes <= capacity:
+            return start
+    return None
+
+
+def allocate_training(conn, competition, venue, requests, days=None, keep_locked=True):
+    """Lay the week out: who is in the water, when, in how many lanes.
+
+    Teams that asked to be early are placed first and searched forward; those
+    that asked to be late are placed last and searched backward; everybody else
+    goes in the middle in fairness order — whoever has been given the latest
+    water so far gets first pick today. That is the duty roster's rule again,
+    and it is here for the same reason: nobody minds an early slot, everybody
+    minds always having it.
+    """
+    capacity = max(1, venue["lanes"] or 8)
+    per_lane = venue["lane_capacity"] or SWIMMERS_PER_LANE
+    opens = clock_minutes(venue["opens_at"], 6 * 60)
+    closes = clock_minutes(venue["closes_at"], 20 * 60)
+
+    kept = [dict(row) for row in conn.execute(
+        "SELECT * FROM training_slots WHERE competition_id = ? AND venue_id = ?",
+        (competition["id"], venue["id"]))] if keep_locked else []
+    kept = [s for s in kept if s["locked"]]
+    conn.execute("DELETE FROM training_slots WHERE competition_id = ? AND venue_id = ?"
+                 + (" AND locked = 0" if keep_locked else ""),
+                 (competition["id"], venue["id"]))
+
+    every_day = sorted({day for request in requests
+                        for day in training_days(competition, request, venue)})
+    if days:
+        every_day = [d for d in every_day if d in days]
+
+    placed, unplaced = list(kept), []
+    # How late each team's water has been so far, in minutes past opening. The
+    # team owed the most goes first tomorrow.
+    owed = {request["delegation_id"]: 0 for request in requests}
+
+    def first_pick(request):
+        """Who gets the pick of the day: whoever has been given the latest
+        water so far, and the biggest squad to settle a tie.
+
+        Applied inside each preference group as well as between them. Sorting
+        the early-preferrers by size alone would hand 06:00 to the same
+        federation every day of the week, which is the unfairness this rule
+        exists to stop, moved one level down and no less annoying.
+        """
+        return (-owed.get(request["delegation_id"], 0), -(request["swimmers"] or 0))
+
+    for day in every_day:
+        wanting = [r for r in requests if day in training_days(competition, r, venue)]
+        early = [r for r in wanting if (r["prefers"] or "any") == "early"]
+        late = [r for r in wanting if (r["prefers"] or "any") == "late"]
+        middle = [r for r in wanting if r not in early and r not in late]
+        for group in (early, middle, late):
+            group.sort(key=first_pick)
+        for request in early + middle + late:
+            want_late = (request["prefers"] or "any") == "late"
+            lanes = lanes_needed(request["swimmers"], per_lane)
+            for _session in range(max(1, request["sessions_per_day"] or 1)):
+                minutes = max(TRAINING_GRID_MINUTES, request["minutes_per_day"] or 90)
+                start = first_free_start(placed, day, opens, closes, minutes, lanes,
+                                         capacity, backwards=want_late)
+                if start is None:
+                    unplaced.append({"delegation_id": request["delegation_id"],
+                                     "slot_date": day, "minutes": minutes, "lanes": lanes,
+                                     "why": f"No {minutes}-minute window with {lanes} free "
+                                            f"lane(s) on {day}"})
+                    continue
+                row = {"id": None, "slot_date": day, "starts_at": minutes_clock(start),
+                       "ends_at": minutes_clock(start + minutes), "lanes": lanes,
+                       "delegation_id": request["delegation_id"],
+                       "swimmers": request["swimmers"], "locked": 0}
+                conn.execute(
+                    """INSERT INTO training_slots (competition_id, venue_id, delegation_id,
+                           slot_date, starts_at, ends_at, lanes, swimmers, locked)
+                       VALUES (?,?,?,?,?,?,?,?,0)""",
+                    (competition["id"], venue["id"], request["delegation_id"], day,
+                     row["starts_at"], row["ends_at"], lanes, request["swimmers"]))
+                row["id"] = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+                placed.append(row)
+                owed[request["delegation_id"]] = owed.get(request["delegation_id"], 0) \
+                    + (start - opens)
+    return {"placed": len([s for s in placed if not s["locked"]]), "kept": len(kept),
+            "unplaced": unplaced, "days": every_day}
+
+
+def venue_to_json(row, slots=None, requests=None):
+    lanes = row["lanes"] or 8
+    opens = clock_minutes(row["opens_at"], 6 * 60)
+    closes = clock_minutes(row["closes_at"], 20 * 60)
+    booked = sum((clock_minutes(s["ends_at"], 0) - clock_minutes(s["starts_at"], 0)) * s["lanes"]
+                 for s in (slots or []))
+    days = len({s["slot_date"] for s in (slots or [])}) or 1
+    return {
+        "id": row["id"], "name": row["name"], "discipline": row["discipline"],
+        "course": row["course"], "lanes": lanes,
+        "opens_at": minutes_clock(opens), "closes_at": minutes_clock(closes),
+        "lane_capacity": row["lane_capacity"] or SWIMMERS_PER_LANE,
+        "travel_minutes": row["travel_minutes"], "catalogue_code": row["catalogue_code"],
+        "note": row["note"], "is_active": bool(row["is_active"]),
+        "lane_hours_a_day": round(lanes * (closes - opens) / 60, 1),
+        "lane_hours_booked": round(booked / 60 / days, 1),
+        "teams_asking": len(requests or []),
+    }
+
+
+def slot_to_json(row, teams):
+    team = teams.get(row["delegation_id"])
+    return {
+        "id": row["id"], "venue_id": row["venue_id"], "delegation_id": row["delegation_id"],
+        "team": team["name"] if team else None,
+        "noc_code": team["noc_code"] if team else None,
+        "slot_date": row["slot_date"], "starts_at": row["starts_at"], "ends_at": row["ends_at"],
+        "minutes": clock_minutes(row["ends_at"], 0) - clock_minutes(row["starts_at"], 0),
+        "lanes": row["lanes"], "swimmers": row["swimmers"], "locked": bool(row["locked"]),
+        "note": row["note"],
+    }
+
+
+def training_clashes(slots, venues):
+    """Any instant where a pool has more lanes claimed than it has.
+
+    A plan is written by the allocator, which never overfills — but slots can
+    be moved and locked by hand afterwards, and the point of a plan is that
+    somebody is allowed to overrule it. So the sheet re-checks itself rather
+    than trusting how it was made.
+    """
+    capacity = {v["id"]: max(1, v["lanes"] or 8) for v in venues}
+    found = []
+    for venue_id, limit in capacity.items():
+        here = [s for s in slots if s["venue_id"] == venue_id]
+        for day in sorted({s["slot_date"] for s in here}):
+            for slot in [s for s in here if s["slot_date"] == day]:
+                starts = clock_minutes(slot["starts_at"], 0)
+                ends = clock_minutes(slot["ends_at"], 0)
+                used = lanes_in_use(here, day, starts, ends, ignore_id=slot["id"])
+                if used + slot["lanes"] > limit:
+                    found.append({"slot_id": slot["id"], "venue_id": venue_id,
+                                  "slot_date": day, "starts_at": slot["starts_at"],
+                                  "lanes": used + slot["lanes"], "capacity": limit})
+    # One line per clash, not one per slot in it.
+    seen, unique = set(), []
+    for row in found:
+        key = (row["venue_id"], row["slot_date"], row["starts_at"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    return unique
+
+
+def training_plan(conn, competition_id, delegation_id=None):
+    competition = load_competition(conn, competition_id)
+    venues = conn.execute(
+        "SELECT * FROM training_venues WHERE competition_id = ? ORDER BY name",
+        (competition_id,)).fetchall()
+    teams = {r["id"]: r for r in conn.execute(
+        "SELECT id, name, noc_code FROM delegations WHERE competition_id = ?",
+        (competition_id,))}
+    slot_rows = conn.execute(
+        """SELECT * FROM training_slots WHERE competition_id = ?
+           ORDER BY slot_date, starts_at, id""", (competition_id,)).fetchall()
+    request_rows = conn.execute(
+        "SELECT * FROM training_requests WHERE competition_id = ? ORDER BY id",
+        (competition_id,)).fetchall()
+    if delegation_id:
+        slot_rows = [s for s in slot_rows if s["delegation_id"] == delegation_id]
+        request_rows = [r for r in request_rows if r["delegation_id"] == delegation_id]
+    slots = [slot_to_json(s, teams) for s in slot_rows]
+    by_venue = {}
+    for slot in slots:
+        by_venue.setdefault(slot["venue_id"], []).append(slot)
+    requests = [{"id": r["id"], "delegation_id": r["delegation_id"],
+                 "team": teams[r["delegation_id"]]["name"] if r["delegation_id"] in teams else None,
+                 "venue_id": r["venue_id"], "swimmers": r["swimmers"],
+                 "lanes": lanes_needed(r["swimmers"]),
+                 "minutes_per_day": r["minutes_per_day"],
+                 "sessions_per_day": r["sessions_per_day"],
+                 "first_day": r["first_day"], "last_day": r["last_day"],
+                 "prefers": r["prefers"] or "any", "note": r["note"]}
+                for r in request_rows]
+    return {
+        "venues": [venue_to_json(v, by_venue.get(v["id"], []),
+                                 [r for r in requests if r["venue_id"] == v["id"]])
+                   for v in venues],
+        "slots": slots,
+        "requests": requests,
+        "days": sorted({s["slot_date"] for s in slots}),
+        "clashes": training_clashes(slots, venues),
+        "preferences": [{"code": c, "label": l} for c, l in TRAINING_PREFERENCES.items()],
+        "swimmers_per_lane": SWIMMERS_PER_LANE,
+        "unrequested": [teams[tid]["name"] for tid in teams
+                        if not any(r["delegation_id"] == tid for r in requests)]
+        if not delegation_id else [],
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/training")
+@require_auth
+def list_training(competition_id):
+    """The pools, who asked for water, and who is in it when."""
+    conn = db()
+    load_competition(conn, competition_id)
+    only = None
+    if not is_staff(g.current_user):
+        mine = [d["id"] for d in (user_delegations(conn, g.current_user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        only = mine[0]
+    elif request.args.get("delegation_id"):
+        only = int(request.args["delegation_id"])
+    return jsonify(training_plan(conn, competition_id, only))
+
+
+@app.post("/api/competitions/<int:competition_id>/training-venues")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_training_venue(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    data = request.get_json(silent=True) or {}
+    name = clean_text(data.get("name"), max_length=120)
+    if not name:
+        raise ApiError("A training pool needs a name")
+    lanes = int(data.get("lanes") or 8)
+    if not 1 <= lanes <= 20:
+        raise ApiError("A pool has between 1 and 20 lanes")
+    opens = clock_minutes(data.get("opens_at"), 6 * 60)
+    closes = clock_minutes(data.get("closes_at"), 20 * 60)
+    if closes <= opens:
+        raise ApiError("The pool has to close after it opens")
+    conn.execute(
+        """INSERT INTO training_venues (competition_id, name, discipline, course, lanes,
+               opens_at, closes_at, lane_capacity, travel_minutes, catalogue_code, note)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, name, clean_text(data.get("discipline"), max_length=40) or None,
+         (data.get("course") or "").upper() or None, lanes,
+         minutes_clock(opens), minutes_clock(closes),
+         int(data["lane_capacity"]) if data.get("lane_capacity") else None,
+         int(data["travel_minutes"]) if data.get("travel_minutes") else None,
+         clean_text(data.get("catalogue_code"), max_length=20) or None,
+         clean_text(data.get("note"), max_length=200) or None))
+    venue_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "training.venue", "competition", competition_id, name)
+    conn.commit()
+    row = conn.execute("SELECT * FROM training_venues WHERE id = ?", (venue_id,)).fetchone()
+    return jsonify(venue_to_json(row)), 201
+
+
+@app.delete("/api/training-venues/<int:venue_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_training_venue(venue_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM training_venues WHERE id = ?", (venue_id,)).fetchone()
+    if not row:
+        raise NotFound("That pool isn't on file")
+    conn.execute("DELETE FROM training_slots WHERE venue_id = ?", (venue_id,))
+    conn.execute("UPDATE training_requests SET venue_id = NULL WHERE venue_id = ?", (venue_id,))
+    conn.execute("DELETE FROM training_venues WHERE id = ?", (venue_id,))
+    audit(conn, "training.venue.delete", "competition", row["competition_id"], row["name"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/competitions/<int:competition_id>/training-requests")
+@require_auth
+def ask_for_training(competition_id):
+    """A team says how much water it wants, and when it can use it."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    data = request.get_json(silent=True) or {}
+    user = g.current_user
+    if data.get("delegation_id"):
+        delegation = load_delegation(conn, int(data["delegation_id"]))
+        require_delegation_access(conn, user, delegation)
+    else:
+        mine = [d for d in (user_delegations(conn, user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise ApiError("Say which team the training is for")
+        delegation = mine[0]
+    if delegation["competition_id"] != competition_id:
+        raise ApiError("That team is not at this competition")
+    venue_id = data.get("venue_id")
+    if venue_id:
+        venue = conn.execute(
+            "SELECT * FROM training_venues WHERE id = ? AND competition_id = ?",
+            (int(venue_id), competition_id)).fetchone()
+        if not venue:
+            raise NotFound("That pool isn't at this competition")
+    prefers = (data.get("prefers") or "any").strip()
+    if prefers not in TRAINING_PREFERENCES:
+        raise ApiError(f"A preference is one of: {', '.join(TRAINING_PREFERENCES)}")
+    minutes = int(data.get("minutes_per_day") or 90)
+    if not TRAINING_GRID_MINUTES <= minutes <= 8 * 60:
+        raise ApiError(f"A session is between {TRAINING_GRID_MINUTES} minutes and 8 hours")
+    swimmers = data.get("swimmers")
+    if swimmers in (None, ""):
+        swimmers = conn.execute(
+            "SELECT COUNT(*) AS n FROM participants WHERE delegation_id = ?",
+            (delegation["id"],)).fetchone()["n"]
+    for field in ("first_day", "last_day"):
+        if data.get(field) and not parse_date(data[field]):
+            raise ApiError(f"{field.replace('_', ' ').capitalize()} must be a date")
+    conn.execute(
+        """INSERT INTO training_requests (competition_id, delegation_id, venue_id, swimmers,
+               minutes_per_day, sessions_per_day, first_day, last_day, prefers, note)
+           VALUES (?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(competition_id, delegation_id, venue_id) DO UPDATE SET
+               swimmers = excluded.swimmers, minutes_per_day = excluded.minutes_per_day,
+               sessions_per_day = excluded.sessions_per_day, first_day = excluded.first_day,
+               last_day = excluded.last_day, prefers = excluded.prefers, note = excluded.note""",
+        (competition_id, delegation["id"], int(venue_id) if venue_id else None, int(swimmers),
+         minutes, int(data.get("sessions_per_day") or 1),
+         clean_text(data.get("first_day"), max_length=20) or None,
+         clean_text(data.get("last_day"), max_length=20) or None, prefers,
+         clean_text(data.get("note"), max_length=200) or None))
+    audit(conn, "training.request", "competition", competition_id,
+          f"{delegation['name']}: {minutes} min/day")
+    conn.commit()
+    return jsonify(training_plan(conn, competition_id)["requests"]), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/training/plan")
+@require_auth
+@require_role(*STAFF_ROLES)
+def plan_training_water(competition_id):
+    """Lay out the week for one pool, or for all of them."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    data = request.get_json(silent=True) or {}
+    venues = conn.execute(
+        "SELECT * FROM training_venues WHERE competition_id = ? AND is_active = 1 ORDER BY name",
+        (competition_id,)).fetchall()
+    if data.get("venue_id"):
+        venues = [v for v in venues if v["id"] == int(data["venue_id"])]
+        if not venues:
+            raise NotFound("That pool isn't at this competition")
+    if not venues:
+        raise ApiError("Add a training pool before planning the water")
+    requests = conn.execute(
+        "SELECT * FROM training_requests WHERE competition_id = ?", (competition_id,)).fetchall()
+    if not requests:
+        raise ApiError("No team has asked for training time yet")
+    made = {"placed": 0, "kept": 0, "unplaced": [], "days": []}
+    for venue in venues:
+        wanting = [r for r in requests
+                   if r["venue_id"] in (None, venue["id"])] if len(venues) == 1 else \
+            [r for r in requests if r["venue_id"] == venue["id"]]
+        if not wanting:
+            continue
+        result = allocate_training(conn, competition, venue, wanting,
+                                   keep_locked=not data.get("replace_locked"))
+        made["placed"] += result["placed"]
+        made["kept"] += result["kept"]
+        made["unplaced"] += result["unplaced"]
+        made["days"] = sorted(set(made["days"]) | set(result["days"]))
+    audit(conn, "training.plan", "competition", competition_id,
+          f"{made['placed']} slot(s) across {len(venues)} pool(s)")
+    conn.commit()
+    return jsonify({**made, **training_plan(conn, competition_id)})
+
+
+@app.patch("/api/training-slots/<int:slot_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_training_slot(slot_id):
+    """Move a slot by hand, and lock it so a replan leaves it alone."""
+    conn = db()
+    row = conn.execute("SELECT * FROM training_slots WHERE id = ?", (slot_id,)).fetchone()
+    if not row:
+        raise NotFound("That slot isn't on the plan")
+    data = request.get_json(silent=True) or {}
+    fields, args = [], []
+    for key in ("slot_date", "starts_at", "ends_at", "note"):
+        if key in data:
+            value = clean_text(data.get(key), max_length=120) or None
+            if key == "slot_date" and value and not parse_date(value):
+                raise ApiError("A slot date must be a date")
+            if key in ("starts_at", "ends_at") and value \
+                    and clock_minutes(value) is None:
+                raise ApiError(f"{key.replace('_', ' ').capitalize()} must be a time like 07:30")
+            fields.append(f"{key} = ?")
+            args.append(value)
+    if "lanes" in data:
+        lanes = int(data["lanes"] or 1)
+        if lanes < 1:
+            raise ApiError("A slot needs at least one lane")
+        fields.append("lanes = ?")
+        args.append(lanes)
+    if "locked" in data:
+        fields.append("locked = ?")
+        args.append(1 if data["locked"] else 0)
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE training_slots SET {', '.join(fields)} WHERE id = ?",
+                 args + [slot_id])
+    after = conn.execute("SELECT * FROM training_slots WHERE id = ?", (slot_id,)).fetchone()
+    if clock_minutes(after["ends_at"], 0) <= clock_minutes(after["starts_at"], 0):
+        conn.rollback()
+        raise ApiError("A slot has to end after it starts")
+    audit(conn, "training.slot", "competition", row["competition_id"], f"slot {slot_id}")
+    conn.commit()
+    teams = {r["id"]: r for r in conn.execute(
+        "SELECT id, name, noc_code FROM delegations WHERE competition_id = ?",
+        (row["competition_id"],))}
+    return jsonify(slot_to_json(after, teams))
+
+
+@app.delete("/api/training-slots/<int:slot_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_training_slot(slot_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM training_slots WHERE id = ?", (slot_id,)).fetchone()
+    if not row:
+        raise NotFound("That slot isn't on the plan")
+    conn.execute("DELETE FROM training_slots WHERE id = ?", (slot_id,))
+    audit(conn, "training.slot.delete", "competition", row["competition_id"], f"slot {slot_id}")
     conn.commit()
     return jsonify({"deleted": True})
 
@@ -21695,6 +22295,9 @@ REPORT_KINDS = {
                   "about": "The driver's manifest: every run, its vehicle and its time, who is on "
                            "it with their flight and their team, and anybody whose flight nobody "
                            "is meeting."},
+    "training": {"label": "Training pools", "scope": "own",
+                 "about": "The pool timetable: who is in which lanes at what hour, what each "
+                          "team asked for, and anything the water could not hold."},
     "qualifying": {"label": "Qualifying times", "scope": "own",
                    "about": "Every entry against the published standard, with the ones that miss "
                             "it first and the ones a time in the wrong pool cannot settle marked "
@@ -21811,7 +22414,8 @@ def competition_report(competition_id, kind):
                "open_water": _open_water_report, "records": _record_book_report,
                "coach_cards": _coach_card_report, "duties": _duty_report,
                "transport": _transport_report, "visas": _visa_report,
-               "meals": _meal_report, "qualifying": _qualifying_report}[kind]
+               "meals": _meal_report, "qualifying": _qualifying_report,
+               "training": _training_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -21924,6 +22528,44 @@ def _transport_report(conn, competition, _delegation_ids):
               ("Nobody meeting them", ["Name", "Team", "Direction", "Flight", "When", "Airport",
                                        "Phone"], unmet)]
     return "Transport", headers, table, sheets
+
+
+def _training_report(conn, competition, delegation_ids):
+    """The sheet that goes on the pool gate: one line per slot, in time order."""
+    plan = training_plan(conn, competition["id"],
+                         delegation_ids[0] if delegation_ids and len(delegation_ids) == 1
+                         else None)
+    venues = {v["id"]: v for v in plan["venues"]}
+    slots = plan["slots"]
+    if delegation_ids:
+        allowed = set(delegation_ids)
+        slots = [s for s in slots if s["delegation_id"] in allowed]
+    headers = ["Date", "Pool", "From", "To", "Minutes", "Team", "Lanes", "Swimmers",
+               "Fixed", "Note"]
+    table = [[s["slot_date"], venues.get(s["venue_id"], {}).get("name", ""), s["starts_at"],
+              s["ends_at"], s["minutes"], s["team"] or "(nobody)", s["lanes"],
+              s["swimmers"] or "", "fixed" if s["locked"] else "", s["note"] or ""]
+             for s in sorted(slots, key=lambda s: (s["slot_date"], s["starts_at"],
+                                                   s["team"] or ""))]
+    asked = [[r["team"] or "", venues.get(r["venue_id"], {}).get("name", "any pool"),
+              r["swimmers"] or "", r["lanes"], r["minutes_per_day"], r["sessions_per_day"],
+              r["first_day"] or "", r["last_day"] or "",
+              TRAINING_PREFERENCES.get(r["prefers"], r["prefers"]), r["note"] or ""]
+             for r in plan["requests"]]
+    pools = [[v["name"], v["discipline"] or "", v["course"] or "", v["lanes"], v["opens_at"],
+              v["closes_at"], v["lane_capacity"], v["lane_hours_a_day"],
+              v["lane_hours_booked"], v["teams_asking"]] for v in plan["venues"]]
+    clashes = [[c["slot_date"], venues.get(c["venue_id"], {}).get("name", ""), c["starts_at"],
+                f"{c['lanes']} lanes claimed of {c['capacity']}"] for c in plan["clashes"]]
+    sheets = [("Pool timetable", headers, table),
+              ("What teams asked for", ["Team", "Pool", "Swimmers", "Lanes", "Minutes a day",
+                                        "Sessions a day", "From", "To", "Prefers", "Note"],
+               asked),
+              ("The pools", ["Pool", "Discipline", "Course", "Lanes", "Opens", "Closes",
+                             "Per lane", "Lane-hours a day", "Booked a day", "Teams asking"],
+               pools),
+              ("Over the lanes", ["Date", "Pool", "From", "What"], clashes)]
+    return "Training pools", headers, table, sheets
 
 
 def _qualifying_report(conn, competition, delegation_ids):
@@ -26398,6 +27040,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="visas">Visas</button>
       <button data-pane="meals">Meals</button>
       <button data-pane="qualifying">Qualifying</button>
+      <button data-pane="training">Training</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -26842,6 +27485,55 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="card-head"><h2>Nobody is meeting these</h2>
           <span class="muted" id="tp-unmet-note"></span></div>
         <div id="tp-unmet"></div>
+      </div>
+    </div>
+
+    <div id="pane-training" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>The training pools</h2>
+          <span class="muted" id="tr-note">Who is in which lanes, and when</span></div>
+        <p class="muted" style="margin-top:-6px;">The price list has sold training since the
+          beginning and nothing ever said which team is in the water at what hour. A pool is lanes
+          &times; hours: lanes come from the squad rather than from what a manager asked for
+          &mdash; about eight to a lane is what circle swimming holds &mdash; and no instant may
+          claim more lanes than the pool has. A team that asked to be early is placed before one
+          that did not, but inside every group it is fairness that decides: whoever was given the
+          latest water so far gets first pick today. Sorting by squad size instead would hand
+          06:00 to the same federation all week.</p>
+        <div id="tr-venues"></div>
+        <div class="grid-3" style="margin-top:6px;">
+          <div><label for="tr-name">Add a pool</label>
+            <input id="tr-name" type="text" placeholder="Thammasat, Rangsit — 50 m" /></div>
+          <div><label for="tr-lanes">Lanes</label>
+            <input id="tr-lanes" type="number" min="1" max="20" value="8" /></div>
+          <div><label for="tr-course">Course</label><select id="tr-course">
+            <option value="LCM">50 m (LCM)</option><option value="SCM">25 m (SCM)</option>
+            </select></div>
+          <div><label for="tr-opens">Opens</label><input id="tr-opens" type="text" value="06:00" /></div>
+          <div><label for="tr-closes">Closes</label><input id="tr-closes" type="text" value="20:00" /></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small primary" id="tr-venue-btn">Add the pool</button></div>
+        </div>
+        <div id="tr-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>What the teams asked for</h2>
+          <span class="muted" id="tr-asked-note"></span></div>
+        <div id="tr-asked"></div>
+        <div class="toolbar" style="margin-top:12px;">
+          <button class="small primary" id="tr-plan-btn">Lay out the week</button>
+          <span class="muted">Anything fixed by hand is left where it is.</span>
+        </div>
+      </div>
+      <div class="card" id="tr-clash-card" style="display:none;">
+        <div class="card-head"><h2>Over the lanes</h2>
+          <span class="muted" id="tr-clash-note"></span></div>
+        <div id="tr-clashes"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>The pool timetable</h2>
+          <span class="muted" id="tr-days-note"></span></div>
+        <div id="tr-slots"></div>
       </div>
     </div>
 
@@ -27876,6 +28568,117 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             await loadTransport();
           })));
       } catch (e) { showError("tp-error", e.message); }
+    }
+
+    /* ---------- training pools ---------- */
+    async function loadTraining() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/training`);
+        const venues = Object.fromEntries(data.venues.map((v) => [v.id, v]));
+        $("tr-note").textContent = data.venues.length
+          ? `${data.venues.length} pool(s) · ${data.slots.length} slot(s) over `
+            + `${data.days.length} day(s)`
+          : "No training pool on file yet";
+        $("tr-venues").innerHTML = data.venues.length === 0
+          ? `<div class="empty-state">Add the pool the committee has booked and the water can be
+              laid out.</div>`
+          : `<table class="data"><thead><tr><th>Pool</th><th style="width:90px;">Lanes</th>
+              <th style="width:150px;">Open</th><th style="width:110px;">Per lane</th>
+              <th style="width:150px;">Lane-hours a day</th><th>Teams asking</th>
+              ${isStaff ? `<th style="width:90px;"></th>` : ""}</tr></thead><tbody>
+              ${data.venues.map((v) => `<tr>
+                <td>${esc(v.name)}${v.course
+                    ? ` <span class="muted">${esc(v.course)}</span>` : ""}</td>
+                <td class="num">${v.lanes}</td>
+                <td class="muted nowrap">${esc(v.opens_at)}–${esc(v.closes_at)}</td>
+                <td class="muted">${v.lane_capacity} swimmers</td>
+                <td class="muted">${v.lane_hours_booked} of ${v.lane_hours_a_day}</td>
+                <td class="muted">${v.teams_asking}</td>
+                ${isStaff ? `<td><button class="small danger"
+                    data-venue-del="${v.id}">Remove</button></td>` : ""}</tr>`).join("")}
+            </tbody></table>`;
+
+        $("tr-asked-note").textContent = `${data.requests.length} team(s)`
+          + (data.unrequested.length ? ` · ${data.unrequested.length} have not asked` : "");
+        $("tr-asked").innerHTML = data.requests.length === 0
+          ? `<div class="empty-state">No team has asked for training time yet.</div>`
+          : `<table class="data"><thead><tr><th>Team</th><th>Pool</th>
+              <th style="width:100px;">Swimmers</th><th style="width:90px;">Lanes</th>
+              <th style="width:130px;">Minutes a day</th><th style="width:110px;">Sessions</th>
+              <th>When</th><th>Prefers</th></tr></thead><tbody>
+              ${data.requests.map((r) => `<tr><td>${esc(r.team || "")}</td>
+                <td class="muted">${esc(venues[r.venue_id] ? venues[r.venue_id].name
+                    : "any pool")}</td>
+                <td class="num">${r.swimmers || "—"}</td>
+                <td class="num">${r.lanes}</td>
+                <td class="num">${r.minutes_per_day}</td>
+                <td class="num">${r.sessions_per_day}</td>
+                <td class="muted nowrap">${esc(r.first_day || "from day one")} →
+                  ${esc(r.last_day || "the last day")}</td>
+                <td class="muted">${esc(fieldLabel(r.prefers))}</td></tr>`).join("")}
+            </tbody></table>`
+          + (data.unrequested.length
+             ? `<p class="muted">No request from: ${data.unrequested.map(esc).join(", ")}.</p>`
+             : "");
+
+        show("tr-clash-card", data.clashes.length > 0);
+        $("tr-clash-note").textContent = `${data.clashes.length}`;
+        $("tr-clashes").innerHTML = data.clashes.length === 0 ? "" :
+          `<table class="data"><thead><tr><th>Date</th><th>Pool</th><th>From</th><th>What</th>
+            </tr></thead><tbody>
+            ${data.clashes.map((c) => `<tr><td class="nowrap">${esc(c.slot_date)}</td>
+              <td>${esc(venues[c.venue_id] ? venues[c.venue_id].name : "")}</td>
+              <td class="nowrap">${esc(c.starts_at)}</td>
+              <td class="field-error">${c.lanes} lanes claimed of ${c.capacity}</td></tr>`)
+              .join("")}</tbody></table>`;
+
+        $("tr-days-note").textContent = data.days.length
+          ? `${data.days[0]} to ${data.days[data.days.length - 1]}` : "";
+        $("tr-slots").innerHTML = data.slots.length === 0
+          ? `<div class="empty-state">Nothing laid out yet.</div>`
+          : data.days.map((day) => `<div class="subcard" style="margin-bottom:12px;">
+              <div class="card-head"><h3 style="margin:0;">${esc(day)}</h3>
+                <span class="muted">${data.slots.filter((s) => s.slot_date === day).length}
+                  slot(s)</span></div>
+              <table class="data"><thead><tr><th style="width:150px;">Time</th><th>Pool</th>
+                <th>Team</th><th style="width:80px;">Lanes</th><th style="width:100px;">Swimmers</th>
+                ${isStaff ? `<th style="width:170px;"></th>` : ""}</tr></thead><tbody>
+                ${data.slots.filter((s) => s.slot_date === day).map((s) => `<tr>
+                  <td class="nowrap">${esc(s.starts_at)}–${esc(s.ends_at)}
+                    <span class="muted">${s.minutes} min</span></td>
+                  <td class="muted">${esc(venues[s.venue_id] ? venues[s.venue_id].name : "")}</td>
+                  <td>${esc(s.team || "(nobody)")}${s.locked
+                      ? ` <span class="badge" style="background:var(--st-confirmed-bg);
+                          color:var(--st-confirmed-ink)">fixed</span>` : ""}</td>
+                  <td class="num">${s.lanes}</td>
+                  <td class="num muted">${s.swimmers || ""}</td>
+                  ${isStaff ? `<td class="nowrap">
+                    <button class="small" data-slot-lock="${s.id}"
+                      data-locked="${s.locked ? 1 : 0}">${s.locked ? "Unfix" : "Fix"}</button>
+                    <button class="small danger" data-slot-del="${s.id}">Drop</button></td>`
+                    : ""}</tr>`).join("")}
+              </tbody></table></div>`).join("");
+
+        if (isStaff) {
+          $("tr-venues").querySelectorAll("[data-venue-del]").forEach((b) =>
+            b.addEventListener("click", () => guard("tr-error", async () => {
+              if (!confirm("Remove this pool? Its slots go with it.")) return;
+              await api(`/api/training-venues/${b.dataset.venueDel}`, { method: "DELETE" });
+              await loadTraining();
+            })));
+          $("tr-slots").querySelectorAll("[data-slot-lock]").forEach((b) =>
+            b.addEventListener("click", () => guard("tr-error", async () => {
+              await api(`/api/training-slots/${b.dataset.slotLock}`, { method: "PATCH",
+                body: JSON.stringify({ locked: b.dataset.locked !== "1" }) });
+              await loadTraining();
+            })));
+          $("tr-slots").querySelectorAll("[data-slot-del]").forEach((b) =>
+            b.addEventListener("click", () => guard("tr-error", async () => {
+              await api(`/api/training-slots/${b.dataset.slotDel}`, { method: "DELETE" });
+              await loadTraining();
+            })));
+        }
+      } catch (e) { showError("tr-error", e.message); }
     }
 
     /* ---------- qualifying times ---------- */
@@ -29024,13 +29827,14 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
          "timetable", "tournament", "openwater", "transport", "visas", "meals", "qualifying",
-         "startlists", "withdrawals",
+         "training", "startlists", "withdrawals",
          "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "transport") await loadTransport();
         if (btn.dataset.pane === "visas") await loadVisas();
         if (btn.dataset.pane === "meals") await loadMeals();
         if (btn.dataset.pane === "qualifying") await loadQualifying();
+        if (btn.dataset.pane === "training") await loadTraining();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
@@ -29164,6 +29968,25 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     $("vs-only-problems").addEventListener("change", () => loadVisas());
 
     $("ql-only-problems").addEventListener("change", () => loadQualifying());
+
+    $("tr-venue-btn").addEventListener("click", () => guard("tr-error", async () => {
+      await api(`/api/competitions/${competitionId}/training-venues`, {
+        method: "POST", body: JSON.stringify({
+          name: $("tr-name").value.trim(), lanes: Number($("tr-lanes").value || 8),
+          course: $("tr-course").value, opens_at: $("tr-opens").value.trim(),
+          closes_at: $("tr-closes").value.trim() })});
+      $("tr-name").value = "";
+      await loadTraining();
+    }));
+
+    $("tr-plan-btn").addEventListener("click", () => guard("tr-error", async () => {
+      const made = await api(`/api/competitions/${competitionId}/training/plan`,
+        { method: "POST", body: JSON.stringify({}) });
+      await loadTraining();
+      showError("tr-error", `${made.placed} slot(s) laid out`
+        + (made.kept ? `, ${made.kept} left fixed` : "")
+        + (made.unplaced.length ? ` — ${made.unplaced.length} could not be fitted` : "."));
+    }));
 
     $("ql-standard-btn").addEventListener("click", () => guard("ql-error", async () => {
       const distance = $("ql-distance").value.trim();
@@ -36866,6 +37689,180 @@ def run_selftest():
         status, after = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
         check("and a run can be taken off the plan again",
               all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
+
+        # --- training pools ----------------------------------------------------------------
+        # "FCI-01B  Training Facility  Pool (Swimming) … 330 USD/Day" — sold since
+        # the price list went in, never once allocated.
+        check("lanes come from the squad, rounded up, and never nought",
+              lanes_needed(25) == 4 and lanes_needed(8) == 1 and lanes_needed(9) == 2
+              and lanes_needed(1) == 1 and lanes_needed(0) == 1,
+              [lanes_needed(n) for n in (25, 8, 9, 1, 0)])
+        # Half-open, so a session ending at 08:00 hands over to one starting at
+        # 08:00 rather than clashing with it. Closed spans would refuse every
+        # back-to-back pair a pool timetable is made of.
+        check("a slot ending as another starts is a handover, not a clash",
+              not overlaps(360, 480, 480, 600) and overlaps(360, 480, 470, 600)
+              and not overlaps(480, 600, 360, 480),
+              [overlaps(360, 480, 480, 600), overlaps(360, 480, 470, 600)])
+        check("clock times go both ways",
+              clock_minutes("06:30") == 390 and minutes_clock(390) == "06:30"
+              and clock_minutes("not a time") is None,
+              [clock_minutes("06:30"), minutes_clock(390)])
+        # The peak, not the sum: two in the morning and two in the afternoon is
+        # four slots and never more than two lanes-worth at once.
+        busy = [{"id": 1, "slot_date": "2027-03-08", "starts_at": "06:00", "ends_at": "07:30",
+                 "lanes": 3},
+                {"id": 2, "slot_date": "2027-03-08", "starts_at": "07:30", "ends_at": "09:00",
+                 "lanes": 4},
+                {"id": 3, "slot_date": "2027-03-08", "starts_at": "06:30", "ends_at": "08:00",
+                 "lanes": 2}]
+        check("lanes in use is the peak across a span, not the total booked that day",
+              lanes_in_use(busy, "2027-03-08", 360, 540) == 6
+              and lanes_in_use(busy, "2027-03-08", 360, 390) == 3
+              and lanes_in_use(busy, "2027-03-08", 480, 540) == 4
+              and lanes_in_use(busy, "2027-03-09", 360, 540) == 0,
+              [lanes_in_use(busy, "2027-03-08", 360, 540),
+               lanes_in_use(busy, "2027-03-08", 360, 390),
+               lanes_in_use(busy, "2027-03-08", 480, 540)])
+        check("and a slot does not count itself when its own room is measured",
+              lanes_in_use(busy, "2027-03-08", 360, 450, ignore_id=1) == 2,
+              lanes_in_use(busy, "2027-03-08", 360, 450, ignore_id=1))
+
+        status, pool = call("POST", f"/api/competitions/{comp_id}/training-venues", staff_token,
+                            {"name": "Thammasat, Rangsit", "lanes": 8, "course": "LCM",
+                             "opens_at": "06:00", "closes_at": "12:00"})
+        check("staff put the pool the committee booked on file",
+              status == 201 and pool["lanes"] == 8 and pool["opens_at"] == "06:00"
+              and pool["lane_hours_a_day"] == 48.0, pool)
+        status, shut = call("POST", f"/api/competitions/{comp_id}/training-venues", staff_token,
+                            {"name": "Backwards pool", "opens_at": "18:00", "closes_at": "06:00"})
+        check("and a pool that closes before it opens is refused", status == 400, [status, shut])
+
+        status, mine = call("POST", f"/api/competitions/{comp_id}/training-requests",
+                            biz_admin_token,
+                            {"swimmers": 24, "minutes_per_day": 90, "venue_id": pool["id"],
+                             "first_day": "2027-03-08", "last_day": "2027-03-09"})
+        check("a team asks for water and the lanes follow from its squad",
+              status == 201 and mine and mine[0]["lanes"] == 3 and mine[0]["swimmers"] == 24,
+              mine)
+        status, silly = call("POST", f"/api/competitions/{comp_id}/training-requests",
+                             biz_admin_token, {"swimmers": 10, "minutes_per_day": 900})
+        check("and a nine-hour session is refused", status == 400, [status, silly])
+
+        # Every other team at this meet asks too, so the eight lanes actually
+        # run out and the packing has something to do.
+        status, all_teams = call("GET", f"/api/delegations?competition_id={comp_id}", staff_token)
+        others = [d for d in all_teams["items"] if d["id"] != delegation_id]
+        for index, team in enumerate(others):
+            call("POST", f"/api/competitions/{comp_id}/training-requests", staff_token,
+                 {"delegation_id": team["id"], "swimmers": [48, 40, 32][index % 3],
+                  "minutes_per_day": 90, "venue_id": pool["id"],
+                  "first_day": "2027-03-08", "last_day": "2027-03-09"})
+        wanting_water = len(others) + 1
+        check("every team at the meet has asked for water", wanting_water >= 2, wanting_water)
+
+        status, laid = call("POST", f"/api/competitions/{comp_id}/training/plan", staff_token,
+                            {"venue_id": pool["id"]})
+        check("the week lays out, and nothing is left in the air",
+              status == 200 and laid["placed"] >= wanting_water * 2
+              and not laid["unplaced"],
+              {"placed": laid["placed"], "unplaced": laid["unplaced"][:2]})
+        check("and no instant claims more lanes than the pool has",
+              not laid["clashes"], laid["clashes"][:2])
+        day_one = [s for s in laid["slots"] if s["slot_date"] == "2027-03-08"]
+        check("every team is in the water on the first day",
+              len({s["delegation_id"] for s in day_one}) == wanting_water,
+              sorted({s["team"] for s in day_one}))
+        check("nobody is given water before the pool opens or after it shuts",
+              all("06:00" <= s["starts_at"] and s["ends_at"] <= "12:00" for s in laid["slots"]),
+              [(s["starts_at"], s["ends_at"]) for s in laid["slots"][:4]])
+
+        # The fairness rule: whoever had the latest water yesterday goes first
+        # today. Laid out biggest-first every morning, one federation would take
+        # the 06:00 slot all week.
+        def latest_on(day, slots):
+            here = [s for s in slots if s["slot_date"] == day]
+            return max(here, key=lambda s: s["starts_at"]) if here else None
+
+        days_laid = sorted({s["slot_date"] for s in laid["slots"]})
+        pushed_back = latest_on(days_laid[0], laid["slots"])
+        next_day = [s for s in laid["slots"]
+                    if s["slot_date"] == days_laid[1]
+                    and s["delegation_id"] == pushed_back["delegation_id"]]
+        check("whoever was pushed latest into the water goes earlier the next day",
+              len(days_laid) > 1 and next_day
+              and next_day[0]["starts_at"] < pushed_back["starts_at"],
+              {"day one": (pushed_back["team"], pushed_back["starts_at"]),
+               "day two": (next_day[0]["team"], next_day[0]["starts_at"]) if next_day else None})
+        check("and somebody else takes the late slot instead",
+              latest_on(days_laid[1], laid["slots"])["delegation_id"]
+              != pushed_back["delegation_id"],
+              [pushed_back["team"], latest_on(days_laid[1], laid["slots"])["team"]])
+
+        # A slot fixed by hand survives a replan; everything else is rebuilt.
+        pinned = laid["slots"][0]
+        call("PATCH", f"/api/training-slots/{pinned['id']}", staff_token,
+             {"locked": True, "note": "The referee asked for this one"})
+        status, again = call("POST", f"/api/competitions/{comp_id}/training/plan", staff_token,
+                             {"venue_id": pool["id"]})
+        kept = [s for s in again["slots"] if s["id"] == pinned["id"]]
+        check("a slot fixed by hand is left exactly where it was put",
+              again["kept"] == 1 and kept and kept[0]["starts_at"] == pinned["starts_at"]
+              and kept[0]["locked"], [again["kept"], kept])
+        status, backwards = call("PATCH", f"/api/training-slots/{pinned['id']}", staff_token,
+                                 {"starts_at": "10:00", "ends_at": "09:00"})
+        check("and a slot that ends before it starts is refused",
+              status == 400, [status, backwards])
+
+        # Moving a slot by hand can overfill the pool, and the sheet says so
+        # rather than trusting that the allocator wrote it.
+        crowd = [s for s in again["slots"] if not s["locked"]][:3]
+        for slot in crowd:
+            call("PATCH", f"/api/training-slots/{slot['id']}", staff_token,
+                 {"slot_date": "2027-03-08", "starts_at": "06:00", "ends_at": "07:30"})
+        status, crowded = call("GET", f"/api/competitions/{comp_id}/training", staff_token)
+        check("a plan moved by hand past the lane count reports the clash",
+              crowded["clashes"] and crowded["clashes"][0]["lanes"]
+              > crowded["clashes"][0]["capacity"], crowded["clashes"][:2])
+
+        # Two teams both asking to be early must share the early slot between
+        # them. Ordering that group by squad size alone handed 06:00 to the
+        # same federation every day of the week — the unfairness the rule
+        # exists to stop, moved one level down.
+        for team in others[:2] if len(others) >= 2 else others:
+            call("POST", f"/api/competitions/{comp_id}/training-requests", staff_token,
+                 {"delegation_id": team["id"], "venue_id": pool["id"], "prefers": "early",
+                  "swimmers": 40, "minutes_per_day": 90,
+                  "first_day": "2027-03-08", "last_day": "2027-03-10"})
+        call("POST", f"/api/competitions/{comp_id}/training-requests", staff_token,
+             {"delegation_id": delegation_id, "venue_id": pool["id"], "prefers": "early",
+              "swimmers": 40, "minutes_per_day": 90,
+              "first_day": "2027-03-08", "last_day": "2027-03-10"})
+        status, keen = call("POST", f"/api/competitions/{comp_id}/training/plan", staff_token,
+                            {"venue_id": pool["id"], "replace_locked": True})
+        earliest = {}
+        for day in sorted({s["slot_date"] for s in keen["slots"]}):
+            here = [s for s in keen["slots"] if s["slot_date"] == day]
+            floor = min(s["starts_at"] for s in here)
+            earliest[day] = sorted(s["team"] for s in here if s["starts_at"] == floor)
+        opened_by = [teams[0] for teams in earliest.values()]
+        check("teams that both ask to be early share the early slot between them",
+              len(earliest) > 1 and len(set(opened_by)) > 1, earliest)
+
+        status, team_view = call("GET", f"/api/competitions/{comp_id}/training", biz_admin_token)
+        check("a team sees its own water and nobody else's",
+              status == 200 and team_view["slots"]
+              and len({s["delegation_id"] for s in team_view["slots"]}) == 1,
+              {s["team"] for s in team_view["slots"]})
+        status, no_plan = call("POST", f"/api/competitions/{comp_id}/training/plan",
+                               biz_admin_token, {})
+        check("and a team does not lay out the pool", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/training?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        training_csv = response.get_data(as_text=True)
+        check("the pool sheet prints, with what each team asked for behind it",
+              response.status_code == 200 and "Thammasat, Rangsit" in training_csv
+              and "What teams asked for" in training_csv, training_csv[:160])
 
         # --- qualifying times --------------------------------------------------------------
         # "11.3 Qualifying time for every foreign swimmer."

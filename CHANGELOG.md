@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **38,104**. The dependency list
+The file started at **1,230 lines** and is now **39,101**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,47 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Put the teams in the water — 1,109 checks
+The price list has sold training since the day it went in — *"FCI-01B Training
+Facility Pool (Swimming) … 330 USD/Day"* — and the regulations promise shuttles
+*"between hotel and the swimming training venues"*. Nothing in the portal has
+ever said which team is in which lanes at what hour. Thirty federations turn up
+to a pool with eight lanes and somebody sorts it out on the deck.
+
+A pool is lanes × hours, and the allocation is the job. Lanes come from the
+squad rather than from the request — about eight to a lane is what circle
+swimming holds, so a team of twenty-five gets four lanes whether or not its
+manager asked for six — and no instant may claim more lanes than the pool has.
+What is counted is the peak across a span rather than the total booked that
+day: two teams in the morning and two in the afternoon is four slots and never
+more than two lanes-worth at once. Spans are half-open on purpose, so a session
+ending at 08:00 hands over to one starting at 08:00 instead of clashing with
+it; closed spans would refuse every back-to-back pair a pool timetable is made
+of. Slots fixed by hand survive a replan, anything the water could not hold is
+named with the window it needed, and the sheet re-checks itself afterwards
+rather than trusting that the allocator wrote it — because the whole point of a
+plan is that somebody is allowed to overrule it.
+
+The fairness rule is the duty roster's again: whoever was given the latest
+water so far gets first pick tomorrow. It went in as *between* the preference
+groups only — early-preferrers first, then everybody else in fairness order,
+then the teams that asked to be late — and the first real week laid out showed
+what that misses. Sorting the early group by squad size handed 06:00 to the
+largest federation every single day; the unfairness the rule exists to stop,
+moved one level down and no less annoying to the teams behind it. Fairness now
+decides *inside* each group as well as between them, and a check lays out three
+days for two teams that both asked to be early and insists the early slot
+changes hands.
+
+Testing the packing took two goes as well, and both misses are worth recording
+because they are the same mistake. The first check asked which team held the
+first row of each day — but eight lanes hold three squads at opening time, so
+"who was first" was a three-way tie that would have read as fair whatever the
+code did. The second forced contention by making the squads bigger, and they
+still all fitted. Only when the squads were big enough that the lanes genuinely
+ran out did the check test anything: a test that never makes the code choose is
+not a test of how it chooses.
 
 ### Check the qualifying times — 1,086 checks
 An entry time has been stored since entries were built, and nothing has ever
