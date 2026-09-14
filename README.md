@@ -1,7 +1,8 @@
-# Order-system-webportal
+# TransCOM General Management System (T-GMS)
 
-A customer + staff web portal for TransCOM Language Service: individual and
-organisation customers build orders from the published service price list
+A customer + staff web portal for TransCOM Language Service, and the system
+that runs their championships. Individual and organisation customers build
+orders from the published service price list
 (accommodation, meals, transport, training facilities) or raise a
 translation/venue/scheduling request, staff work them through a shared queue,
 and money follows either a pay-now or bill-monthly path.
@@ -19,11 +20,19 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,122 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,124 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
+
+**What it calls itself** is a setting, not a literal in the source:
+`PORTAL_SYSTEM_NAME` is the long form that introduces it (the sign-in page, the
+head of a letter, an email subject) and `PORTAL_SYSTEM_SHORT` is what fits in a
+top bar and a browser tab a hundred times a day. They default to
+*TransCOM General Management System* and *T-GMS*. Renaming it again is two
+environment variables and a restart; the Thai rendering lives in the
+translation table beside everything else.
 
 Environment overrides: `PORTAL_SECRET_KEY` (set this in production — the
 built-in dev key is printed as a warning on start), `PORTAL_DB`,
@@ -1510,7 +1519,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,122 checks: signup for both account types (and that signup
+database and runs 1,124 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

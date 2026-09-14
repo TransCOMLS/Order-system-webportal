@@ -1,5 +1,5 @@
 """
-Order Portal — single-file edition
+TransCOM General Management System (T-GMS) — single-file edition
 ===================================
 Everything from the multi-file starter (schema, backend, frontend) folded
 into one script, for whenever one file is easier to read, share, or drop
@@ -1794,6 +1794,17 @@ BASE_URL = (os.environ.get("PORTAL_BASE_URL") or "").rstrip("/")
 
 # Letterhead for quotes, invoices and receipts. Defaults come from the
 # published price list; override any of them with the environment.
+# What this system is called. Two forms, because they do different jobs: the
+# long one introduces it — on the sign-in page, at the head of a letter, in an
+# email subject — and the short one is what fits in a top bar and a browser tab
+# a hundred times a day. Both are environment settings so a rename is never
+# another pass through the source.
+SYSTEM = {
+    "name": os.environ.get("PORTAL_SYSTEM_NAME") or "TransCOM General Management System",
+    "short": os.environ.get("PORTAL_SYSTEM_SHORT") or "T-GMS",
+}
+
+
 COMPANY = {
     "name": os.environ.get("PORTAL_COMPANY_NAME") or "TransCOM Language Service",
     "address": os.environ.get("PORTAL_COMPANY_ADDRESS")
@@ -23667,7 +23678,7 @@ def health():
 TRANSLATIONS = {
     "th": {
         # --- chrome, navigation, the words on every page ---
-        "Order Portal": "ระบบรับงาน",
+        "TransCOM General Management System": "ระบบบริหารจัดการทั่วไป ทรานส์คอม",
         "Sign in": "เข้าสู่ระบบ",
         "Sign out": "ออกจากระบบ",
         "Log out": "ออกจากระบบ",
@@ -25308,9 +25319,9 @@ function renderPager(containerId, state, onChange) {
 
 SCOREBOARD_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Scoreboard — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Scoreboard — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div>
     <div class="nav"><a href="/login.html">Sign in</a></div></div>
   <div class="page">
     <div id="error" class="error-banner" style="display:none"></div>
@@ -25514,11 +25525,11 @@ SCOREBOARD_TEMPLATE = r'''<!doctype html>
 
 SET_PASSWORD_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Set your password — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Set your password — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card">
-      <h1>Order Portal</h1>
+      <h1>/*SYSTEM_NAME*/</h1>
       <p class="muted" style="margin-top:-8px;" id="subtitle">Checking the link&hellip;</p>
       <div id="error" style="display:none" class="error-banner"></div>
       <div id="ok" style="display:none" class="field-ok"></div>
@@ -25574,11 +25585,11 @@ SET_PASSWORD_TEMPLATE = r'''<!doctype html>
 
 LOGIN_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Sign in — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Sign in — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card">
-      <h1>Order Portal</h1>
+      <h1>/*SYSTEM_NAME*/</h1>
       <p class="muted" style="margin-top:-8px;" id="subtitle">Sign in to continue</p>
       <div class="tabs">
         <button data-mode="login" class="active">Sign in</button>
@@ -25725,9 +25736,9 @@ LOGIN_TEMPLATE = r'''<!doctype html>
 
 ORDERS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>My orders — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>My orders — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1 id="page-title">My orders</h1><button class="primary" id="new-order-btn">New order</button></div>
     <div class="stat-grid" id="summary" style="margin-bottom:20px;"></div>
@@ -25982,9 +25993,9 @@ ORDERS_TEMPLATE = r'''<!doctype html>
 
 STAFF_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Staff queue — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Staff queue — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Staff queue</h1><div class="muted" id="queue-count"></div></div>
     <div class="tabs" id="filters">
@@ -26119,9 +26130,9 @@ STAFF_TEMPLATE = r'''<!doctype html>
 
 DASHBOARD_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Dashboard — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Dashboard — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Dashboard</h1><div class="muted">Across every service line</div></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -26207,9 +26218,9 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
 
 ORDER_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Order detail — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Order detail — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <p><a href="#" id="back-link">&larr; Back</a>
       <span class="muted"> · </span><a id="quote-doc-link" href="#" target="_blank" rel="noopener">Printable quote</a></p>
@@ -27079,9 +27090,9 @@ ORDER_TEMPLATE = r'''<!doctype html>
 
 INVOICES_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Invoices — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Invoices — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Invoices</h1><div class="muted" id="subtitle"></div></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -27192,9 +27203,9 @@ INVOICES_TEMPLATE = r'''<!doctype html>
 
 VENDORS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Vendors — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Vendors — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Vendors</h1><button class="primary" id="add-btn">Add vendor</button></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -27291,9 +27302,9 @@ VENDORS_TEMPLATE = r'''<!doctype html>
 
 CATALOGUE_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Price list — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Price list — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Service price list</h1><button class="primary" id="add-btn" style="display:none">Add a service</button></div>
     <p class="muted" style="margin-top:-12px;">TransCOM Language Service — published rates. Order codes here are the ones that appear on your quotes and invoices.</p>
@@ -27460,9 +27471,9 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
 
 ACCOUNTS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Accounts — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Accounts — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1 id="title">Accounts</h1><button class="primary" id="add-btn">Add an account</button></div>
     <p class="muted" style="margin-top:-12px;" id="blurb"></p>
@@ -27610,9 +27621,9 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
 
 SHEET_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Operations sheet — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Operations sheet — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head">
       <div><h1 id="title">Operations sheet</h1><div class="muted" id="subtitle"></div></div>
@@ -27692,9 +27703,9 @@ SHEET_TEMPLATE = r'''<!doctype html>
 
 DOCUMENT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Document — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Document — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head" id="head">
       <div><h1 id="doc-title">Document</h1><div class="muted" id="doc-subtitle"></div></div>
@@ -27844,9 +27855,9 @@ DOCUMENT_TEMPLATE = r'''<!doctype html>
 
 TODAY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Today — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Today — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1 id="title">What's on</h1>
       <button class="primary" onclick="window.print()">Print the day sheet</button></div>
@@ -27918,9 +27929,9 @@ TODAY_TEMPLATE = r'''<!doctype html>
 
 COMPETITIONS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Competitions — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Competitions — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Competitions</h1><button class="primary" id="add-btn" style="display:none">New competition</button></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -28032,7 +28043,7 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
 
 JOIN_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Team registration — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Team registration — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card" style="width:460px;">
@@ -28077,9 +28088,9 @@ JOIN_TEMPLATE = r'''<!doctype html>
 
 COMPETITION_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Competition — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Competition — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <p><a href="/competitions.html">&larr; All competitions</a>
       <span class="muted"> · </span><a id="results-link" href="#">Results &amp; medals</a></p>
@@ -31480,9 +31491,9 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
 DELEGATION_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Team registration — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Team registration — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <p><a href="/competitions.html">&larr; Competitions</a>
       <span class="muted"> · </span><a id="team-results-link" href="#">Results &amp; medals</a></p>
@@ -32604,9 +32615,9 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
 
 CARDS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Accreditation cards — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Accreditation cards — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="no-print">
       <p><a id="back-link" href="#">&larr; Back to the competition</a></p>
@@ -32887,7 +32898,7 @@ CARDS_TEMPLATE = r'''<!doctype html>
 
 GATE_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Check a card — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Check a card — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card" style="width:440px;">
@@ -32942,7 +32953,7 @@ GATE_TEMPLATE = r'''<!doctype html>
 
 VERIFY_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Check a receipt — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Check a receipt — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
   <div class="login-shell">
     <div class="card login-card" style="width:460px;">
@@ -32993,7 +33004,7 @@ VERIFY_TEMPLATE = r'''<!doctype html>
 
 RESULTS_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Results — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+<title>Results — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/
   .medal { display:inline-block; width:18px; height:18px; border-radius:50%; vertical-align:-3px; margin-right:6px;
            border:1px solid rgba(0,0,0,.18); }
   .medal.gold { background:linear-gradient(160deg,#f7d774,#c9a227); }
@@ -33011,7 +33022,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
   }
 </style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <p id="back"><a href="/competitions.html">&larr; All competitions</a></p>
     <div class="page-head"><div><h1 id="title">Results</h1><div class="muted" id="subtitle"></div></div>
@@ -33874,7 +33885,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
 
 START_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>What can we help with? — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+<title>What can we help with? — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/
   .choice-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:16px; margin-top:8px; }
   .choice { text-align:left; border:1px solid var(--border); border-radius:12px; padding:20px; background:var(--surface);
             cursor:pointer; font:inherit; color:inherit; transition:border-color .12s, box-shadow .12s; }
@@ -33885,7 +33896,7 @@ START_TEMPLATE = r'''<!doctype html>
   .choice.current { border-color:var(--accent); background:var(--accent-soft); }
 </style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><div><h1 id="greeting">What can we help with?</h1>
       <div class="muted">Pick what you're here for and the portal shows you that. You can switch at any time —
@@ -33949,12 +33960,12 @@ START_TEMPLATE = r'''<!doctype html>
 
 FINANCE_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Reconciliation — Order Portal</title><style>/*STYLE_PLACEHOLDER*/
+<title>Reconciliation — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/
   tr.differs td { background: var(--st-on_hold-bg); }
   .money-neg { color: var(--danger); }
 </style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><div><h1>Reconciliation</h1>
       <div class="muted">What was expected against what actually arrived. Anything that doesn't match is listed
@@ -34079,9 +34090,9 @@ FINANCE_TEMPLATE = r'''<!doctype html>
 
 ACCOUNT_TEMPLATE = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Account — Order Portal</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<title>Account — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
 <body>
-  <div class="topbar"><div class="brand">Order Portal</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
   <div class="page">
     <div class="page-head"><h1>Account</h1></div>
     <div class="card"><h2>Profile</h2><div id="profile" class="muted">Loading&hellip;</div></div>
@@ -34164,6 +34175,8 @@ def render_page(template):
     all of them without one of them being edited."""
     return (template
             .replace("<style>", FAVICON_LINK + "<style>", 1)
+            .replace("/*SYSTEM_NAME*/", SYSTEM["name"])
+            .replace("/*SYSTEM_SHORT*/", SYSTEM["short"])
             .replace("/*STYLE_PLACEHOLDER*/", STYLE_CSS)
             .replace("/*API_JS_PLACEHOLDER*/", API_JS + i18n_runtime()))
 
@@ -38785,6 +38798,18 @@ def run_selftest():
         check("no Thai word is doing duty for two unrelated English ones",
               not thai_collisions(TRANSLATIONS["th"]),
               thai_collisions(TRANSLATIONS["th"])[:4])
+        # The system's name is a setting, not forty-five literals. What must not
+        # happen is a page shipping with the placeholder still in it, which is
+        # how a rename leaves /*SYSTEM_SHORT*/ in somebody's browser tab.
+        check("every page carries the system's name, and no page carries the placeholder",
+              all(SYSTEM["short"] in page for page in PAGES.values())
+              and not any("SYSTEM_SHORT" in page or "SYSTEM_NAME" in page
+                          for page in PAGES.values()),
+              [path for path, page in PAGES.items()
+               if SYSTEM["short"] not in page or "SYSTEM_SHORT" in page][:3])
+        check("and the sign-in page introduces it by its full name",
+              SYSTEM["name"] in PAGES["/login.html"], SYSTEM["name"])
+
         check("the table is carried into every page, so nothing is fetched after render",
               "การแข่งขัน" in PAGES["/login.html"] and "การแข่งขัน" in PAGES["/competition.html"],
               [len(PAGES["/login.html"])])
@@ -40074,7 +40099,9 @@ def run_selftest():
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
-            check(f"{path} renders", res.status_code == 200 and b"Order Portal" in res.data, res.status_code)
+            check(f"{path} renders",
+                  res.status_code == 200 and SYSTEM["short"].encode() in res.data,
+                  res.status_code)
         res = client.get("/api/nope")
         check("unknown API paths return JSON", res.status_code == 404 and res.is_json, res.status_code)
 
@@ -40192,7 +40219,7 @@ def run_selftest():
 # Entry point
 # --------------------------------------------------------------------------
 
-USAGE = """Order Portal — TransCOM Language Service
+USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
 
   python3 order_portal.py                 serve on http://127.0.0.1:5000
   python3 order_portal.py --reset         wipe and reseed the demo data first
@@ -40586,5 +40613,6 @@ if __name__ == "__main__":
                       "and unclickable. Set it to this portal's address.")
         else:
             print("Email: no SMTP host set — notifications stay inside the portal.")
-    print(f"Order Portal on http://{opts['host']}:{opts['port']}  (database: {DB_PATH})")
+    print(f"{SYSTEM['short']} on http://{opts['host']}:{opts['port']}  "
+          f"(database: {DB_PATH})")
     app.run(debug=opts["debug"], host=opts["host"], port=opts["port"])

@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **40,590**. The dependency list
+The file started at **1,230 lines** and is now **40,618**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,43 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Give it its name — 1,124 checks
+It has been called "Order Portal" since the file was uploaded, which was
+accurate when it took orders and increasingly wrong as it grew into the thing
+that runs a championship. It is **TransCOM General Management System**, short
+form **T-GMS**.
+
+Two forms rather than one, because they do different jobs. The long name
+introduces the system — the sign-in page, the head of a letter, an email
+subject — and the short one is what has to fit in a top bar and a browser tab a
+hundred times a day. Somebody meeting it for the first time on the sign-in
+screen reads the whole name; somebody who has been in it since seven in the
+morning reads four characters.
+
+Both are environment settings. The old name was a literal in forty-six places —
+every page title, every top bar — and renaming by hand would have been a pass
+through the source that the next rename repeats. `PORTAL_SYSTEM_NAME` and
+`PORTAL_SYSTEM_SHORT` are read once at start-up and substituted where every
+page already passes through on its way out, so changing it again is two
+environment variables and a restart.
+
+The templates now say `/*SYSTEM_SHORT*/` rather than the old name. The first
+version of this swapped the literal "Order Portal" at render time and left it
+in the source, which works and reads as though the old name were still the
+name — a placeholder should say that it is one.
+
+A check makes sure every page carries the name and that none carries the
+placeholder, because the way a rename like this fails is quietly: one template
+missed, and somebody's browser tab says `/*SYSTEM_SHORT*/`.
+
+Thai follows: ระบบบริหารจัดการทั่วไป ทรานส์คอม for the long form, with the
+initialism left in Latin the way Thai technical writing leaves initialisms
+alone.
+
+Older entries in this changelog still say "Order Portal", which is what it was
+called when they were written. A changelog that renames its own history stops
+being a record of what happened.
 
 ### Thai and English, switchable per person — 1,122 checks
 Most of the people who will run a meet on this read Thai, and the portal was
