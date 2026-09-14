@@ -380,6 +380,67 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+### Visas, and the invitation letter
+
+> *"If and when needed, the federations may request the Organizing Committee for
+> an invitation letter to participating federations, including the names of
+> their delegates, to assist in the visa application process."*
+> — 12th Asian Age Group Championships 2026, Visa Information
+
+Two different jobs, and the portal keeps them apart on purpose.
+
+**The part it can be certain about** is arithmetic on data already on file, and
+it is checked for every traveller:
+
+- **A passport must be six months clear of the end of the stay.** That is the
+  regulation's own figure and the one airlines enforce at check-in, so a
+  passport that expires inside it is a blocker whatever route the traveller is
+  on. Counting back from the expiry rather than forward from the stay means the
+  message can name the date the passport stops being good enough, which is what
+  a federation needs in order to renew it in time.
+- **Six months means calendar months**, the way a consular officer counts them:
+  six months before 31 August is 28 February, and 29 February in a leap year.
+- **The stay is the traveller's own flights where the portal has them**, and the
+  meet's dates where it does not. Their flight wins outright rather than being
+  merged with the meet's — a swimmer who flies home on the Tuesday of a
+  fortnight's meet is in the country until Tuesday, and stretching that to the
+  closing ceremony fails a passport that is perfectly good.
+- **A stay longer than the route allows** is a blocker too: fifteen days on
+  arrival does not cover a three-week training camp. Days count both end days,
+  the way immigration stamps them.
+- **No nationality and no passport number are blockers**, because there is
+  nothing to apply with.
+- **Somebody who still has to queue at a consulate is never "clear".** The
+  portal cannot know the application has been made, and calling that nothing
+  outstanding is how a delegate gets missed. They carry the date to apply by —
+  eight weeks out, so a refusal still leaves time to fix.
+
+**The part it cannot** is which nationalities are exempt, and for how long. That
+is the Ministry of Foreign Affairs' business, it changed twice in 2024 alone,
+and a portal that hard-codes it is quietly wrong the first time it moves. So the
+route table is **the organising committee's own data** — every line carries the
+date it was last checked and where that came from, and staff edit it from the
+page. It arrives seeded from the regulation's own figures for the federations
+whose route is not in doubt, and **a nationality nobody has filled in reads as
+"not on file — ask the embassy"** rather than being guessed at. A blank sends a
+team manager to the one office that can answer; a wrong row sends them to an
+airport.
+
+**The letter** is the thing the regulation actually names. A federation asks for
+it from its own page; the organising committee issues it, which mints a
+reference an embassy can quote back — `SEAAG/MAS/001` — and that reference never
+moves afterwards. It prints as an A4 letter naming the meet, the venue, the
+dates and the period of stay, over the committee's signature, with the delegates
+listed overleaf: name as in the passport, date of birth, nationality, passport
+number and expiry, in the order a visa form asks for them. The names are set
+from the spelling already on file rather than retyped, which is the whole point
+of having them on file — a letter that spells a name differently from the
+passport is a letter that gets the application refused. A letter still sitting
+as a request has no reference and will not print.
+
+The visa sheet prints in all three formats, blocked travellers first, with a
+page of the routes counted and a page of every letter and its state.
+
 ### Transport
 
 Flights were on file — the boarding-pass reader has been putting them there
@@ -1182,7 +1243,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,007 checks: signup for both account types (and that signup
+database and runs 1,034 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1207,8 +1268,9 @@ declare, medal ceremonies and the podium the
 minus one rule leaves, open water from the course to the classification, the
 record book and what a meet does to it, the public scoreboard and what it must
 not leak, the duty roster and the clashes it refuses to write down, the
-transport plan and the runs it groups flights into, and the certificates. It
-makes no network calls.
+transport plan and the runs it groups flights into, the visa checks and the
+invitation letters that follow them, and the certificates. It makes no network
+calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

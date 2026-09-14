@@ -243,6 +243,10 @@ CREATE TABLE IF NOT EXISTS competitions (
     minus_one_rule    INTEGER NOT NULL DEFAULT 0,
     podium_per_team   INTEGER,
     ceremony_venue    TEXT,
+    visa_host_country TEXT,
+    visa_contact      TEXT,
+    letter_signatory  TEXT,
+    letter_signatory_title TEXT,
     withdrawal_notice_hours REAL NOT NULL DEFAULT 1,
     withdrawal_free_until TEXT,
     withdrawal_fee    REAL NOT NULL DEFAULT 0,
@@ -422,6 +426,38 @@ CREATE TABLE IF NOT EXISTS run_passengers (
     direction      TEXT NOT NULL DEFAULT 'arrival',
     note           TEXT,
     UNIQUE (run_id, participant_id, direction)
+);
+
+CREATE TABLE IF NOT EXISTS visa_rules (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    country        TEXT NOT NULL,
+    route          TEXT NOT NULL DEFAULT 'visa_required'
+                   CHECK (route IN ('none','exemption','on_arrival','e_visa','visa_required')),
+    max_days       INTEGER,
+    note           TEXT,
+    checked_on     TEXT,
+    source         TEXT,
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (country)
+);
+
+CREATE TABLE IF NOT EXISTS visa_letters (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    delegation_id  INTEGER NOT NULL REFERENCES delegations(id),
+    reference      TEXT,
+    status         TEXT NOT NULL DEFAULT 'requested'
+                   CHECK (status IN ('requested','issued','sent','declined')),
+    requested_at   TEXT,
+    issued_at      TEXT,
+    issued_by      INTEGER REFERENCES users(id),
+    addressed_to   TEXT,
+    embassy        TEXT,
+    stay_from      TEXT,
+    stay_to        TEXT,
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (competition_id, delegation_id)
 );
 
 CREATE TABLE IF NOT EXISTS session_duties (
@@ -1301,6 +1337,8 @@ CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competit
 CREATE INDEX IF NOT EXISTS idx_officials_competition ON competition_officials(competition_id);
 CREATE INDEX IF NOT EXISTS idx_duties_session ON session_duties(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_competition ON transport_runs(competition_id);
+CREATE INDEX IF NOT EXISTS idx_visa_letters_competition ON visa_letters(competition_id);
+CREATE INDEX IF NOT EXISTS idx_visa_rules_country ON visa_rules(country);
 CREATE INDEX IF NOT EXISTS idx_run_passengers ON run_passengers(run_id);
 CREATE INDEX IF NOT EXISTS idx_duties_official ON session_duties(official_id);
 CREATE INDEX IF NOT EXISTS idx_panel_competition ON session_panel(competition_id);
@@ -1437,6 +1475,10 @@ COLUMN_ADDITIONS = {
         ("minus_one_rule", "INTEGER NOT NULL DEFAULT 0"),
         ("podium_per_team", "INTEGER"),
         ("ceremony_venue", "TEXT"),
+        ("visa_host_country", "TEXT"),
+        ("visa_contact", "TEXT"),
+        ("letter_signatory", "TEXT"),
+        ("letter_signatory_title", "TEXT"),
         ("withdrawal_notice_hours", "REAL NOT NULL DEFAULT 1"),
         ("withdrawal_free_until", "TEXT"),
         ("withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
@@ -1779,6 +1821,81 @@ CATALOGUE_SEED = [
 ]
 
 MAX_QUANTITY = 10_000
+
+
+# The route table's starting point, not its authority.
+#
+# The regulation gives the shape — "citizens from 93 countries and Territories
+# can enter Thailand without a visa for up to 60 days", "citizens from 31
+# countries and Territories may apply for visa on arrival for up to 15 days" —
+# and these are the Asian Aquatics member federations whose route against that
+# list is not in doubt. Every row carries the date it was checked, because a
+# rule checked two years ago is a memory rather than a rule, and every row is
+# editable from the staff side.
+#
+# Countries are deliberately left out rather than guessed at. A nationality
+# missing from here reads as "not on file — ask the embassy", which sends a
+# team manager to the one office that can actually answer; a wrong row sends
+# them to an airport.
+VISA_SEED_CHECKED = "2026-04-30"      # the date on the regulation these came from
+VISA_SEED_SOURCE = ("12th Asian Age Group Championships 2026 regulations, Visa Information; "
+                    "Royal Thai Ministry of Foreign Affairs")
+VISA_SEED_HOST = "Thailand"
+VISA_RULES_SEED = [
+    ("Thailand", "none", None, "Host country"),
+    ("Brunei", "exemption", 60, None),
+    ("Cambodia", "exemption", 60, None),
+    ("China", "exemption", 60, None),
+    ("Hong Kong", "exemption", 60, None),
+    ("India", "exemption", 60, None),
+    ("Indonesia", "exemption", 60, None),
+    ("Japan", "exemption", 60, None),
+    ("Jordan", "exemption", 60, None),
+    ("Kazakhstan", "exemption", 60, None),
+    ("Kuwait", "exemption", 60, None),
+    ("Laos", "exemption", 60, None),
+    ("Macau", "exemption", 60, None),
+    ("Malaysia", "exemption", 60, None),
+    ("Maldives", "exemption", 60, None),
+    ("Mongolia", "exemption", 60, None),
+    ("Myanmar", "exemption", 60, None),
+    ("Oman", "exemption", 60, None),
+    ("Philippines", "exemption", 60, None),
+    ("Qatar", "exemption", 60, None),
+    ("Saudi Arabia", "exemption", 60, None),
+    ("Singapore", "exemption", 60, None),
+    ("South Korea", "exemption", 60, None),
+    ("Sri Lanka", "exemption", 60, None),
+    ("Chinese Taipei", "exemption", 60, "Travelling on a Taiwan passport"),
+    ("Taiwan", "exemption", 60, None),
+    ("United Arab Emirates", "exemption", 60, None),
+    ("Uzbekistan", "exemption", 60, None),
+    ("Vietnam", "exemption", 60, None),
+    ("Australia", "exemption", 60, None),
+    ("New Zealand", "exemption", 60, None),
+    ("United Kingdom", "exemption", 60, None),
+    ("United States", "exemption", 60, None),
+    ("Bhutan", "on_arrival", 15, "Visa on arrival at the immigration checkpoint"),
+    ("Nepal", "on_arrival", 15, "Visa on arrival at the immigration checkpoint"),
+]
+
+
+def sync_visa_rules(conn):
+    """Put the starting table in, once, and never touch it again.
+
+    Seeded rows are inserted only where the country is absent, so a committee
+    that corrects a route keeps its correction across every upgrade. This is
+    the difference between a seed and a default: a default would quietly
+    overwrite somebody's work every time the portal restarted.
+    """
+    have = {(r["country"] or "").upper() for r in conn.execute("SELECT country FROM visa_rules")}
+    for country, route, days, note in VISA_RULES_SEED:
+        if country.upper() in have:
+            continue
+        conn.execute(
+            """INSERT INTO visa_rules (country, route, max_days, note, checked_on, source)
+               VALUES (?,?,?,?,?,?)""",
+            (country, route, days, note, VISA_SEED_CHECKED, VISA_SEED_SOURCE))
 
 
 def sync_catalogue(conn):
@@ -3409,6 +3526,7 @@ def ensure_schema(conn):
     rebuild_table(conn, "invoices", "delegation_id")  # a team can be billed without an organisation
     conn.executescript(SCHEMA_INDEXES_SQL)
     sync_catalogue(conn)
+    sync_visa_rules(conn)
     seal_unsealed_payments(conn)
     conn.commit()
 
@@ -9645,6 +9763,733 @@ def delete_run(run_id):
     audit(conn, "transport.delete", "competition", row["competition_id"], f"run {run_id}")
     conn.commit()
     return jsonify({"deleted": True})
+
+
+# ---- visas and the invitation letter ------------------------------------------
+#
+#   "The visa requirements to travel to Thailand vary depending on both the
+#    applicant's nationality and the purpose and duration of the intended
+#    stay. ... Visa-free exempt nationals are able to access Thailand by simply
+#    presenting a passport with at least 6 months of validity beyond their
+#    period of stay. ... If and when needed, the federations may request the
+#    Organizing Committee for an invitation letter to participating
+#    federations, including the names of their delegates, to assist in the visa
+#    application process."
+#       — 12th Asian Age Group Championships 2026, Visa Information
+#
+# Two jobs, and it matters that they are kept apart.
+#
+# The first the portal can be certain about: a passport that expires inside six
+# months of the end of the stay will not do, whatever route the traveller is on,
+# and it is the airline that says so at check-in rather than the embassy saying
+# so in six weeks' time. Nationality missing, passport number missing, passport
+# already expired, a stay longer than the route allows — all arithmetic on data
+# the portal already holds, all provable, all of it worth knowing in March
+# rather than at the gate.
+#
+# The second it cannot: which nationalities are exempt, and for how long. That
+# is the Ministry of Foreign Affairs' business, it moved twice in 2024 alone,
+# and a portal that hard-codes it is quietly wrong the first time it changes.
+# So the route table is data the organising committee keeps — dated, sourced,
+# and editable from the staff side. A nationality nobody has filled in reads as
+# "not on file — ask the embassy", which is the truthful answer rather than a
+# guess dressed up as one.
+
+VISA_ROUTES = {
+    "none": "No visa needed",
+    "exemption": "Visa exemption",
+    "on_arrival": "Visa on arrival",
+    "e_visa": "e-Visa in advance",
+    "visa_required": "Visa required in advance",
+}
+# The routes somebody can turn up on without applying first. Used to split who
+# has paperwork to start, not to give advice.
+VISA_WALK_UP = ("none", "exemption", "on_arrival")
+LETTER_STATUSES = {
+    "requested": "Requested by the federation",
+    "issued": "Issued",
+    "sent": "Sent to the federation",
+    "declined": "Declined",
+}
+# Six months beyond the period of stay: the regulation's figure, and the one
+# airlines enforce at check-in.
+PASSPORT_MONTHS_CLEAR = 6
+# How long before the meet an application wants to be in. Embassies quote ten
+# to fifteen working days; eight weeks leaves room for a refusal to be fixed.
+VISA_LEAD_DAYS = 56
+
+
+def visa_rules(conn):
+    """The route table, keyed by upper-case country name."""
+    return {(row["country"] or "").upper(): row
+            for row in conn.execute("SELECT * FROM visa_rules ORDER BY country")}
+
+
+def months_before(day, months):
+    """The date `months` calendar months before `day`.
+
+    Calendar months rather than 30-day blocks, because that is how a consular
+    officer counts them: six months before 31 August is 28 February, and 29
+    February in a leap year.
+    """
+    if not day:
+        return None
+    month, year = day.month - months, day.year
+    while month <= 0:
+        month += 12
+        year -= 1
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    last = [31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+    return date(year, month, min(day.day, last))
+
+
+def person_country(person):
+    """Which country decides the visa route.
+
+    The passport's issuing country, not the nationality field: a squad member
+    on a second passport travels on the one in their hand, and `nationality` is
+    free text that has been filled in as "Thai" as often as "Thailand".
+    """
+    keys = person.keys() if hasattr(person, "keys") else person
+    for field in ("passport_country", "nationality"):
+        if field in keys and (person[field] or "").strip():
+            return (person[field] or "").strip()
+    return ""
+
+
+def stay_window(competition, person=None):
+    """When somebody is in the country: their own flights where the portal has
+    them, the meet's own dates where it does not.
+
+    Their own flight wins outright rather than being merged with the meet's
+    dates. Widening to cover both looks safer and is not: a swimmer who flies
+    home on the Tuesday of a fortnight's meet is in the country until Tuesday,
+    and stretching their stay to the closing ceremony asks their passport to be
+    valid six months past a date they will not be here for — which fails a
+    passport that is perfectly good. A team arriving three days early to
+    acclimatise is caught the same way, from the other end.
+    """
+    start = parse_date(competition["start_date"])
+    end = parse_date(competition["end_date"])
+    if person is not None:
+        keys = person.keys() if hasattr(person, "keys") else person
+        arrival = parse_date(person["arrival_at"]) if "arrival_at" in keys else None
+        departure = parse_date(person["departure_at"]) if "departure_at" in keys else None
+        start = arrival or start
+        end = departure or end
+    return start, end
+
+
+def passport_verdict(person, stay_end, today=None):
+    """What is wrong with this passport, in the order it will bite.
+
+    Returns (level, message): "blocker" for something that stops the traveller
+    boarding, "warning" for something the organising committee should chase,
+    "ok" for nothing to say.
+    """
+    today = today or date.today()
+    keys = person.keys() if hasattr(person, "keys") else person
+    expiry = parse_date(person["passport_expiry"]) if "passport_expiry" in keys else None
+    number = (person["passport_no"] or "").strip() if "passport_no" in keys else ""
+    if not person_country(person):
+        return "blocker", "No nationality on file, so no visa route can be worked out"
+    if not number:
+        return "blocker", "No passport number on file"
+    if not expiry:
+        return "warning", "No passport expiry date on file, so it cannot be checked"
+    if expiry <= today:
+        return "blocker", f"Passport expired on {expiry.isoformat()}"
+    if not stay_end:
+        return "warning", "The meet has no end date, so the six-month rule cannot be checked"
+    # "Six months clear of the last day in the country" can be tested either
+    # way round. Counting back from the expiry is the one that can name the
+    # date the passport stops being good enough, which is what the federation
+    # needs in order to renew it in time.
+    good_until = months_before(expiry, PASSPORT_MONTHS_CLEAR)
+    if good_until and good_until < stay_end:
+        return "blocker", (f"Passport expires {expiry.isoformat()}, less than "
+                           f"{PASSPORT_MONTHS_CLEAR} months after the stay ends "
+                           f"{stay_end.isoformat()}")
+    return "ok", ""
+
+
+def visa_route_for(rules, country):
+    """The route on file for a nationality, or None when nobody has said.
+
+    None is a real answer and the honest one. The portal is not an immigration
+    authority, and a blank sends somebody to the embassy while a guess sends
+    them to the airport.
+    """
+    if not country:
+        return None
+    return rules.get(country.strip().upper())
+
+
+def visa_status(person, competition, rules, today=None):
+    """One traveller's visa line: the route, the passport, and what to do next."""
+    today = today or date.today()
+    start, end = stay_window(competition, person)
+    country = person_country(person)
+    host = ((competition["visa_host_country"] if "visa_host_country" in competition.keys()
+             else None) or competition["country"] or "").strip()
+    level, message = passport_verdict(person, end, today)
+    actions = [message] if message else []
+
+    at_home = bool(host and country and country.upper() == host.upper())
+    rule = None if at_home else visa_route_for(rules, country)
+    if at_home:
+        route, route_label, days = "none", VISA_ROUTES["none"], None
+    elif rule:
+        route, days = rule["route"], rule["max_days"]
+        route_label = VISA_ROUTES.get(route, route)
+    else:
+        route, route_label, days = None, "Not on file — ask the embassy", None
+
+    # Days in the country counts both end days: land on the 1st, fly out on the
+    # 8th, and immigration has stamped eight days, not seven.
+    days_in = (end - start).days + 1 if start and end and end >= start else None
+    if route is None:
+        if country:
+            actions.append(f"No visa route recorded for {country}")
+    elif days and days_in is not None and days_in > days:
+        actions.append(f"In the country {days_in} days, but {route_label.lower()} allows "
+                       f"{days} — a longer visa is needed")
+        level = "blocker" if level != "blocker" else level
+    if route in ("visa_required", "e_visa"):
+        actions.append("Applies at a Royal Thai Embassy in advance" if route == "visa_required"
+                       else "Applies for an e-Visa in advance")
+        # Never "clear": there is an application outstanding and the portal has
+        # no way of knowing it has been made. A delegate who still has to queue
+        # at a consulate is exactly who the committee wants on its chase list,
+        # and calling that nothing outstanding is how somebody gets missed.
+        if level == "ok":
+            level = "warning"
+        if start:
+            by = date.fromordinal(start.toordinal() - VISA_LEAD_DAYS)
+            actions.append(f"{'Should have applied by' if by <= today else 'Apply by'} "
+                           f"{by.isoformat()}")
+    if level == "ok" and not actions:
+        actions.append("Nothing outstanding")
+    return {
+        "route": route, "route_label": route_label, "max_days": days,
+        "level": level, "passport_note": message,
+        "stay_from": start.isoformat() if start else None,
+        "stay_to": end.isoformat() if end else None,
+        "days_in_country": days_in,
+        "needs_visa": (route not in VISA_WALK_UP) if route else None,
+        "actions": actions,
+    }
+
+
+def letter_to_json(conn, row):
+    team = conn.execute("SELECT name, country, noc_code, head_of_delegation FROM delegations "
+                        "WHERE id = ?", (row["delegation_id"],)).fetchone()
+    issuer = conn.execute("SELECT name FROM users WHERE id = ?",
+                          (row["issued_by"],)).fetchone() if row["issued_by"] else None
+    return {
+        "id": row["id"], "delegation_id": row["delegation_id"],
+        "team": team["name"] if team else None,
+        "country": team["country"] if team else None,
+        "noc_code": team["noc_code"] if team else None,
+        "head_of_delegation": team["head_of_delegation"] if team else None,
+        "reference": row["reference"], "status": row["status"],
+        "status_label": LETTER_STATUSES.get(row["status"], row["status"]),
+        "requested_at": row["requested_at"], "issued_at": row["issued_at"],
+        "issued_by": issuer["name"] if issuer else None,
+        "addressed_to": row["addressed_to"], "embassy": row["embassy"],
+        "stay_from": row["stay_from"], "stay_to": row["stay_to"], "note": row["note"],
+    }
+
+
+def letter_reference(conn, competition, delegation):
+    """A reference an embassy can quote back.
+
+    The meet's short name, the team's code, and a serial — "AAG2026/SGP/003" —
+    rather than a database id, because the number goes on a letter that a
+    consular officer reads and files.
+    """
+    stem = (competition["short_name"] or competition["name"] or "MEET").upper()
+    stem = re.sub(r"[^A-Z0-9]+", "", stem)[:12] or "MEET"
+    code = (delegation["noc_code"] or delegation["country"] or delegation["name"] or "")
+    code = re.sub(r"[^A-Z0-9]+", "", code.upper())[:3] or "TBC"
+    used = conn.execute("SELECT COUNT(*) AS n FROM visa_letters WHERE competition_id = ? "
+                        "AND reference IS NOT NULL", (competition["id"],)).fetchone()["n"]
+    return f"{stem}/{code}/{used + 1:03d}"
+
+
+def visa_roll(conn, competition, delegation_id=None):
+    """Everybody the meet has to get into the country, with what stands in the way."""
+    rules = visa_rules(conn)
+    where = "d.competition_id = ?"
+    args = [competition["id"]]
+    if delegation_id:
+        where += " AND d.id = ?"
+        args.append(delegation_id)
+    rows = conn.execute(
+        f"""SELECT p.*, d.id AS team_id, d.name AS team, d.noc_code, d.country AS team_country
+            FROM participants p JOIN delegations d ON d.id = p.delegation_id
+            WHERE {where}
+            ORDER BY d.name, p.full_name""", args).fetchall()
+    people, counts = [], {"blocker": 0, "warning": 0, "ok": 0}
+    routes = {}
+    for person in rows:
+        status = visa_status(person, competition, rules)
+        counts[status["level"]] = counts.get(status["level"], 0) + 1
+        key = status["route"] or "unknown"
+        routes[key] = routes.get(key, 0) + 1
+        people.append({
+            "participant_id": person["id"], "full_name": person["full_name"],
+            "given_name": person["given_name"], "family_name": person["family_name"],
+            "date_of_birth": person["date_of_birth"], "gender": person["gender"],
+            "federation_role": person["federation_role"],
+            "designation_code": person["designation_code"],
+            "passport_no": person["passport_no"],
+            "passport_country": person_country(person),
+            "passport_expiry": person["passport_expiry"],
+            "team": person["team"], "team_id": person["team_id"],
+            "noc_code": person["noc_code"], **status})
+    return {
+        "people": people, "counts": counts,
+        "routes": [{"code": code, "label": VISA_ROUTES.get(code, "Not on file"),
+                    "people": n} for code, n in sorted(routes.items(), key=lambda kv: -kv[1])],
+        "blockers": [p for p in people if p["level"] == "blocker"],
+        "lead_days": VISA_LEAD_DAYS, "months_clear": PASSPORT_MONTHS_CLEAR,
+    }
+
+
+@app.get("/api/visa-rules")
+@require_auth
+def list_visa_rules():
+    """The route table, as the organising committee keeps it.
+
+    Readable by a team manager too: a federation checking its own squad wants
+    to see the same table the OC is working from, not a different answer.
+    """
+    conn = db()
+    return jsonify({
+        "rules": [{"id": r["id"], "country": r["country"], "route": r["route"],
+                   "route_label": VISA_ROUTES.get(r["route"], r["route"]),
+                   "max_days": r["max_days"], "note": r["note"],
+                   "checked_on": r["checked_on"], "source": r["source"],
+                   "updated_at": r["updated_at"]}
+                  for r in conn.execute("SELECT * FROM visa_rules ORDER BY country")],
+        "routes": [{"code": c, "label": l} for c, l in VISA_ROUTES.items()],
+        "months_clear": PASSPORT_MONTHS_CLEAR, "lead_days": VISA_LEAD_DAYS,
+    })
+
+
+@app.post("/api/visa-rules")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_visa_rule():
+    """Record what the route is for a nationality, and when that was checked.
+
+    One country per call, replacing whatever was there. Immigration policy is
+    somebody's job to keep current, and the `checked_on` date is the honest
+    part: a rule checked in 2023 is not a rule, it is a memory.
+    """
+    data = request.get_json(silent=True) or {}
+    country = (data.get("country") or "").strip()
+    if not country:
+        raise ApiError("A rule needs a country")
+    route = (data.get("route") or "visa_required").strip()
+    if route not in VISA_ROUTES:
+        raise ApiError(f"A route is one of: {', '.join(VISA_ROUTES)}")
+    days = data.get("max_days")
+    if days not in (None, ""):
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            raise ApiError("Days must be a whole number")
+        if days <= 0:
+            raise ApiError("Days must be more than nought")
+    else:
+        days = None
+    checked = (data.get("checked_on") or "").strip() or date.today().isoformat()
+    if not parse_date(checked):
+        raise ApiError("The checked-on date must be a date")
+    conn = db()
+    conn.execute(
+        """INSERT INTO visa_rules (country, route, max_days, note, checked_on, source, updated_at)
+           VALUES (?,?,?,?,?,?, datetime('now'))
+           ON CONFLICT(country) DO UPDATE SET route = excluded.route,
+               max_days = excluded.max_days, note = excluded.note,
+               checked_on = excluded.checked_on, source = excluded.source,
+               updated_at = datetime('now')""",
+        (country, route, days, (data.get("note") or "").strip() or None, checked,
+         (data.get("source") or "").strip() or None))
+    audit(conn, "visa.rule", "visa_rule", None, f"{country}: {route}")
+    conn.commit()
+    row = conn.execute("SELECT * FROM visa_rules WHERE country = ?", (country,)).fetchone()
+    return jsonify({"id": row["id"], "country": row["country"], "route": row["route"],
+                    "route_label": VISA_ROUTES.get(row["route"], row["route"]),
+                    "max_days": row["max_days"], "note": row["note"],
+                    "checked_on": row["checked_on"], "source": row["source"]}), 201
+
+
+@app.delete("/api/visa-rules/<int:rule_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_visa_rule(rule_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM visa_rules WHERE id = ?", (rule_id,)).fetchone()
+    if not row:
+        raise NotFound("That rule isn't on file")
+    conn.execute("DELETE FROM visa_rules WHERE id = ?", (rule_id,))
+    audit(conn, "visa.rule.delete", "visa_rule", rule_id, row["country"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.get("/api/competitions/<int:competition_id>/visas")
+@require_auth
+def list_visas(competition_id):
+    """Who needs what, and whose passport will not do.
+
+    A team manager sees their own squad and nobody else's — a passport number
+    is not a thing to hand to the team in the next lane.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    user = g.current_user
+    only = None
+    if not is_staff(user):
+        mine = [d["id"] for d in (user_delegations(conn, user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        only = mine[0]
+    elif request.args.get("delegation_id"):
+        only = int(request.args["delegation_id"])
+    roll = visa_roll(conn, competition, only)
+    letters = [letter_to_json(conn, r) for r in conn.execute(
+        "SELECT * FROM visa_letters WHERE competition_id = ?" +
+        (" AND delegation_id = ?" if only else "") + " ORDER BY id",
+        (competition_id, only) if only else (competition_id,))]
+    return jsonify({**roll, "letters": letters,
+                    "statuses": [{"code": c, "label": l} for c, l in LETTER_STATUSES.items()],
+                    "host_country": (competition["visa_host_country"]
+                                     or competition["country"]),
+                    "signatory": competition["letter_signatory"],
+                    "signatory_title": competition["letter_signatory_title"],
+                    "visa_contact": competition["visa_contact"]})
+
+
+@app.post("/api/competitions/<int:competition_id>/visa-letters")
+@require_auth
+def request_visa_letter(competition_id):
+    """A federation asks for its invitation letter; staff issue it.
+
+    Both sides use this one route, because it is one row: the federation
+    creates it as a request and staff move it on. A second request from the
+    same team reads as a chase, not a second letter.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    data = request.get_json(silent=True) or {}
+    user = g.current_user
+    if data.get("delegation_id"):
+        delegation = load_delegation(conn, int(data["delegation_id"]))
+        require_delegation_access(conn, user, delegation)
+    else:
+        mine = [d for d in (user_delegations(conn, user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise ApiError("Say which team the letter is for")
+        delegation = mine[0]
+    if delegation["competition_id"] != competition_id:
+        raise ApiError("That team is not at this competition")
+    existing = conn.execute(
+        "SELECT * FROM visa_letters WHERE competition_id = ? AND delegation_id = ?",
+        (competition_id, delegation["id"])).fetchone()
+    if existing:
+        return jsonify(letter_to_json(conn, existing))
+    start, end = stay_window(competition)
+    conn.execute(
+        """INSERT INTO visa_letters (competition_id, delegation_id, status, requested_at,
+                                     addressed_to, embassy, stay_from, stay_to, note)
+           VALUES (?,?,'requested', datetime('now'), ?,?,?,?,?)""",
+        (competition_id, delegation["id"], (data.get("addressed_to") or "").strip() or None,
+         (data.get("embassy") or "").strip() or None,
+         start.isoformat() if start else None, end.isoformat() if end else None,
+         (data.get("note") or "").strip() or None))
+    letter_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "visa.letter.request", "competition", competition_id, delegation["name"])
+    notify(conn, staff_user_ids(conn), "competition",
+           f"{delegation['name']} has asked for a visa invitation letter for "
+           f"{competition['name']}.")
+    conn.commit()
+    row = conn.execute("SELECT * FROM visa_letters WHERE id = ?", (letter_id,)).fetchone()
+    return jsonify(letter_to_json(conn, row)), 201
+
+
+@app.patch("/api/visa-letters/<int:letter_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_visa_letter(letter_id):
+    """Issue it, send it, or decline it — and stamp it with a reference.
+
+    The reference is minted when the letter is first issued and never changes
+    after: an embassy that has the letter in its file quotes that number back,
+    and a reference that moves is worse than no reference.
+    """
+    conn = db()
+    row = conn.execute("SELECT * FROM visa_letters WHERE id = ?", (letter_id,)).fetchone()
+    if not row:
+        raise NotFound("That letter isn't on file")
+    competition = load_competition(conn, row["competition_id"])
+    delegation = load_delegation(conn, row["delegation_id"])
+    data = request.get_json(silent=True) or {}
+    fields, args = [], []
+    for key in ("addressed_to", "embassy", "note", "stay_from", "stay_to"):
+        if key in data:
+            value = (data.get(key) or "").strip() or None
+            if key in ("stay_from", "stay_to") and value and not parse_date(value):
+                raise ApiError(f"{key.replace('_', ' ').capitalize()} must be a date")
+            fields.append(f"{key} = ?")
+            args.append(value)
+    if "status" in data:
+        status = (data.get("status") or "").strip()
+        if status not in LETTER_STATUSES:
+            raise ApiError(f"A letter is one of: {', '.join(LETTER_STATUSES)}")
+        fields.append("status = ?")
+        args.append(status)
+        if status in ("issued", "sent") and not row["reference"]:
+            fields += ["reference = ?", "issued_at = datetime('now')", "issued_by = ?"]
+            args += [letter_reference(conn, competition, delegation), g.current_user["sub"]]
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE visa_letters SET {', '.join(fields)} WHERE id = ?", args + [letter_id])
+    audit(conn, "visa.letter", "competition", row["competition_id"],
+          f"{delegation['name']}: {data.get('status') or 'updated'}")
+    conn.commit()
+    return jsonify(letter_to_json(conn,
+                                  conn.execute("SELECT * FROM visa_letters WHERE id = ?",
+                                               (letter_id,)).fetchone()))
+
+
+
+def visa_letter_bytes(competition, delegation, letter, people, company=None):
+    """The invitation letter, A4 portrait: a covering page and the delegate list.
+
+    A consular officer reads two things — that the meet is real and that this
+    person is on the team — so the letter says what the competition is, when it
+    runs and where the delegation stays, and then names every delegate with the
+    passport number the application will be filed under. The names are set from
+    the spelling already on file rather than retyped, which is the whole point
+    of having them on file: a letter that spells a name differently from the
+    passport is a letter that gets the application refused.
+    """
+    company = company or COMPANY
+    page_w, page_h = 595, 842
+    margin = 56
+    objects, page_ids = [], []
+    next_id = 5
+
+    def add_object(payload):
+        nonlocal next_id
+        number = next_id
+        next_id += 1
+        objects.append((number, payload))
+        return number
+
+    def line(text, size, x, y, font="F1", grey=0.0):
+        return (f"{grey:.2f} {grey:.2f} {grey:.2f} rg BT /{font} {size} Tf {x:.1f} {y:.1f} Td "
+                f"({_pdf_string(text)}) Tj ET")
+
+    def flow(text, size, y, font="F1", grey=0.0, leading=15):
+        """Wrap a paragraph to the text column, measuring the actual font."""
+        out, words, row = [], text.split(), ""
+        allowed = page_w - 2 * margin
+        for word in words:
+            trial = (row + " " + word).strip()
+            if _text_width(trial, size, bold=(font == "F2")) > allowed and row:
+                out.append(line(row, size, margin, y, font, grey))
+                y -= leading
+                row = word
+            else:
+                row = trial
+        if row:
+            out.append(line(row, size, margin, y, font, grey))
+            y -= leading
+        return out, y
+
+    # A dash between two dates is fine in a table and wrong in a sentence: the
+    # letter is prose a consular officer reads, so the dates take prepositions.
+    opens, closes = (format_long_date(competition["start_date"]),
+                     format_long_date(competition["end_date"]))
+    when = (f"from {opens} to {closes}" if opens and closes and opens != closes
+            else (f"on {opens or closes}" if opens or closes else ""))
+    where = ", ".join(x for x in (competition["venue"], competition["city"],
+                                  competition["country"]) if x)
+    team = delegation["name"] + (f" ({delegation['noc_code']})" if delegation["noc_code"] else "")
+    stay_from = format_long_date(letter["stay_from"]) or format_long_date(competition["start_date"])
+    stay_to = format_long_date(letter["stay_to"]) or format_long_date(competition["end_date"])
+    signatory = (competition["letter_signatory"] if "letter_signatory" in competition.keys()
+                 else None) or (competition["organiser"] or company["name"])
+    signatory_title = (competition["letter_signatory_title"]
+                       if "letter_signatory_title" in competition.keys() else None) \
+        or "for the Organising Committee"
+
+    stream, y = [], page_h - margin
+    stream.append(line(competition["organiser"] or company["name"], 13, margin, y, "F2", 0.1))
+    y -= 15
+    for row in (competition["venue"], competition["contact_email"] or company.get("email", "")):
+        if row:
+            stream.append(line(row, 9, margin, y, "F1", 0.45))
+            y -= 12
+    y -= 10
+    stream.append(f"0.6 0.6 0.6 RG 0.8 w {margin} {y} m {page_w - margin} {y} l S")
+    y -= 26
+
+    if letter["reference"]:
+        stream.append(line(f"Reference: {letter['reference']}", 9, margin, y, "F2", 0.2))
+    issued = format_long_date(letter["issued_at"]) or format_long_date(date.today().isoformat())
+    width = _text_width(issued, 9)
+    stream.append(line(issued, 9, page_w - margin - width, y, "F1", 0.2))
+    y -= 26
+
+    stream.append(line(letter["addressed_to"] or "To whom it may concern", 11, margin, y, "F2"))
+    y -= 16
+    if letter["embassy"]:
+        stream.append(line(letter["embassy"], 10, margin, y, "F1", 0.3))
+        y -= 16
+    y -= 10
+
+    stream.append(line("LETTER OF INVITATION", 13, margin, y, "F2", 0.1))
+    y -= 24
+
+    held = " ".join(x for x in (f"at {where}" if where else "", when) if x)
+    body = (f"The Organising Committee of the {competition['name']} confirms that the "
+            f"delegation of {team} has been invited to take part in the competition"
+            f"{', which is held ' + held if held else ''}.")
+    rows, y = flow(body, 10.5, y)
+    stream += rows
+    y -= 8
+
+    stay = (f"The delegation is expected in the country from {stay_from} to {stay_to}. "
+            f"The {len(people)} member{'s' if len(people) != 1 else ''} of the delegation "
+            f"named overleaf travel at their federation's own expense, and the Organising "
+            f"Committee has no objection to the granting of the visas they require.")
+    rows, y = flow(stay, 10.5, y)
+    stream += rows
+    y -= 8
+
+    closing = ("This letter is issued at the request of the federation, in support of its "
+               "delegates' visa applications, and for no other purpose. Any question about "
+               "it may be put to the Organising Committee at the address above.")
+    rows, y = flow(closing, 10.5, y)
+    stream += rows
+    y -= 46
+
+    stream.append(f"0.35 0.35 0.35 RG 0.8 w {margin} {y} m {margin + 200} {y} l S")
+    y -= 14
+    stream.append(line(signatory, 10, margin, y, "F2", 0.1))
+    y -= 13
+    stream.append(line(signatory_title, 9, margin, y, "F1", 0.4))
+
+    content = "\n".join(stream).encode("latin-1", "replace")
+    content_id = add_object(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content))
+    page_ids.append(add_object(
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+         f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+         ).encode("latin-1")))
+
+    # The delegate list, on its own page(s). Columns are the ones a consular
+    # officer fills a form from, in the order the form asks for them.
+    columns = [("#", 24), ("Name as in passport", 150), ("Date of birth", 70),
+               ("Nationality", 84), ("Passport no.", 84), ("Expires", 70), ("Role", 70)]
+    per_page = int((page_h - margin * 2 - 70) // 15)
+    for start in range(0, max(len(people), 1), per_page):
+        chunk = people[start:start + per_page]
+        stream, y = [], page_h - margin
+        stream.append(line(f"{competition['name']} — {team}", 12, margin, y, "F2", 0.1))
+        y -= 15
+        if letter["reference"]:
+            stream.append(line(f"Reference {letter['reference']} · page "
+                               f"{start // per_page + 2}", 8.5, margin, y, "F1", 0.45))
+            y -= 18
+        else:
+            y -= 3
+        x = margin
+        for head, wide in columns:
+            stream.append(line(head, 8.5, x, y, "F2", 0.2))
+            x += wide
+        y -= 5
+        stream.append(f"0.6 0.6 0.6 RG 0.8 w {margin} {y} m {page_w - margin} {y} l S")
+        y -= 14
+        for index, person in enumerate(chunk, start=start + 1):
+            values = [str(index), person["full_name"], person["date_of_birth"] or "",
+                      person["passport_country"] or "", person["passport_no"] or "",
+                      person["passport_expiry"] or "",
+                      person["federation_role"] or person["designation_code"] or ""]
+            x = margin
+            for (head, wide), value in zip(columns, values):
+                text = _pdf_text(str(value))
+                while text and _text_width(text, 8.5) > wide - 6:
+                    text = text[:-1]
+                stream.append(line(text, 8.5, x, y, "F1"))
+                x += wide
+            y -= 15
+        if not chunk:
+            stream.append(line("No delegates on file", 9, margin, y, "F1", 0.45))
+        content = "\n".join(stream).encode("latin-1", "replace")
+        content_id = add_object(b"<< /Length %d >>\nstream\n%s\nendstream"
+                                % (len(content), content))
+        page_ids.append(add_object(
+            (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+             f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_id} 0 R >>"
+             ).encode("latin-1")))
+
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objects = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("latin-1")),
+        (3, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        (4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"),
+    ] + objects
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for number, payload in sorted(objects):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode("latin-1") + payload + b"\nendobj\n"
+    xref_at = len(out)
+    highest = max(offsets) + 1
+    out += f"xref\n0 {highest}\n".encode("latin-1") + b"0000000000 65535 f \n"
+    for number in range(1, highest):
+        out += f"{offsets.get(number, 0):010d} 00000 n \n".encode("latin-1")
+    out += (f"trailer\n<< /Size {highest} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+            ).encode("latin-1")
+    return bytes(out)
+
+
+@app.get("/api/visa-letters/<int:letter_id>.pdf")
+@require_auth
+def visa_letter_pdf(letter_id):
+    """The letter itself, for the federation to take to the embassy.
+
+    A letter still sitting as a request has no reference and is not a letter
+    yet, so it prints only once somebody has issued it — otherwise a team
+    turns up at a consulate with a draft.
+    """
+    conn = db()
+    row = conn.execute("SELECT * FROM visa_letters WHERE id = ?", (letter_id,)).fetchone()
+    if not row:
+        raise NotFound("That letter isn't on file")
+    delegation = load_delegation(conn, row["delegation_id"])
+    require_delegation_access(conn, g.current_user, delegation)
+    if row["status"] == "requested":
+        raise ApiError("That letter hasn't been issued yet")
+    if row["status"] == "declined":
+        raise ApiError("That letter was declined")
+    competition = load_competition(conn, row["competition_id"])
+    people = visa_roll(conn, competition, delegation["id"])["people"]
+    pdf = visa_letter_bytes(competition, delegation, row, people)
+    name = f"invitation-{(row['reference'] or str(letter_id)).replace('/', '-')}.pdf"
+    return Response(pdf, mimetype="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{name}"'})
+
 
 
 # ---- the duty roster ----------------------------------------------------------
@@ -20091,6 +20936,9 @@ REPORT_KINDS = {
                   "about": "The driver's manifest: every run, its vehicle and its time, who is on "
                            "it with their flight and their team, and anybody whose flight nobody "
                            "is meeting."},
+    "visas": {"label": "Visas & invitation letters", "scope": "own",
+              "about": "Every traveller's visa route and the state of their passport, with the "
+                       "blockers first and the letters the federations have asked for."},
     "duties": {"label": "Duty roster", "scope": "all",
                "about": "Who is on which position for which session — the sheet on the wall by "
                         "the pool — plus what is still vacant and how hard each official is "
@@ -20196,7 +21044,7 @@ def competition_report(competition_id, kind):
                "dives": _dives_report, "ceremonies": _ceremony_report,
                "open_water": _open_water_report, "records": _record_book_report,
                "coach_cards": _coach_card_report, "duties": _duty_report,
-               "transport": _transport_report}[kind]
+               "transport": _transport_report, "visas": _visa_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -20309,6 +21157,41 @@ def _transport_report(conn, competition, _delegation_ids):
               ("Nobody meeting them", ["Name", "Team", "Direction", "Flight", "When", "Airport",
                                        "Phone"], unmet)]
     return "Transport", headers, table, sheets
+
+
+def _visa_report(conn, competition, delegation_ids):
+    """Who cannot travel yet, and why — blockers first, because that is the
+    order somebody works through them in."""
+    roll = visa_roll(conn, competition,
+                     delegation_ids[0] if delegation_ids and len(delegation_ids) == 1 else None)
+    people = roll["people"]
+    if delegation_ids:
+        allowed = set(delegation_ids)
+        people = [p for p in people if p["team_id"] in allowed]
+    rank = {"blocker": 0, "warning": 1, "ok": 2}
+    people = sorted(people, key=lambda p: (rank.get(p["level"], 3), p["team"] or "",
+                                           p["full_name"] or ""))
+    headers = ["Standing", "Name", "Team", "Nationality", "Route", "Allows", "In country",
+               "Passport", "Expires", "What is needed"]
+    table = [[{"blocker": "BLOCKED", "warning": "Check", "ok": "Clear"}.get(p["level"], ""),
+              p["full_name"] or "", p["team"] or "", p["passport_country"] or "",
+              p["route_label"], p["max_days"] or "",
+              f"{p['days_in_country']} days" if p["days_in_country"] else "",
+              p["passport_no"] or "", p["passport_expiry"] or "", "; ".join(p["actions"])]
+             for p in people]
+    routes = [[r["label"], r["people"]] for r in roll["routes"]]
+    letters = [[l["team"], l["country"] or "", l["reference"] or "", l["status_label"],
+                (l["requested_at"] or "")[:10], (l["issued_at"] or "")[:10],
+                l["issued_by"] or "", l["addressed_to"] or "", l["embassy"] or ""]
+               for l in (letter_to_json(conn, r) for r in conn.execute(
+                   "SELECT * FROM visa_letters WHERE competition_id = ? ORDER BY id",
+                   (competition["id"],)))
+               if not delegation_ids or l["delegation_id"] in set(delegation_ids)]
+    sheets = [("Travellers", headers, table),
+              ("By route", ["Route", "People"], routes),
+              ("Invitation letters", ["Team", "Country", "Reference", "Status", "Requested",
+                                      "Issued", "Issued by", "Addressed to", "Embassy"], letters)]
+    return "Visas", headers, table, sheets
 
 
 def _duty_report(conn, competition, _delegation_ids):
@@ -24675,6 +25558,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="tournament">Tournament</button>
       <button data-pane="openwater" id="tab-openwater" style="display:none;">Open water</button>
       <button data-pane="transport">Transport</button>
+      <button data-pane="visas">Visas</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -25119,6 +26003,55 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="card-head"><h2>Nobody is meeting these</h2>
           <span class="muted" id="tp-unmet-note"></span></div>
         <div id="tp-unmet"></div>
+      </div>
+    </div>
+
+    <div id="pane-visas" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Getting everybody into the country</h2>
+          <span class="muted" id="vs-note">Visa routes, passports and invitation letters</span></div>
+        <p class="muted" style="margin-top:-6px;">Two different things, kept apart on purpose. The
+          passport checks below are arithmetic on what is already on file and they are certain: a
+          passport that expires inside six months of the end of the stay will not do, and it is the
+          airline that says so at check-in. Which nationalities are exempt is <em>not</em> certain
+          &mdash; it is the Ministry of Foreign Affairs&rsquo; business, it changes, and the table
+          here is the organising committee&rsquo;s own, with the date each line was last checked.
+          A nationality nobody has filled in reads as &ldquo;ask the embassy&rdquo;, which is the
+          truthful answer.</p>
+        <div id="vs-summary"></div>
+        <div id="vs-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Travellers</h2>
+          <span class="muted" id="vs-count"></span></div>
+        <div class="toolbar">
+          <label class="check"><input type="checkbox" id="vs-only-problems" checked />
+            Only the ones with something outstanding</label>
+        </div>
+        <div id="vs-people"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Invitation letters</h2>
+          <span class="muted">&ldquo;Federations may request the Organising Committee for an
+            invitation letter&hellip; including the names of their delegates&rdquo;</span></div>
+        <div id="vs-letters"></div>
+      </div>
+      <div class="card" id="vs-rules-card">
+        <div class="card-head"><h2>Visa routes on file</h2>
+          <span class="muted" id="vs-rules-note"></span></div>
+        <div class="grid-3">
+          <div><label for="vs-country">Nationality</label>
+            <input id="vs-country" type="text" placeholder="As it reads on the passport" /></div>
+          <div><label for="vs-route">Route</label><select id="vs-route"></select></div>
+          <div><label for="vs-days">Days allowed</label>
+            <input id="vs-days" type="number" min="1" max="365" placeholder="60" /></div>
+          <div><label for="vs-checked">Checked on</label><input id="vs-checked" type="date" /></div>
+          <div><label for="vs-source">Where that came from</label>
+            <input id="vs-source" type="text" placeholder="Royal Thai embassy website, 12 Mar" /></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small primary" id="vs-rule-btn">Record the route</button></div>
+        </div>
+        <div id="vs-rules"></div>
       </div>
     </div>
 
@@ -26021,6 +26954,131 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("tp-error", e.message); }
     }
 
+    /* ---------- visas ---------- */
+    // Three standings, and the colours the rest of the portal already uses for
+    // them: a blocked traveller reads like a cancelled order, not like a new class.
+    const VISA_BADGE = { blocker: ["cancelled", "Blocked"], warning: ["quoted", "Check"],
+                         ok: ["completed", "Clear"] };
+    function visaBadge(level) {
+      const [tone, label] = VISA_BADGE[level] || ["requested", level];
+      return `<span class="badge" style="background:var(--st-${tone}-bg);`
+        + `color:var(--st-${tone}-ink)">${label}</span>`;
+    }
+    let visaRules = null;
+    async function loadVisas() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/visas`);
+        const c = data.counts || {};
+        const blocked = c.blocker || 0, checking = c.warning || 0, clear = c.ok || 0;
+        $("vs-note").textContent = `${blocked} blocked · ${checking} to check · ${clear} clear`;
+        $("vs-summary").innerHTML = `<div class="grid-3">
+          <div class="stat"><div class="stat-label">Cannot travel yet</div>
+            <div class="stat-value">${blocked}</div></div>
+          <div class="stat"><div class="stat-label">Worth a look</div>
+            <div class="stat-value">${checking}</div></div>
+          <div class="stat"><div class="stat-label">Nothing outstanding</div>
+            <div class="stat-value">${clear}</div></div></div>
+          <p class="muted" style="margin-bottom:0;">Six months of passport validity beyond the end
+            of the stay, and a visa application in ${data.lead_days} days before the meet where one
+            is needed. Routes counted:
+            ${data.routes.map((r) => `${r.people} ${esc(r.label.toLowerCase())}`).join(" · ")
+              || "nobody on file"}.</p>`;
+
+        const only = $("vs-only-problems").checked;
+        const people = only ? data.people.filter((p) => p.level !== "ok") : data.people;
+        $("vs-count").textContent = `${people.length} of ${data.people.length}`;
+        $("vs-people").innerHTML = people.length === 0
+          ? `<div class="empty-state">${only ? "Nobody has anything outstanding."
+              : "No travellers on file yet."}</div>`
+          : `<table class="data"><thead><tr><th style="width:90px;">Standing</th><th>Name</th>
+              <th>Team</th><th style="width:120px;">Nationality</th><th style="width:150px;">Route</th>
+              <th style="width:110px;">In country</th><th style="width:120px;">Expires</th>
+              <th>What is needed</th></tr></thead><tbody>
+              ${people.map((p) => `<tr>
+                <td>${visaBadge(p.level)}</td>
+                <td>${esc(p.full_name || "")}</td>
+                <td class="muted">${esc(p.team || "")}</td>
+                <td class="muted">${esc(p.passport_country || "—")}</td>
+                <td class="muted">${esc(p.route_label)}${p.max_days
+                    ? ` <span class="muted">(${p.max_days}d)</span>` : ""}</td>
+                <td class="muted">${p.days_in_country ? `${p.days_in_country} days` : ""}</td>
+                <td class="muted nowrap">${esc(p.passport_expiry || "—")}</td>
+                <td class="muted">${p.actions.map(esc).join("<br />")}</td></tr>`).join("")}
+            </tbody></table>`;
+
+        $("vs-letters").innerHTML = data.letters.length === 0
+          ? `<div class="empty-state">No federation has asked for one yet.</div>`
+          : `<table class="data"><thead><tr><th>Team</th><th style="width:150px;">Reference</th>
+              <th style="width:170px;">State</th><th style="width:110px;">Requested</th>
+              <th>Addressed to</th><th style="width:210px;"></th></tr></thead><tbody>
+              ${data.letters.map((l) => `<tr>
+                <td>${esc(l.team || "")}<div class="muted">${esc(l.country || "")}</div></td>
+                <td class="nowrap">${esc(l.reference || "—")}</td>
+                <td>${isStaff ? `<select data-letter="${l.id}">
+                    ${data.statuses.map((s) => `<option value="${s.code}">${esc(s.label)}</option>`)
+                      .join("")}</select>` : esc(l.status_label)}</td>
+                <td class="muted nowrap">${esc((l.requested_at || "").slice(0, 10))}</td>
+                <td>${isStaff ? `<input data-letter-to="${l.id}" type="text"
+                    value="${esc(l.addressed_to || "")}" placeholder="Royal Thai Embassy, …" />`
+                  : esc(l.addressed_to || "")}</td>
+                <td class="nowrap">
+                  ${isStaff ? `<button class="small primary" data-letter-save="${l.id}">Save</button> `
+                    : ""}
+                  ${l.status === "requested" || l.status === "declined" ? ""
+                    : `<a class="btn small" href="/api/visa-letters/${l.id}.pdf" target="_blank"
+                        rel="noopener">The letter</a>`}</td></tr>`).join("")}
+            </tbody></table>`;
+
+        if (isStaff) {
+          data.letters.forEach((l) => {
+            const sel = document.querySelector(`[data-letter="${l.id}"]`);
+            if (sel) sel.value = l.status;
+          });
+          $("vs-letters").querySelectorAll("[data-letter-save]").forEach((b) =>
+            b.addEventListener("click", () => guard("vs-error", async () => {
+              const id = b.dataset.letterSave;
+              await api(`/api/visa-letters/${id}`, { method: "PATCH", body: JSON.stringify({
+                status: document.querySelector(`[data-letter="${id}"]`).value,
+                addressed_to: document.querySelector(`[data-letter-to="${id}"]`).value })});
+              await loadVisas();
+            })));
+        }
+        show("vs-rules-card", true);
+        await loadVisaRules();
+      } catch (e) { showError("vs-error", e.message); }
+    }
+
+    async function loadVisaRules() {
+      const data = await api("/api/visa-rules");
+      visaRules = data;
+      if ($("vs-route").options.length === 0) {
+        data.routes.forEach((r) => $("vs-route").add(new Option(r.label, r.code)));
+        $("vs-route").value = "exemption";
+      }
+      $("vs-rules-note").textContent = `${data.rules.length} nationality(ies) on file`;
+      $("vs-rules").innerHTML = `<details style="margin-top:10px;">
+        <summary class="muted" style="cursor:pointer;">The ${data.rules.length} nationalities on
+          file, and when each was last checked</summary>
+        <table class="data" style="margin-top:8px;"><thead><tr><th>Nationality</th>
+        <th style="width:180px;">Route</th><th style="width:100px;">Days</th>
+        <th style="width:120px;">Checked</th><th>Where from</th>
+        ${isStaff ? `<th style="width:90px;"></th>` : ""}</tr></thead><tbody>
+        ${data.rules.map((r) => `<tr><td>${esc(r.country)}</td>
+          <td>${esc(r.route_label)}</td>
+          <td class="muted">${r.max_days || "—"}</td>
+          <td class="muted nowrap">${esc(r.checked_on || "never")}</td>
+          <td class="muted">${esc(r.note || r.source || "")}</td>
+          ${isStaff ? `<td><button class="small danger" data-rule-del="${r.id}">Remove</button></td>`
+            : ""}</tr>`).join("")}</tbody></table></details>`;
+      if (isStaff) {
+        $("vs-rules").querySelectorAll("[data-rule-del]").forEach((b) =>
+          b.addEventListener("click", () => guard("vs-error", async () => {
+            await api(`/api/visa-rules/${b.dataset.ruleDel}`, { method: "DELETE" });
+            await loadVisas();
+          })));
+      }
+    }
+
     /* ---------- open water ---------- */
     async function loadOpenWater() {
       try {
@@ -26844,10 +27902,11 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "tournament", "openwater", "transport", "startlists", "withdrawals",
-         "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+         "timetable", "tournament", "openwater", "transport", "visas", "startlists",
+         "withdrawals", "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "transport") await loadTransport();
+        if (btn.dataset.pane === "visas") await loadVisas();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
@@ -26976,6 +28035,19 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             destination: $("tp-destination").value || null }) });
       await loadTransport();
       showError("tp-error", `${made.created} run(s) planned.`);
+    }));
+
+    $("vs-only-problems").addEventListener("change", () => loadVisas());
+
+    $("vs-rule-btn").addEventListener("click", () => guard("vs-error", async () => {
+      const days = $("vs-days").value.trim();
+      await api("/api/visa-rules", { method: "POST", body: JSON.stringify({
+        country: $("vs-country").value.trim(), route: $("vs-route").value,
+        max_days: days === "" ? null : Number(days),
+        checked_on: $("vs-checked").value || null,
+        source: $("vs-source").value.trim() || null })});
+      $("vs-country").value = ""; $("vs-days").value = ""; $("vs-source").value = "";
+      await loadVisas();
     }));
 
     $("duty-panel-btn").addEventListener("click", () => guard("duty-error", async () => {
@@ -34653,6 +35725,196 @@ def run_selftest():
         status, after = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
         check("and a run can be taken off the plan again",
               all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
+
+        # --- visas and the invitation letter ----------------------------------------------
+        # "Visa-free exempt nationals are able to access Thailand by simply
+        # presenting a passport with at least 6 months of validity beyond their
+        # period of stay. ... the federations may request the Organizing
+        # Committee for an invitation letter to participating federations,
+        # including the names of their delegates."
+        check("six months back from the end of a month lands on the last day of the short one",
+              months_before(date(2026, 8, 31), 6) == date(2026, 2, 28)
+              and months_before(date(2028, 8, 29), 6) == date(2028, 2, 29)
+              and months_before(date(2026, 3, 15), 6) == date(2025, 9, 15),
+              [months_before(date(2026, 8, 31), 6), months_before(date(2028, 8, 29), 6)])
+        # A meet in the seeded list, so the routes are the ones the OC keeps.
+        status, rule_list = call("GET", "/api/visa-rules", staff_token)
+        seeded = {r["country"]: r for r in rule_list["rules"]}
+        check("the route table arrives seeded, dated, and with its source named",
+              status == 200 and seeded["Japan"]["route"] == "exemption"
+              and seeded["Japan"]["max_days"] == 60 and seeded["Japan"]["checked_on"]
+              and "Ministry of Foreign Affairs" in (seeded["Japan"]["source"] or ""),
+              seeded.get("Japan"))
+        check("and a nationality nobody has filled in is simply not in it",
+              "Ruritania" not in seeded, len(seeded))
+
+        # One traveller per problem, so each check fails for one reason only.
+        visa_people = {}
+        for label, fields in {
+                "clear": {"passport_no": "AA100001", "passport_country": "Japan",
+                          "passport_expiry": "2031-01-01"},
+                "expiring": {"passport_no": "BB200002", "passport_country": "Japan",
+                             "passport_expiry": "2027-06-01"},
+                "expired": {"passport_no": "CC300003", "passport_country": "Japan",
+                            "passport_expiry": "2024-01-01"},
+                "nameless": {"passport_no": "", "passport_country": "Japan",
+                             "passport_expiry": "2031-01-01"},
+                "unknown": {"passport_no": "DD400004", "passport_country": "Ruritania",
+                            "passport_expiry": "2031-01-01"},
+                "applying": {"passport_no": "EE500005", "passport_country": "Bhutan",
+                             "passport_expiry": "2031-01-01"}}.items():
+            status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                 {"designation_code": "AT", "full_name": f"Visa {label}"})
+            who = [p for p in added["roster"] if p["full_name"] == f"Visa {label}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 fields)
+            visa_people[label] = who["id"]
+
+        status, roll = call("GET", f"/api/competitions/{comp_id}/visas", staff_token)
+        by_name = {p["full_name"]: p for p in roll["people"]}
+        check("a passport six months clear of the end of the stay is clear",
+              status == 200 and by_name["Visa clear"]["level"] == "ok"
+              and by_name["Visa clear"]["route"] == "exemption"
+              and by_name["Visa clear"]["needs_visa"] is False,
+              by_name["Visa clear"])
+        check("one that expires inside those six months blocks the traveller",
+              by_name["Visa expiring"]["level"] == "blocker"
+              and "less than 6 months" in by_name["Visa expiring"]["passport_note"],
+              by_name["Visa expiring"]["passport_note"])
+        check("an expired passport says so rather than doing the six-month sum",
+              by_name["Visa expired"]["level"] == "blocker"
+              and "expired on" in by_name["Visa expired"]["passport_note"],
+              by_name["Visa expired"]["passport_note"])
+        check("no passport number is a blocker too — there is nothing to apply with",
+              by_name["Visa nameless"]["level"] == "blocker"
+              and "passport number" in by_name["Visa nameless"]["passport_note"],
+              by_name["Visa nameless"]["passport_note"])
+        check("an unlisted nationality is sent to the embassy, not guessed at",
+              by_name["Visa unknown"]["route"] is None
+              and "ask the embassy" in by_name["Visa unknown"]["route_label"]
+              and any("No visa route recorded" in a for a in by_name["Visa unknown"]["actions"]),
+              by_name["Visa unknown"])
+        check("visa on arrival is a walk-up route, so nobody is told to apply first",
+              by_name["Visa applying"]["route"] == "on_arrival"
+              and by_name["Visa applying"]["needs_visa"] is False,
+              by_name["Visa applying"])
+
+        # A stay longer than the route allows is a blocker even with a perfect
+        # passport: fifteen days on arrival does not cover a three-week camp.
+        long_stay = {"passport_no": "FF600006", "passport_country": "Bhutan",
+                     "passport_expiry": "2031-01-01",
+                     "arrival_at": "2026-06-01T08:00", "departure_at": "2026-07-07T19:00"}
+        status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AT", "full_name": "Visa camper"})
+        camper = [p for p in added["roster"] if p["full_name"] == "Visa camper"][0]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{camper['id']}", staff_token,
+             long_stay)
+        status, roll = call("GET", f"/api/competitions/{comp_id}/visas", staff_token)
+        camper_row = [p for p in roll["people"] if p["full_name"] == "Visa camper"][0]
+        check("a stay longer than the route allows needs a longer visa",
+              camper_row["level"] == "blocker" and camper_row["days_in_country"] == 37
+              and any("longer visa" in a for a in camper_row["actions"]),
+              camper_row)
+        check("and the stay counts both end days, the way immigration stamps them",
+              camper_row["stay_from"] == "2026-06-01" and camper_row["stay_to"] == "2026-07-07",
+              [camper_row["stay_from"], camper_row["stay_to"]])
+
+        # Somebody who flies home mid-meet is measured against their own flight.
+        # Merging their dates with the meet's instead of replacing them asks
+        # their passport to outlast a closing ceremony they will not be at: the
+        # meet ends 15 March 2027, they leave on the 12th, and a passport good
+        # until 14 September 2027 is six months clear of the 12th but not of the
+        # 15th. It is a perfectly good passport, and it used to read as blocked.
+        status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AT", "full_name": "Visa early flight"})
+        early = [p for p in added["roster"] if p["full_name"] == "Visa early flight"][0]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{early['id']}", staff_token,
+             {"passport_no": "GG700007", "passport_country": "Japan",
+              "passport_expiry": "2027-09-14", "arrival_at": "2027-03-10T06:00",
+              "departure_at": "2027-03-12T20:00"})
+        status, roll = call("GET", f"/api/competitions/{comp_id}/visas", staff_token)
+        early_row = [p for p in roll["people"] if p["full_name"] == "Visa early flight"][0]
+        check("a traveller flying home mid-meet is measured against their own flight",
+              early_row["stay_to"] == "2027-03-12" and early_row["level"] == "ok",
+              [early_row["stay_to"], early_row["level"], early_row["passport_note"]])
+        check("and somebody with no flights on file falls back to the meet's own dates",
+              by_name["Visa clear"]["stay_from"] == "2027-03-10"
+              and by_name["Visa clear"]["stay_to"] == "2027-03-15",
+              [by_name["Visa clear"]["stay_from"], by_name["Visa clear"]["stay_to"]])
+
+        # The committee corrects a route; the correction sticks and is dated.
+        status, made = call("POST", "/api/visa-rules", staff_token,
+                            {"country": "Ruritania", "route": "visa_required",
+                             "checked_on": "2026-05-02", "source": "Embassy, by telephone"})
+        check("staff record a route, and it is stamped with the day it was checked",
+              status == 201 and made["route"] == "visa_required"
+              and made["checked_on"] == "2026-05-02", made)
+        status, bad = call("POST", "/api/visa-rules", staff_token,
+                           {"country": "Ruritania", "route": "maybe"})
+        check("and a route has to be one of the five", status == 400, [status, bad])
+        status, roll = call("GET", f"/api/competitions/{comp_id}/visas", staff_token)
+        ruritanian = [p for p in roll["people"] if p["passport_country"] == "Ruritania"][0]
+        check("recording it moves everybody on that passport onto the new route",
+              ruritanian["route"] == "visa_required"
+              and any("Royal Thai Embassy" in a for a in ruritanian["actions"]),
+              ruritanian["actions"])
+        check("and somebody who still has to queue at a consulate is never 'clear'",
+              ruritanian["level"] == "warning"
+              and any(a.startswith("Apply by") or a.startswith("Should have applied by")
+                      for a in ruritanian["actions"]),
+              [ruritanian["level"], ruritanian["actions"]])
+        status, team_visas = call("GET", f"/api/competitions/{comp_id}/visas", biz_admin_token)
+        check("a team manager sees their own squad's passports and no other team's",
+              status == 200 and team_visas["people"]
+              and {p["team"] for p in team_visas["people"]} == {team_visas["people"][0]["team"]},
+              sorted({p["team"] for p in team_visas["people"]}))
+
+        # The letter: requested by the federation, issued by the committee.
+        status, letter = call("POST", f"/api/competitions/{comp_id}/visa-letters", biz_admin_token,
+                              {"addressed_to": "Royal Thai Embassy, Tokyo"})
+        check("a federation asks for its invitation letter",
+              status == 201 and letter["status"] == "requested" and not letter["reference"],
+              letter)
+        status, again_letter = call("POST", f"/api/competitions/{comp_id}/visa-letters",
+                                    biz_admin_token, {})
+        check("asking twice is a chase, not a second letter",
+              again_letter["id"] == letter["id"], [letter["id"], again_letter["id"]])
+        response = client.get(f"/api/visa-letters/{letter['id']}.pdf",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        check("and a letter still only requested does not print",
+              response.status_code >= 400, response.status_code)
+        status, issued = call("PATCH", f"/api/visa-letters/{letter['id']}", staff_token,
+                              {"status": "issued"})
+        check("issuing it mints a reference an embassy can quote back",
+              status == 200 and issued["status"] == "issued" and issued["reference"]
+              and issued["reference"].count("/") == 2 and issued["issued_at"],
+              issued["reference"])
+        first_reference = issued["reference"]
+        status, sent = call("PATCH", f"/api/visa-letters/{letter['id']}", staff_token,
+                            {"status": "sent"})
+        check("and the reference does not move when the letter moves on",
+              sent["reference"] == first_reference, [first_reference, sent["reference"]])
+        response = client.get(f"/api/visa-letters/{letter['id']}.pdf",
+                              headers={"Authorization": f"Bearer {biz_admin_token}"})
+        letter_pdf = response.get_data()
+        check("the letter prints as a PDF the federation can take to the embassy",
+              response.status_code == 200 and letter_pdf[:4] == b"%PDF"
+              and len(letter_pdf) > 1200, [response.status_code, len(letter_pdf)])
+        letter_words = pdf_text(letter_pdf)
+        check("with the delegates named on it and their passport numbers beside them",
+              "AA100001" in letter_words and "Visa clear" in letter_words
+              and "LETTER OF INVITATION" in letter_words, letter_words[:160])
+        status, staff_only = call("PATCH", f"/api/visa-letters/{letter['id']}", biz_admin_token,
+                                  {"status": "issued"})
+        check("a federation cannot issue its own invitation letter", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/visas?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        visa_csv = response.get_data(as_text=True)
+        check("the visa sheet prints, blocked travellers first",
+              response.status_code == 200 and "BLOCKED" in visa_csv
+              and visa_csv.index("BLOCKED") < (visa_csv.index("Clear") if "Clear" in visa_csv
+                                               else len(visa_csv)),
+              visa_csv[:200])
 
         # --- the duty roster --------------------------------------------------------------
         # "Referee, Referee, Referee, Starter, Starter, Chief Finish Judge,

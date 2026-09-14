@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **35,392**. The dependency list
+The file started at **1,230 lines** and is now **36,654**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,57 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Get everybody into the country — 1,034 checks
+The 12th Asian Age Group regulation names a document the portal did not have:
+*"the federations may request the Organizing Committee for an invitation letter
+to participating federations, including the names of their delegates, to assist
+in the visa application process."* Building it turned out to be two jobs that
+have to be kept apart, because one of them the portal can be certain about and
+the other it cannot.
+
+The certain half is arithmetic on data already on file. A passport must be six
+months clear of the end of the stay — the regulation's own figure, and the one
+the airline enforces at check-in rather than the embassy six weeks later — so
+one that expires inside it is a blocker whatever route the traveller is on.
+Six months means calendar months, counted the way a consular officer counts
+them: six months before 31 August is 28 February, and 29 February in a leap
+year. A stay longer than the route allows is a blocker too, because fifteen
+days on arrival does not cover a three-week camp. No nationality and no
+passport number are blockers as well: there is nothing to apply with. And
+somebody who still has to queue at a consulate is never reported as clear — the
+portal cannot know the application has been made, and calling that nothing
+outstanding is exactly how a delegate gets missed.
+
+The uncertain half is which nationalities are exempt and for how long. That is
+the Ministry of Foreign Affairs' business, it moved twice in 2024 alone, and a
+portal that hard-codes it is quietly wrong the first time it changes again. So
+the route table is the organising committee's own data: every line carries the
+date it was last checked and where that came from, and staff edit it from the
+page. It arrives seeded from the regulation's own figures for the federations
+whose route is not in doubt, and countries are left *out* rather than guessed
+at — a nationality nobody has filled in reads as "not on file, ask the
+embassy", which sends a team manager to the one office that can answer. A wrong
+row would send them to an airport.
+
+The letter itself is requested by the federation and issued by the committee,
+which mints a reference an embassy can quote back — SEAAG/MAS/001 — that never
+moves afterwards, because a reference that changes is worse than none. It
+prints as an A4 letter over the committee's signature with the delegates listed
+overleaf: name as in the passport, date of birth, nationality, passport number
+and expiry, in the order a visa form asks for them, set from the spelling
+already on file rather than retyped. A letter spelling a name differently from
+the passport is a letter that gets the application refused. One still sitting
+as a request has no reference and will not print.
+
+One bug worth naming, caught by a test that then stayed. The stay window was
+being *widened* to cover both the traveller's flights and the meet's dates,
+which looks like the safe reading and is not: a swimmer who flies home on the
+Tuesday of a fortnight's meet is in the country until Tuesday, and stretching
+their stay to a closing ceremony they will not attend asks their passport to be
+valid six months past a date that has nothing to do with them — failing a
+passport that is perfectly good. Their own flight wins outright; the meet's
+dates are the fallback, not a floor and a ceiling.
 
 ### Meet the flights — 1,007 checks
 Flights have been on file since the boarding-pass reader was built, but meeting
