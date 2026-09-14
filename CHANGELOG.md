@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **37,229**. The dependency list
+The file started at **1,230 lines** and is now **37,278**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,31 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Re-test the lot at championship scale — 1,056 checks
+Eight increments have gone in since the system was last measured against a real
+championship, so it was run again: 30 federations, 750 people, 1,064 entries,
+118 events, everybody given flights, passports, nationalities and the dietary
+text a team manager actually types.
+
+Nothing has gone quadratic. Grouping 750 flights into 43 vehicle runs takes
+28 ms and reading the whole plan back 16 ms; checking 750 passports against the
+visa routes takes 22 ms; the caterer's headcount across 750 eaters, twelve days
+and three services a day takes 38 ms; a federation's invitation letter, every
+delegate listed, takes 4 ms. Every one of the seventeen reports, in all three
+formats, lands between 3 and 54 ms.
+
+The run did turn up one thing, and it was a quiet one. Excel has always carried
+every sheet of a report on its own tab, and CSV and PDF took the first and
+dropped the rest. On most reports that costs a summary. On the caterer's sheet
+it costs **the allergy list** — somebody downloads the meal plan as CSV and the
+nut allergies are simply not in the file, with nothing to say they were left
+out. So the other sheets follow the first now: in CSV after a blank line and
+the sheet's name, in the PDF on a page of its own with its own column widths.
+The sizes say it plainly — the meal plan's CSV went from 2.7 KB to 38.1 KB, the
+athletes report from 90 KB to 182 KB, the timetable from a hundred bytes to
+4.2 KB. A format that loses data without saying so is worse than one that
+refuses to produce it.
 
 ### Feed everybody — 1,054 checks
 The accommodation rate has always said *"inclusive of 3 Meals package/day"*,

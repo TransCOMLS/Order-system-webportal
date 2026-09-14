@@ -1177,6 +1177,13 @@ books.
   here from the standard library instead — `.xlsx` is a zip of XML, and a PDF
   table in a built-in font needs no font embedding — because the dependency
   list being Flask and PyJWT is why this drops onto a server and runs.
+
+  **Every sheet of a report reaches every format.** Excel always put each on its
+  own tab; CSV and PDF used to take the first and quietly drop the rest, which
+  is a summary lost on most reports and *the allergy list* lost on the caterer's
+  sheet. The other sheets follow the first now — in CSV after a blank line and
+  the sheet's name, in the PDF on a page of its own. A format that loses data
+  without saying so is worse than one that refuses to produce it.
 - **Exports for the back office.** Rooming lists and movements per order,
   competition entries and results, and every payment with the rate it went
   through at and the receipt it was issued under, all as CSV.
@@ -1302,7 +1309,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,054 checks: signup for both account types (and that signup
+database and runs 1,056 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1364,7 +1371,12 @@ entries, 118 events, the whole meet seeded into 96 start lists and then raced:
 | Changing the podium rule, which redoes every medal in the meet | 16 ms |
 | 60 dive sheets (360 dives) read back | 7 ms |
 | Scoring one dive — strike, multiply, re-place the event | 5 ms |
-| Any of the eleven reports, in any of the three formats | 2–34 ms |
+| Any of the seventeen reports, in any of the three formats | 3–54 ms |
+| 750 flights grouped into 43 vehicle runs | 28 ms |
+| The whole transport plan read back (43 runs, 750 flights) | 16 ms |
+| 750 passports checked against the visa routes | 22 ms |
+| The caterer's headcount — 750 eaters, 12 days, three services | 38 ms |
+| One federation's invitation letter, delegates and all | 4 ms |
 | A 750-page PDF of certificates | 29 ms |
 
 Pages are built once at import, so each is gzipped once and given an ETag: the

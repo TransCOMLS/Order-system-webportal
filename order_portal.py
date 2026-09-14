@@ -2810,64 +2810,81 @@ def _pdf_text(value):
     return _pdf_latin1(value)
 
 
-def pdf_table_bytes(title, subtitle, headers, rows, landscape=True, footer=None):
-    """A paginated table. Not a layout engine — a report."""
+def pdf_table_bytes(title, subtitle, headers, rows, landscape=True, footer=None, more=()):
+    """A paginated table, or several. Not a layout engine — a report.
+
+    `more` is [(name, headers, rows), …]: each starts on a fresh page under its
+    own name, with its own column widths, because the second table of a report
+    rarely has the shape of the first.
+    """
     width, height = (842, 595) if landscape else (595, 842)
     margin, line_height = 36, 14
     usable = width - 2 * margin
-    columns = len(headers)
-    weights = []
-    for index in range(columns):
-        longest = max([len(_pdf_text(headers[index]))]
-                      + [len(_pdf_text(row[index] if index < len(row) else "")) for row in rows] or [1])
-        weights.append(max(6, min(longest, 42)))
-    total = sum(weights) or 1
-    widths = [usable * w / total for w in weights]
 
     def fit(text, allowed):
         text = _pdf_text(text)
         limit = max(1, int(allowed / (9 * _HELV_WIDTH)))
         return text if len(text) <= limit else text[:limit - 1] + "…"
 
-    pages, stream, y = [], [], 0
+    pages = []
 
-    def start_page():
-        nonlocal stream, y
-        stream = []
-        y = height - margin
-        stream.append(f"BT /F2 14 Tf {margin} {y} Td ({_pdf_escape(_pdf_text(title))}) Tj ET")
-        y -= 18
-        if subtitle:
-            stream.append(f"BT /F1 9 Tf {margin} {y} Td ({_pdf_escape(_pdf_text(subtitle))}) Tj ET")
-            y -= 16
-        header_row()
-
-    def header_row():
-        nonlocal y
-        x = margin
-        for index, head in enumerate(headers):
-            stream.append(f"BT /F2 9 Tf {x} {y} Td ({_pdf_escape(fit(head, widths[index]))}) Tj ET")
-            x += widths[index]
-        y -= 4
-        stream.append(f"{margin} {y} m {width - margin} {y} l S")
-        y -= line_height
-
-    start_page()
-    for row in rows:
-        if y < margin + line_height * 2:
-            pages.append(stream)
-            start_page()
-        x = margin
+    def render(table_title, table_headers, table_rows, table_subtitle, table_footer):
+        columns = len(table_headers)
+        weights = []
         for index in range(columns):
-            value = row[index] if index < len(row) else ""
-            value = "" if value is None else value
-            stream.append(f"BT /F1 9 Tf {x} {y} Td ({_pdf_escape(fit(value, widths[index]))}) Tj ET")
-            x += widths[index]
-        y -= line_height
-    if footer:
-        y = margin - 12
-        stream.append(f"BT /F1 8 Tf {margin} {max(y, 12)} Td ({_pdf_escape(_pdf_text(footer))}) Tj ET")
-    pages.append(stream)
+            longest = max([len(_pdf_text(table_headers[index]))]
+                          + [len(_pdf_text(row[index] if index < len(row) else ""))
+                             for row in table_rows] or [1])
+            weights.append(max(6, min(longest, 42)))
+        total = sum(weights) or 1
+        widths = [usable * w / total for w in weights]
+        stream, y = [], 0
+
+        def header_row():
+            nonlocal y
+            x = margin
+            for index, head in enumerate(table_headers):
+                stream.append(f"BT /F2 9 Tf {x} {y} Td "
+                              f"({_pdf_escape(fit(head, widths[index]))}) Tj ET")
+                x += widths[index]
+            y -= 4
+            stream.append(f"{margin} {y} m {width - margin} {y} l S")
+            y -= line_height
+
+        def start_page():
+            nonlocal stream, y
+            stream = []
+            y = height - margin
+            stream.append(f"BT /F2 14 Tf {margin} {y} Td "
+                          f"({_pdf_escape(_pdf_text(table_title))}) Tj ET")
+            y -= 18
+            if table_subtitle:
+                stream.append(f"BT /F1 9 Tf {margin} {y} Td "
+                              f"({_pdf_escape(_pdf_text(table_subtitle))}) Tj ET")
+                y -= 16
+            header_row()
+
+        start_page()
+        for row in table_rows:
+            if y < margin + line_height * 2:
+                pages.append(stream)
+                start_page()
+            x = margin
+            for index in range(columns):
+                value = row[index] if index < len(row) else ""
+                value = "" if value is None else value
+                stream.append(f"BT /F1 9 Tf {x} {y} Td "
+                              f"({_pdf_escape(fit(value, widths[index]))}) Tj ET")
+                x += widths[index]
+            y -= line_height
+        if table_footer:
+            stream.append(f"BT /F1 8 Tf {margin} {max(margin - 12, 12)} Td "
+                          f"({_pdf_escape(_pdf_text(table_footer))}) Tj ET")
+        pages.append(stream)
+
+    render(title, headers, rows, subtitle, footer)
+    for name, extra_headers, extra_rows in more or ():
+        render(f"{title} — {name}", extra_headers, extra_rows, subtitle, footer)
 
     objects, page_ids = [], []
     font_regular, font_bold = 3, 4
@@ -2905,17 +2922,27 @@ def pdf_table_bytes(title, subtitle, headers, rows, landscape=True, footer=None)
 
 
 def report_response(fmt, filename, title, subtitle, headers, rows, sheets=None, footer=None):
-    """One table, in whichever of the three formats was asked for."""
+    """Every sheet of a report, in whichever of the three formats was asked for.
+
+    Excel has always carried all of them, one tab each. CSV and PDF used to take
+    the first and quietly drop the rest, which is fine for a report whose second
+    sheet is a summary and dangerous for one whose second sheet is the allergy
+    list — somebody downloads the caterer's sheet as CSV and the nut allergies
+    are simply not in the file. So the other sheets follow the first now: in CSV
+    after a blank line and the sheet's name, in the PDF on a page of its own.
+    """
     fmt = (fmt or "csv").lower()
     if fmt == "csv":
-        return csv_response(rows, headers, f"{filename}.csv")
+        return csv_response(rows, headers, f"{filename}.csv",
+                            more=[(s[0], s[1], s[2]) for s in (sheets or [])[1:]])
     if fmt in ("xlsx", "excel"):
         payload = xlsx_bytes(sheets or [(title[:31], headers, rows)])
         return Response(payload,
                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'})
     if fmt == "pdf":
-        payload = pdf_table_bytes(title, subtitle, headers, rows, footer=footer)
+        payload = pdf_table_bytes(title, subtitle, headers, rows, footer=footer,
+                                  more=[(s[0], s[1], s[2]) for s in (sheets or [])[1:]])
         return Response(payload, mimetype="application/pdf",
                         headers={"Content-Disposition": f'attachment; filename="{filename}.pdf"'})
     raise ApiError("Format must be csv, xlsx or pdf")
@@ -5283,12 +5310,21 @@ def unassign_participant(participant_id, item_id):
                     "items": load_participants(conn, person["order_id"])})
 
 
-def csv_response(rows, headers, filename):
+def csv_response(rows, headers, filename, more=()):
+    """One table, or several.
+
+    A spreadsheet opens several tables in one CSV perfectly well as long as each
+    is separated and named; the alternative was dropping them, which loses data
+    without saying so.
+    """
     def escape(value):
         text = "" if value is None else str(value)
         return '"' + text.replace('"', '""') + '"' if any(c in text for c in ',"\n') else text
     lines = [",".join(escape(h) for h in headers)]
     lines += [",".join(escape(cell) for cell in row) for row in rows]
+    for name, extra_headers, extra_rows in more or ():
+        lines += ["", escape(name), ",".join(escape(h) for h in extra_headers)]
+        lines += [",".join(escape(cell) for cell in row) for row in extra_rows]
     return Response("\r\n".join(lines) + "\r\n", mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
@@ -36294,6 +36330,19 @@ def run_selftest():
               all(p["full_name"] != "Eater no flights" for p in after_typo["special"])
               and all(u["dietary"] not in ("", "none", "N/A") for u in after_typo["unread"]),
               [p["full_name"] for p in after_typo["special"] if not p["read"]])
+        # Excel has always carried every sheet. CSV and PDF used to take the
+        # first and drop the rest, which is a summary lost on most reports and
+        # an allergy list lost on this one.
+        for shape in ("csv", "pdf"):
+            response = client.get(
+                f"/api/competitions/{comp_id}/reports/meals?format={shape}",
+                headers={"Authorization": f"Bearer {staff_token}"})
+            body = (response.get_data(as_text=True) if shape == "csv"
+                    else pdf_text(response.get_data()))
+            check(f"every sheet of a report reaches its {shape}, not just the first",
+                  response.status_code == 200 and "Special meals" in body
+                  and "Eater fussy" in body and "no durian please" in body,
+                  body[-300:])
         response = client.get(f"/api/competitions/{comp_id}/reports/meals?format=csv",
                               headers={"Authorization": f"Bearer {staff_token}"})
         meals_csv = response.get_data(as_text=True)
