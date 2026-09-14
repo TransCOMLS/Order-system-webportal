@@ -19,13 +19,41 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (983 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,110 checks)
+python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
 Environment overrides: `PORTAL_SECRET_KEY` (set this in production — the
 built-in dev key is printed as a warning on start), `PORTAL_DB`,
 `PORTAL_TOKEN_TTL`, and the exchange-rate settings below.
+
+### Something to look at
+
+Starting fresh seeds accounts, orders and the price list — and no competition,
+so the half of this portal that runs a championship opens empty. `--demo-meet`
+fills that in with one meet, end to end:
+
+```bash
+python3 order_portal.py --reset --demo-meet
+# Demo meet seeded as competition 1: 4 teams, 62 events, 4 vehicle runs,
+# 24 passports checked, 424 meal covers, 12 entries against a standard,
+# 12 training slots, 30 officials on duty
+```
+
+Then open `/competition.html?id=1` as `admin@portal.local`. The awkward cases
+are deliberately in it rather than a tidy sample where everything is fine — a
+passport that expires too soon to travel, a swimmer on a nationality nobody has
+filled in a visa route for, a dietary line the portal cannot read and names
+instead, a flight landing at 22:40 that misses dinner, a short-course entry
+time that cannot settle a long-course standard either way.
+
+It is seeded through the portal's own API rather than by writing rows, which is
+slower and worth it: the demo goes through every validation a team manager's
+typing would, so a rule that has quietly broken shows up here rather than in
+front of a customer. Nothing forces its way past a gate either — the regulation
+is uploaded before any federation is invited, because that is the gate this
+portal puts in front of inviting anybody.
 
 ### Demo accounts
 
@@ -1414,7 +1442,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,109 checks: signup for both account types (and that signup
+database and runs 1,110 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

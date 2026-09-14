@@ -46,6 +46,7 @@ import csv
 import gzip
 import hashlib
 import hmac
+import base64
 import io
 import json
 import math
@@ -11310,6 +11311,8 @@ def visa_status(person, competition, rules, today=None):
     if route is None:
         if country:
             actions.append(f"No visa route recorded for {country}")
+            if level == "ok":
+                level = "warning"
     elif days and days_in is not None and days_in > days:
         actions.append(f"In the country {days_in} days, but {route_label.lower()} allows "
                        f"{days} — a longer visa is needed")
@@ -38241,6 +38244,9 @@ def run_selftest():
               and "ask the embassy" in by_name["Visa unknown"]["route_label"]
               and any("No visa route recorded" in a for a in by_name["Visa unknown"]["actions"]),
               by_name["Visa unknown"])
+        check("a nationality with no route on file is a telephone call, not 'clear'",
+              by_name["Visa unknown"]["level"] == "warning",
+              [by_name["Visa unknown"]["level"], by_name["Visa unknown"]["actions"]])
         check("visa on arrival is a walk-up route, so nobody is told to apply first",
               by_name["Visa applying"]["route"] == "on_arrival"
               and by_name["Visa applying"]["needs_visa"] is False,
@@ -39047,6 +39053,7 @@ USAGE = """Order Portal — TransCOM Language Service
   python3 order_portal.py                 serve on http://127.0.0.1:5000
   python3 order_portal.py --reset         wipe and reseed the demo data first
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
+  python3 order_portal.py --demo-meet     seed a worked championship to click through
   python3 order_portal.py --port 8080     serve on another port
   python3 order_portal.py --host 0.0.0.0  listen on every interface
   python3 order_portal.py --no-debug      no reloader or debugger
@@ -39058,11 +39065,286 @@ PORTAL_FX_PROVIDER, PORTAL_SMTP_HOST and the rest are listed in README.md.
 """
 
 
+# --------------------------------------------------------------------------
+# A worked championship, for somebody who wants to look at this
+#
+# Starting the portal fresh seeds orders, accounts and the price list, and no
+# competition at all — so every competition page opens empty and the half of
+# this system that runs a championship is invisible to anyone evaluating it.
+# `--demo-meet` fills that in: one meet, end to end, with the awkward cases
+# already in it rather than a tidy sample where everything is fine.
+#
+# It drives the portal's own API through Flask's test client rather than
+# writing rows. Seeding through the front door is slower and worth it: the
+# demo goes through every validation a team manager's typing would, so a
+# rule that has quietly broken shows up here rather than in front of a
+# customer.
+# --------------------------------------------------------------------------
+
+DEMO_MEET_NAME = "Thailand Age Group Swimming Championships 2027"
+
+
+def seed_demo_meet(quiet=False):
+    """Build one championship somebody can click through, and say what is in it."""
+    client = app.test_client()
+    say = (lambda *a: None) if quiet else print
+
+    def call(method, path, token=None, payload=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        response = client.open(path, method=method, headers=headers,
+                               data=json.dumps(payload) if payload is not None else None)
+        try:
+            return response.status_code, response.get_json() or {}
+        except (TypeError, ValueError):
+            return response.status_code, {}
+
+    def login(email, password):
+        _status, data = call("POST", "/api/auth/login", None,
+                             {"email": email, "password": password})
+        return data.get("token")
+
+    admin = login("admin@portal.local", "admin123")
+    if not admin:
+        say("! No admin account — run once without --demo-meet first, or with --reset.")
+        return None
+    _status, existing = call("GET", "/api/competitions", admin)
+    for row in existing.get("items", []):
+        if row["name"] == DEMO_MEET_NAME:
+            say(f"Demo meet already on file (competition {row['id']}). "
+                f"Use --reset to build it again.")
+            return row["id"]
+
+    # The meet itself, dated so that entries are open and the racing is ahead.
+    opens = date.today() + timedelta(days=60)
+    closes = opens + timedelta(days=4)
+    _status, comp = call("POST", "/api/competitions", admin, {
+        "name": DEMO_MEET_NAME, "short_name": "TAG2027",
+        "sanctioning_body": "World Aquatics", "organiser": "Thailand Aquatics",
+        "venue": "Thammasat Aquatic Centre", "city": "Pathum Thani", "country": "Thailand",
+        "start_date": opens.isoformat(), "end_date": closes.isoformat(),
+        "entry_deadline": (opens - timedelta(days=30)).isoformat(),
+        "currency": "USD", "course": "LCM"})
+    cid = comp.get("id")
+    if not cid:
+        say(f"! Could not create the meet: {comp}")
+        return None
+    call("POST", f"/api/competitions/{cid}/programme", admin,
+         {"disciplines": ["swimming", "diving", "open_water"], "entry_fee": 30})
+    call("PATCH", f"/api/competitions/{cid}", admin, {
+        "withdrawal_fee": 15, "no_show_fee": 30, "withdrawal_notice_hours": 1,
+        "protest_fee": 100, "protest_window_minutes": 30, "minus_one_rule": 1,
+        "doping_authority": "Doping Control Agency of Thailand (DCAT)",
+        "doping_tests_planned": 24, "visa_host_country": "Thailand",
+        "letter_signatory": "Chotivit Tumsujit",
+        "letter_signatory_title": "Secretary General, Thailand Aquatics",
+        "status": "open"})
+    for code, category, desc, price, unit, capacity in (
+            ("ACC-TWIN", "accommodation", "Twin room, full board", 130, "per_person_day", 2),
+            ("TRF-APT", "transport", "Airport transfer", 25, "per_person", None),
+            ("FCI-02B", "facility", "Training pool, Thammasat", 20, "per_person_day", None)):
+        call("POST", f"/api/competitions/{cid}/rates", admin,
+             {"code": code, "category": category, "description": desc, "unit_price": price,
+              "pricing_unit": unit, "unit_capacity": capacity})
+
+    # Nothing goes out to a federation until the regulation is on file — that
+    # is the gate this portal puts in front of inviting anybody, and a demo
+    # that forced its way past would be demonstrating the wrong thing. A
+    # one-pixel PNG stands in for the document.
+    stub = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    client.post(f"/api/competitions/{cid}/regulation",
+                headers={"Authorization": f"Bearer {admin}"},
+                data={"file": (io.BytesIO(stub), "regulation.png")},
+                content_type="multipart/form-data")
+    _status, ready = call("GET", f"/api/competitions/{cid}", admin)
+    missing = (ready.get("readiness") or {}).get("missing") or []
+    if missing:
+        say(f"! The meet is not ready to invite teams — still missing: {', '.join(missing)}")
+
+    # Four federations, each registering itself, so the delegations belong to
+    # accounts somebody can actually sign in as.
+    teams = [("Singapore Aquatics", "SGP", "Singapore"),
+             ("Malaysia Aquatics", "MAS", "Malaysia"),
+             ("Japan Swimming Federation", "JPN", "Japan"),
+             ("Bhutan Swimming Federation", "BHU", "Bhutan")]
+    delegations = []
+    for index, (name, noc, country) in enumerate(teams):
+        _status, invite = call("POST", f"/api/competitions/{cid}/invitations", admin,
+                               {"team_name": name, "noc_code": noc, "discipline": "swimming"})
+        if not invite.get("code"):
+            continue
+        if index == 0:
+            token = login("alex@globex.example", "password123")
+        else:
+            email = f"manager.{noc.lower()}@demo.example"
+            call("POST", "/api/auth/register", None, {
+                "email": email, "password": "password123", "name": f"{noc} Team Manager",
+                "account_type": "organization", "organization_name": name,
+                "phone": f"+66 2 000 00{index}",
+                "billing_address": "1 Rama I Road, Bangkok 10330, Thailand"})
+            token = login(email, "password123")
+        _status, team = call("POST", "/api/invitations/redeem", token, {"code": invite["code"]})
+        if team.get("id"):
+            delegations.append((team["id"], token, country, noc))
+
+    _status, events = call("GET", f"/api/competitions/{cid}/events", admin)
+    swims = [e for e in events.get("items", [])
+             if e["discipline"] == "swimming" and e["relay_count"] <= 1]
+    free50 = next((e for e in swims if e["code"] == "SW-50FR-M"), swims[0] if swims else None)
+
+    # Rosters, with the awkward cases deliberately in them: a passport that
+    # expires too soon, one nationality with no visa route on file, dietary text
+    # nobody can parse, a flight that lands too late for dinner.
+    given = ["Arun", "Mei", "Kenji", "Nurul", "Priya", "Somchai"]
+    family = ["Wong", "Tan", "Yamada", "Rahman", "Raman", "Pattana"]
+    diets = ["", "Halal", "Vegetarian", "no durian please", "none",
+             "Severe peanut allergy, carries an EpiPen", "halal, no seafood", "Vegan",
+             "N/A", "No beef", "gluten free", "nothing with coriander in it"]
+    for team_no, (did, token, country, noc) in enumerate(delegations):
+        for n in range(6):
+            full = f"{given[n]} {family[(n + team_no) % len(family)]}"
+            status, added = call("POST", f"/api/delegations/{did}/members", token,
+                                 {"designation_code": "AT", "full_name": full})
+            if status not in (200, 201):
+                continue
+            who = [p for p in added.get("roster", []) if p["full_name"] == full]
+            if not who:
+                continue
+            who = who[-1]
+            lands = opens - timedelta(days=1)
+            leaves = closes + timedelta(days=1)
+            hour = [22, 6, 9, 14, 9, 6][n]          # one lands at 22:40, too late to eat
+            expiry = (closes + timedelta(days=90)) if n == 1 else (closes + timedelta(days=900))
+            call("PATCH", f"/api/delegations/{did}/members/{who['id']}", token, {
+                "gender": "M" if n % 2 == 0 else "F",
+                "date_of_birth": f"{2009 + (n % 3)}-0{1 + n % 8}-1{n % 9}",
+                "nationality": country,
+                "passport_country": "Ruritania" if (team_no, n) == (2, 4) else country,
+                "passport_no": f"{noc[0]}{team_no}{n:04d}",
+                "passport_expiry": expiry.isoformat(),
+                "dietary": diets[(team_no + n) % len(diets)],
+                "arrival_flight": f"TG{400 + n}", "arrival_airport": "BKK" if n % 3 else "DMK",
+                "arrival_at": f"{lands.isoformat()}T{hour:02d}:{(n * 11) % 60:02d}",
+                "departure_flight": f"TG{500 + n}", "departure_airport": "BKK",
+                "departure_at": f"{leaves.isoformat()}T{6 if n == 0 else 14:02d}:00",
+                "phone": f"+65 9000 00{n}{team_no}"})
+            if free50:
+                call("POST", f"/api/delegations/{did}/entries", token, {
+                    "participant_id": who["id"],
+                    "competition_event_id": free50["id"],
+                    "entry_time": f"0:2{n}.{40 + team_no}",
+                    "entry_course": "SCM" if n == 2 else "LCM"})
+
+    # A qualifying standard the entries are actually measured against, set so
+    # that some are under it, some over, and one cannot be settled at all
+    # because it was swum in the wrong pool.
+    if free50:
+        call("POST", f"/api/competitions/{cid}/qualifying-standards", admin, {
+            "competition_event_id": free50["id"], "standard_time": "0:24.00",
+            "course": "LCM", "applies_to": "foreign"})
+
+    # A session, seeded heats, and the officials who run them.
+    call("POST", f"/api/competitions/{cid}/sessions", admin, {
+        "session_date": opens.isoformat(), "session_no": 1, "name": "Day 1 heats",
+        "warmup_from": "07:00", "warmup_to": "08:45", "starts_at": "09:00"})
+    if free50:
+        call("POST", f"/api/competitions/{cid}/events/{free50['id']}/seed", admin, {})
+    panel = [("REF", "WA_GOLD", "Chotivit Tumsujit"), ("REF", "WA_SILVER", "Suchart Boonme"),
+             ("START", "WA_SILVER", "Pornthip Srisai"), ("START", "NATIONAL", "Nattapong Wong"),
+             ("CFJ", "WA_BRONZE", "Kanya Boonmee"), ("CIST", "NATIONAL", "Somsak Preecha"),
+             ("CIET", "NATIONAL", "Malee Chansiri"), ("CTK", "NATIONAL", "Anuwat Chaiyo"),
+             ("CR", "NATIONAL", "Duangjai Petch"), ("ANN", "CLUB", "Krit Sawat"),
+             ("REC", "CLUB", "Ubon Thanarat"), ("CLERK", "CLUB", "Wichai Noppadon")]
+    panel += [("JOS", "NATIONAL", f"Judge of Stroke {n}") for n in range(1, 5)]
+    panel += [("TK", "CLUB", f"Timekeeper {n}") for n in range(1, 11)]
+    panel += [("IOT", "CLUB", f"Inspector of Turns {n}") for n in range(1, 11)]
+    for role, grade, who in panel:
+        call("POST", f"/api/competitions/{cid}/officials", admin,
+             {"full_name": who, "function": role, "grade": grade, "country": "Thailand"})
+
+    # The registration timeline, in the order the regulations imply — numbers
+    # before names, rooms booked before anybody is put in one.
+    def before(days):
+        return (opens - timedelta(days=days)).isoformat()
+
+    call("POST", f"/api/competitions/{cid}/phases/schedule", admin, {"phases": [
+        {"phase": "intent", "opens_on": before(150), "closes_on": before(120)},
+        {"phase": "entry_numbers", "opens_on": before(120), "closes_on": before(90)},
+        {"phase": "accommodation", "opens_on": before(120), "closes_on": before(75)},
+        {"phase": "final_entry", "opens_on": before(90), "closes_on": before(30)},
+        {"phase": "team_list", "opens_on": before(60), "closes_on": before(21)},
+        {"phase": "rooming", "opens_on": before(45), "closes_on": before(14)},
+        {"phase": "travel", "opens_on": before(45), "closes_on": before(10)}]})
+
+    # The team managers' meeting the withdrawal deadline hangs off, and the
+    # rota that puts the officials on positions.
+    call("POST", f"/api/competitions/{cid}/meetings", admin, {
+        "kind": "team_managers", "name": "Team managers' meeting",
+        "meets_at": f"{(opens - timedelta(days=1)).isoformat()}T17:00",
+        "venue": "Thammasat Aquatic Centre, meeting room 2", "language": "English",
+        "agenda": "Welcome · Timetable · Withdrawals and the deadline · Doping control · "
+                  "Transport and training times · Any other business",
+        "absent_are_bound": True, "sets_withdrawal_deadline": True})
+    call("POST", f"/api/competitions/{cid}/duties/rota", admin, {"anyone_licensed": True})
+
+    # A training pool, with every team asking for water, and the week laid out.
+    _status, pool = call("POST", f"/api/competitions/{cid}/training-venues", admin, {
+        "name": "Thammasat, Rangsit — 50 m", "lanes": 8, "course": "LCM",
+        "opens_at": "06:00", "closes_at": "11:00", "travel_minutes": 35,
+        "catalogue_code": "FCI-02B"})
+    if pool.get("id"):
+        for index, (did, _token, _country, _noc) in enumerate(delegations):
+            call("POST", f"/api/competitions/{cid}/training-requests", admin, {
+                "delegation_id": did, "venue_id": pool["id"],
+                "swimmers": [46, 38, 30, 22][index % 4], "minutes_per_day": 90,
+                "prefers": ["any", "early", "any", "late"][index % 4],
+                "first_day": (opens - timedelta(days=3)).isoformat(),
+                "last_day": (opens - timedelta(days=1)).isoformat()})
+        call("POST", f"/api/competitions/{cid}/training/plan", admin, {"venue_id": pool["id"]})
+
+    # The buses that meet the flights, and one federation's invitation letter.
+    call("POST", f"/api/competitions/{cid}/transport/plan", admin,
+         {"direction": "arrival", "destination": "Al Meroz Hotel, Bangkok"})
+    if delegations:
+        _status, letter = call("POST", f"/api/competitions/{cid}/visa-letters", admin, {
+            "delegation_id": delegations[-1][0],
+            "addressed_to": "Royal Thai Embassy, Thimphu"})
+        if letter.get("id"):
+            call("PATCH", f"/api/visa-letters/{letter['id']}", admin, {"status": "issued"})
+
+    # Read the counts back off the API rather than off what was sent, so the
+    # line printed is what somebody opening the pages will actually find.
+    counts = {}
+    for label, path, read in (
+            ("teams", f"/api/delegations?competition_id={cid}", lambda d: len(d.get("items", []))),
+            ("events", f"/api/competitions/{cid}/events", lambda d: len(d.get("items", []))),
+            ("vehicle runs", f"/api/competitions/{cid}/transport", lambda d: len(d.get("runs", []))),
+            ("passports checked", f"/api/competitions/{cid}/visas",
+             lambda d: len(d.get("people", []))),
+            ("meal covers", f"/api/competitions/{cid}/meals", lambda d: d.get("covers", 0)),
+            ("entries against a standard", f"/api/competitions/{cid}/qualifying",
+             lambda d: sum(1 for e in d.get("entries", []) if e.get("verdict") != "none")),
+            ("training slots", f"/api/competitions/{cid}/training",
+             lambda d: len(d.get("slots", []))),
+            ("officials on duty", f"/api/competitions/{cid}/duties",
+             lambda d: sum(1 for s in d.get("sessions", [])
+                           for pos in s.get("positions", []) if pos.get("official_id")))):
+        _status, data = call("GET", path, admin)
+        counts[label] = read(data)
+    say(f"Demo meet seeded as competition {cid}: " +
+        ", ".join(f"{n} {label}" for label, n in counts.items() if n))
+    say(f"  Open http://localhost:PORT/competition.html?id={cid} as admin@portal.local")
+    return cid
+
+
 def parse_args(argv):
     if "--help" in argv or "-h" in argv:
         print(USAGE)
         raise SystemExit(0)
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
+               "demo_meet": "--demo-meet" in argv,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
     for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
@@ -39079,6 +39361,17 @@ if __name__ == "__main__":
     if opts["selftest"]:
         sys.exit(run_selftest())
     init_db(reset=opts["reset"])
+    # Flask's reloader imports this file twice; seed on the serving pass only,
+    # or the demo meet is built, found already there, and skipped noisily.
+    if opts["demo_meet"] and (not opts["debug"]
+                              or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+        seed_demo_meet()
+    elif not opts["selftest"] and (not opts["debug"]
+                                   or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+        with app.app_context():
+            if not db().execute("SELECT 1 FROM competitions LIMIT 1").fetchone():
+                print("No competition on file. Run with --demo-meet for a worked championship "
+                      "to click through.")
     if JWT_SECRET_KEY == DEV_SECRET_KEY:
         print("! Using the built-in development signing key — set PORTAL_SECRET_KEY before deploying.")
     # Flask's reloader runs this file twice; only the serving process polls.

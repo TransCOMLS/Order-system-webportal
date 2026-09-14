@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **39,101**. The dependency list
+The file started at **1,230 lines** and is now **39,394**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,44 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Give somebody something to look at — 1,110 checks
+Asked how to test this, the honest first answer was: you can't, easily. Starting
+the portal fresh seeds accounts, orders and the price list, and no competition
+at all — so every competition page opens empty and the thirty-odd increments
+that run a championship are invisible to anyone evaluating it. The right fix
+was not a better set of instructions but something to open.
+
+`--demo-meet` builds one meet end to end: four federations that register
+themselves, rosters with passports and flights and dietary text, entries with
+times, a published qualifying standard, the registration timeline, a team
+managers' meeting, a panel of thirty-six officials rostered onto every position
+of a session, a training pool with the week laid out, the buses that meet the
+arrivals, and one federation's invitation letter issued.
+
+Two decisions about it are worth recording. It goes through the portal's own
+API rather than writing rows — slower, and worth it, because the demo then
+passes through every validation a team manager's typing would, so a rule that
+has quietly broken shows up here rather than in front of a customer. And it
+does not force its way past anything: the regulation is uploaded before any
+federation is invited, because refusing to invite teams until the regulation is
+on file is a thing this portal *does*, and a demo that bypassed it would be
+demonstrating the opposite.
+
+The awkward cases are in it on purpose rather than a tidy sample where
+everything is fine — a passport expiring too soon to travel, a swimmer on a
+nationality with no visa route on file, a dietary line the portal cannot read
+and names instead, a flight landing at 22:40 that misses dinner, a short-course
+entry time that cannot settle a long-course standard either way.
+
+Building it found two things, which is rather the point of it. A short-course
+entry had been parked on a swimmer who is not eligible for the event, so the
+"cannot be decided" verdict never appeared at all — a gap in the demo, not the
+code. And one in the code: a traveller whose nationality nobody had filled in a
+visa route for was being counted as *nothing outstanding*. It is not. It is
+somebody's telephone call to make, and burying it among the clear travellers is
+how it stays unmade until the airport. Such a traveller is a warning now, with
+a check that says so.
 
 ### Put the teams in the water — 1,109 checks
 The price list has sold training since the day it went in — *"FCI-01B Training
