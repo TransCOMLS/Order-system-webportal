@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **34,661**. The dependency list
+The file started at **1,230 lines** and is now **35,392**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,42 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Meet the flights — 1,007 checks
+Flights have been on file since the boarding-pass reader was built, but meeting
+them was somebody's spreadsheet. Every team sends its arrivals, they land in
+clumps across a day and a half, and somebody has to turn three hundred landing
+times into a list of buses with a driver, a pickup time and a passenger list.
+
+Build the plan and the flights group themselves into runs: flights into the
+same airport landing within an hour of each other share a vehicle, and the next
+clump gets its own. The window is a setting. A run leaves 45 minutes after the
+aircraft lands rather than at the landing time, because that is what goes on
+the driver's sheet — bags and immigration come first; a departure run works
+backwards from the flight instead. Runs carry a vehicle and a driver, a plate,
+a meeting point and a note, and move through planned → confirmed → on the road
+→ done. Rebuilding leaves alone anything already confirmed with the operator:
+the plan is a proposal until somebody rings the bus company, and a booking
+after. It all prints, one page per run with its passengers.
+
+The fleet is the smallest one that seats them, fewest vehicles first and then
+fewest empty seats — which is not simply the biggest type. Eleven people go in
+a minibus rather than a coach, two in a car, and forty-six in a coach *and a
+car* rather than two coaches.
+
+Grouping the flights had two bugs, and both of them put a team on the pavement.
+The first was order: the legs were walked in one pass by time, so a flight into
+Don Mueang at 09:40 sat between two into Suvarnabhumi at 09:20 and 09:55 and
+broke up a run that should have held — the airports are bucketed before
+anything is compared now. The second was arithmetic dressed as a shortcut:
+`minutes_between(...) or 9999` reads a gap of nought minutes as "no gap known"
+and starts a new run, so two flights landing in the *same minute* at the *same
+airport* were sent to different buses. Zero is a real answer and it is falsy;
+the test is now explicit. Both have a regression check.
+
+The plan also lists, separately, everybody it did not pick up — which is the
+line that matters at 6am, because a flight with no run against it is a team
+standing at arrivals.
 
 ### Work out the duty roster — 983 checks
 The officials roster knew who was appointed and what they were licensed for,

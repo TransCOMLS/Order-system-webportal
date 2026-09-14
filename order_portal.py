@@ -396,6 +396,34 @@ CREATE TABLE IF NOT EXISTS competition_officials (
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS transport_runs (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    direction      TEXT NOT NULL DEFAULT 'arrival'
+                   CHECK (direction IN ('arrival','departure')),
+    airport        TEXT,
+    runs_at        TEXT,
+    vehicle_type   TEXT,
+    vehicles       INTEGER NOT NULL DEFAULT 1,
+    seats          INTEGER,
+    destination    TEXT,
+    driver         TEXT,
+    contact        TEXT,
+    status         TEXT NOT NULL DEFAULT 'planned'
+                   CHECK (status IN ('planned','confirmed','running','done','cancelled')),
+    note           TEXT,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS run_passengers (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id         INTEGER NOT NULL REFERENCES transport_runs(id) ON DELETE CASCADE,
+    participant_id INTEGER NOT NULL REFERENCES participants(id),
+    direction      TEXT NOT NULL DEFAULT 'arrival',
+    note           TEXT,
+    UNIQUE (run_id, participant_id, direction)
+);
+
 CREATE TABLE IF NOT EXISTS session_duties (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -1272,6 +1300,8 @@ CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(compe
 CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competition_id);
 CREATE INDEX IF NOT EXISTS idx_officials_competition ON competition_officials(competition_id);
 CREATE INDEX IF NOT EXISTS idx_duties_session ON session_duties(session_id);
+CREATE INDEX IF NOT EXISTS idx_runs_competition ON transport_runs(competition_id);
+CREATE INDEX IF NOT EXISTS idx_run_passengers ON run_passengers(run_id);
 CREATE INDEX IF NOT EXISTS idx_duties_official ON session_duties(official_id);
 CREATE INDEX IF NOT EXISTS idx_panel_competition ON session_panel(competition_id);
 CREATE INDEX IF NOT EXISTS idx_drafts_user ON form_drafts(user_id, updated_at);
@@ -9224,6 +9254,397 @@ def set_dive_rules(competition_id, event_id):
                     "rules": dive_sheet_rules(event),
                     "panels": [{"code": k, "label": v["label"], "judges": v["judges"],
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
+
+
+# ---- transport: meeting the flights -------------------------------------------
+#
+#   "Free transportation will be provided to all participating teams from and
+#    to the airport, the training sites and competition venue."
+#                                   — SEA Games open water technical handbook
+#
+#   "Local transportation arrangements (Airport Welcome and Official Training)
+#    will only be provided to those who book at the official hotel through the
+#    organizer."
+#
+# Every flight is already on file, read off a boarding pass or typed in. What
+# was missing is the step between four hundred arrival times and a driver with
+# a clipboard: which vehicles go to the airport, when, and who is on each.
+#
+# The grouping is the whole job. Flights landing within an hour of each other
+# share a run; a run holds what the vehicle holds; and anybody whose flight
+# nobody is meeting is named, because that is the person left at arrivals.
+
+VEHICLE_TYPES = {
+    "car": {"label": "Car", "seats": 3},
+    "minivan": {"label": "Minivan", "seats": 9},
+    "minibus": {"label": "Minibus", "seats": 20},
+    "coach": {"label": "Coach", "seats": 45},
+}
+RUN_STATUSES = {
+    "planned": "Planned",
+    "confirmed": "Confirmed with the operator",
+    "running": "On the road",
+    "done": "Done",
+    "cancelled": "Cancelled",
+}
+# How long a run waits at the airport for flights landing around the same time.
+# An hour is the usual: long enough to fill a coach, short enough that the first
+# team off is not still sitting there when the last one lands.
+RUN_WINDOW_MINUTES = 60
+# And how long after landing a bus actually leaves, which is what goes on the
+# driver's sheet rather than the landing time.
+PICKUP_DELAY_MINUTES = 45
+
+
+def travel_legs(conn, competition_id, direction=None):
+    """Every flight the meet has to meet, across every team.
+
+    A leg is one person going one way. Somebody with no time on file has a
+    flight nobody can plan around, which is itself worth saying.
+    """
+    rows = conn.execute(
+        """SELECT p.id, p.full_name, p.phone, p.arrival_flight, p.arrival_at, p.arrival_airport,
+                  p.departure_flight, p.departure_at, p.departure_airport,
+                  d.id AS delegation_id, d.name AS team, d.noc_code
+           FROM participants p JOIN delegations d ON d.id = p.delegation_id
+           WHERE d.competition_id = ?
+           ORDER BY d.name, p.full_name""", (competition_id,)).fetchall()
+    legs = []
+    for person in rows:
+        for way, flight, when, airport in (
+                ("arrival", person["arrival_flight"], person["arrival_at"], person["arrival_airport"]),
+                ("departure", person["departure_flight"], person["departure_at"],
+                 person["departure_airport"])):
+            if direction and way != direction:
+                continue
+            if not (flight or when):
+                continue
+            legs.append({"direction": way, "participant_id": person["id"],
+                         "full_name": person["full_name"], "phone": person["phone"],
+                         "team": person["team"], "noc_code": person["noc_code"],
+                         "delegation_id": person["delegation_id"],
+                         "flight": flight, "when": when, "airport": airport})
+    return sorted(legs, key=lambda leg: (leg["when"] or "9999", leg["airport"] or "",
+                                         leg["full_name"]))
+
+
+def vehicle_plan(heads, vehicle_type=None):
+    """The smallest set of vehicles that seats this many.
+
+    Fewest vehicles first, then fewest empty seats. Not simply the biggest
+    type: eleven people go in a minibus rather than a coach, two go in a car,
+    and forty-six go in a coach and a car rather than two coaches. Where a type
+    is named, that is what is sent.
+    """
+    if heads <= 0:
+        return {"vehicle_type": None, "vehicles": 0, "seats": 0, "fleet": [],
+                "label": "nobody to carry"}
+    sizes = sorted(VEHICLE_TYPES.items(), key=lambda kv: kv[1]["seats"])
+    if vehicle_type in VEHICLE_TYPES:
+        spec = VEHICLE_TYPES[vehicle_type]
+        count = math.ceil(heads / spec["seats"])
+        return {"vehicle_type": vehicle_type, "vehicles": count,
+                "seats": count * spec["seats"],
+                "fleet": [{"vehicle_type": vehicle_type, "count": count}],
+                "label": f"{count} × {spec['label']}"}
+
+    biggest_code, biggest = sizes[-1]
+    count = max(1, math.ceil(heads / biggest["seats"]))
+    # (count - 1) of the biggest, and the last one only as big as it has to be.
+    remainder = heads - (count - 1) * biggest["seats"]
+    last_code, last = next(((c, v) for c, v in sizes if v["seats"] >= remainder), sizes[-1])
+    fleet = []
+    if count > 1:
+        fleet.append({"vehicle_type": biggest_code, "count": count - 1})
+    fleet.append({"vehicle_type": last_code, "count": 1})
+    # Fold them together when the last one is the same size as the rest.
+    if len(fleet) == 2 and fleet[0]["vehicle_type"] == fleet[1]["vehicle_type"]:
+        fleet = [{"vehicle_type": biggest_code, "count": count}]
+    seats = sum(VEHICLE_TYPES[f["vehicle_type"]]["seats"] * f["count"] for f in fleet)
+    return {
+        "vehicle_type": fleet[0]["vehicle_type"], "vehicles": count, "seats": seats,
+        "fleet": fleet,
+        "label": " + ".join(f"{f['count']} × {VEHICLE_TYPES[f['vehicle_type']]['label']}"
+                            for f in fleet),
+    }
+
+
+def minutes_between(one, other):
+    """Minutes between two 'YYYY-MM-DDTHH:MM' stamps, or None if either is missing."""
+    if not one or not other:
+        return None
+    try:
+        return abs((parse_when(other) - parse_when(one)).total_seconds()) / 60
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_when(text):
+    return datetime.fromisoformat(str(text).replace(" ", "T")[:16])
+
+
+def group_legs(legs, window_minutes=RUN_WINDOW_MINUTES, seats=None):
+    """Flights landing around the same time at the same airport share a run.
+
+    Bucketed by airport before time, not walked in one pass: a flight into the
+    other airport landing between two into this one must not split a run that
+    should hold.
+    """
+    by_airport = {}
+    for leg in legs:
+        if not leg["when"]:
+            continue
+        by_airport.setdefault((leg["airport"] or "").upper(), []).append(leg)
+    groups = []
+    for airport in sorted(by_airport):
+        current = None
+        for leg in sorted(by_airport[airport], key=lambda l: (l["when"], l["full_name"])):
+            # `or 9999` would be wrong here: two flights landing in the same
+            # minute are nought minutes apart, and nought is falsy.
+            apart = minutes_between(current["first"], leg["when"]) if current else None
+            if (current is None
+                    or apart is None or apart > window_minutes
+                    or (seats and len(current["legs"]) >= seats)):
+                current = {"airport": airport, "first": leg["when"], "last": leg["when"],
+                           "legs": []}
+                groups.append(current)
+            current["legs"].append(leg)
+            current["last"] = leg["when"]
+    return sorted(groups, key=lambda g: (g["first"], g["airport"]))
+
+
+def run_to_json(conn, row):
+    people = conn.execute(
+        """SELECT r.*, p.full_name, p.phone, p.arrival_flight, p.arrival_at, p.arrival_airport,
+                  p.departure_flight, p.departure_at, p.departure_airport,
+                  d.name AS team, d.noc_code
+           FROM run_passengers r JOIN participants p ON p.id = r.participant_id
+           LEFT JOIN delegations d ON d.id = p.delegation_id
+           WHERE r.run_id = ? ORDER BY d.name, p.full_name""", (row["id"],)).fetchall()
+    arriving = row["direction"] == "arrival"
+    passengers = [{
+        "participant_id": r["participant_id"], "full_name": r["full_name"], "phone": r["phone"],
+        "team": r["team"], "noc_code": r["noc_code"],
+        "flight": r["arrival_flight"] if arriving else r["departure_flight"],
+        "when": r["arrival_at"] if arriving else r["departure_at"],
+        "airport": r["arrival_airport"] if arriving else r["departure_airport"],
+        "note": r["note"],
+    } for r in people]
+    spec = VEHICLE_TYPES.get(row["vehicle_type"] or "", {})
+    seats = row["seats"] or (spec.get("seats", 0) * (row["vehicles"] or 1))
+    return {
+        "id": row["id"], "competition_id": row["competition_id"], "direction": row["direction"],
+        "airport": row["airport"], "runs_at": row["runs_at"],
+        "vehicle_type": row["vehicle_type"],
+        "vehicle_label": spec.get("label", row["vehicle_type"]),
+        "vehicles": row["vehicles"], "seats": seats,
+        "destination": row["destination"], "driver": row["driver"], "contact": row["contact"],
+        "status": row["status"], "status_label": RUN_STATUSES.get(row["status"], row["status"]),
+        "note": row["note"],
+        "passengers": passengers, "heads": len(passengers),
+        "spare_seats": (seats - len(passengers)) if seats else None,
+        "overloaded": bool(seats and len(passengers) > seats),
+        "teams": sorted({p["team"] for p in passengers if p["team"]}),
+    }
+
+
+def transport_plan(conn, competition_id):
+    """Every run, and everybody nobody is meeting."""
+    runs = [run_to_json(conn, r) for r in conn.execute(
+        """SELECT * FROM transport_runs WHERE competition_id = ?
+           ORDER BY runs_at IS NULL, runs_at, id""", (competition_id,))]
+    carried = {(p["participant_id"], run["direction"]) for run in runs for p in run["passengers"]}
+    legs = travel_legs(conn, competition_id)
+    unmet = [leg for leg in legs if (leg["participant_id"], leg["direction"]) not in carried]
+    no_time = [leg for leg in legs if not leg["when"]]
+    return {
+        "runs": runs,
+        "unmet": unmet,
+        "no_time": no_time,
+        "legs": len(legs),
+        "carried": len(carried),
+        "vehicles": [{"code": c, "label": v["label"], "seats": v["seats"]}
+                     for c, v in VEHICLE_TYPES.items()],
+        "statuses": [{"code": c, "label": l} for c, l in RUN_STATUSES.items()],
+        "window_minutes": RUN_WINDOW_MINUTES,
+        "overloaded": [r["id"] for r in runs if r["overloaded"]],
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/transport")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_transport(competition_id):
+    """The runs, and who is still standing at arrivals."""
+    conn = db()
+    load_competition(conn, competition_id)
+    return jsonify(transport_plan(conn, competition_id))
+
+
+@app.post("/api/competitions/<int:competition_id>/transport/plan")
+@require_auth
+@require_role(*STAFF_ROLES)
+def plan_transport(competition_id):
+    """Turn the flights into vehicle runs.
+
+    Flights landing within the window at the same airport share a run, a run is
+    filled to what the vehicle holds, and the run leaves the airport a while
+    after the last of them lands rather than at the moment it touches down.
+    Anybody already on a run stays on it, so this can be run again as more
+    flights come in.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    direction = str(data.get("direction") or "").strip().lower() or None
+    if direction and direction not in ("arrival", "departure"):
+        raise ApiError("A run meets an arrival or takes a departure")
+    window = int(data.get("window_minutes") or RUN_WINDOW_MINUTES)
+    if not 5 <= window <= 480:
+        raise ApiError("A run waits between five minutes and eight hours for the next flight")
+    vehicle_type = (clean_text(data.get("vehicle_type"), max_length=12) or "").lower() or None
+    if vehicle_type and vehicle_type not in VEHICLE_TYPES:
+        raise ApiError(f"A vehicle is one of: {', '.join(VEHICLE_TYPES)}")
+    destination = clean_text(data.get("destination"), max_length=200) or competition["venue"]
+
+    plan = transport_plan(conn, competition_id)
+    waiting = [leg for leg in plan["unmet"] if leg["when"]
+               and (direction is None or leg["direction"] == direction)]
+    if not waiting:
+        raise ApiError("Every flight on file already has a run — nothing left to plan")
+
+    made = []
+    for way in ("arrival", "departure"):
+        legs = [leg for leg in waiting if leg["direction"] == way]
+        if not legs:
+            continue
+        seats = VEHICLE_TYPES[vehicle_type]["seats"] if vehicle_type else None
+        for group in group_legs(legs, window, seats):
+            vehicles = vehicle_plan(len(group["legs"]), vehicle_type)
+            # An arrival run leaves after the last flight is on the ground; a
+            # departure run has to be at the airport before the first one goes.
+            anchor = group["last"] if way == "arrival" else group["first"]
+            runs_at = shift_stamp(anchor, PICKUP_DELAY_MINUTES if way == "arrival"
+                                  else -PICKUP_DELAY_MINUTES * 3)
+            cursor = conn.execute(
+                """INSERT INTO transport_runs (competition_id, direction, airport, runs_at,
+                       vehicle_type, vehicles, seats, destination)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (competition_id, way, group["airport"] or None, runs_at,
+                 vehicles["vehicle_type"], vehicles["vehicles"], vehicles["seats"],
+                 destination if way == "arrival" else group["airport"] or destination))
+            for leg in group["legs"]:
+                conn.execute(
+                    """INSERT OR IGNORE INTO run_passengers (run_id, participant_id, direction)
+                       VALUES (?,?,?)""", (cursor.lastrowid, leg["participant_id"], way))
+            made.append(cursor.lastrowid)
+    audit(conn, "transport.plan", "competition", competition_id,
+          f"{len(made)} run(s) for {len(waiting)} flight(s)")
+    conn.commit()
+    plan = transport_plan(conn, competition_id)
+    return jsonify({"created": len(made), **plan}), 201
+
+
+def shift_stamp(stamp, minutes):
+    """Move a 'YYYY-MM-DDTHH:MM' by minutes, keeping the same shape."""
+    if not stamp:
+        return None
+    try:
+        return (parse_when(stamp) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M")
+    except (ValueError, TypeError):
+        return stamp
+
+
+@app.patch("/api/transport-runs/<int:run_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_run(run_id):
+    """Give a run its driver, move it, or confirm it with the operator."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM transport_runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        raise NotFound("That run isn't on the plan")
+    fields = {}
+    for key, length in (("airport", 20), ("runs_at", 20), ("destination", 200),
+                        ("driver", 120), ("contact", 60), ("note", 300)):
+        if key in data:
+            fields[key] = clean_text(data.get(key), max_length=length) or None
+    if "vehicle_type" in data:
+        value = (clean_text(data.get("vehicle_type"), max_length=12) or "").lower() or None
+        if value and value not in VEHICLE_TYPES:
+            raise ApiError(f"A vehicle is one of: {', '.join(VEHICLE_TYPES)}")
+        fields["vehicle_type"] = value
+    for key in ("vehicles", "seats"):
+        if key in data:
+            value = data.get(key)
+            fields[key] = None if str(value or "").strip() in ("", "None") else int(value)
+            if fields[key] is not None and fields[key] < 0:
+                raise ApiError(f"{humanise(key)} cannot be negative")
+    if "status" in data:
+        status = str(data.get("status") or "").strip().lower()
+        if status not in RUN_STATUSES:
+            raise ApiError(f"A run is one of: {', '.join(RUN_STATUSES)}")
+        fields["status"] = status
+    if not fields:
+        raise ApiError("Nothing to change")
+    # Seats follow the vehicle unless somebody has said otherwise: changing a
+    # minibus to a coach and leaving twenty seats on it would be a trap.
+    if "vehicle_type" in fields and "seats" not in fields:
+        spec = VEHICLE_TYPES.get(fields["vehicle_type"] or "", {})
+        if spec:
+            fields["seats"] = spec["seats"] * (fields.get("vehicles") or row["vehicles"] or 1)
+    conn.execute(f"UPDATE transport_runs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                 (*fields.values(), run_id))
+    audit(conn, "transport.update", "competition", row["competition_id"], ", ".join(fields))
+    conn.commit()
+    return jsonify(run_to_json(conn, conn.execute(
+        "SELECT * FROM transport_runs WHERE id = ?", (run_id,)).fetchone()))
+
+
+@app.put("/api/transport-runs/<int:run_id>/passengers")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_run_passengers(run_id):
+    """Move people between runs — somebody always misses a flight."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM transport_runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        raise NotFound("That run isn't on the plan")
+    ids = data.get("participant_ids")
+    if not isinstance(ids, list):
+        raise ApiError("Send the passengers as a list of participant ids")
+    conn.execute("DELETE FROM run_passengers WHERE run_id = ?", (run_id,))
+    for participant_id in ids:
+        person = conn.execute(
+            """SELECT p.id FROM participants p JOIN delegations d ON d.id = p.delegation_id
+               WHERE p.id = ? AND d.competition_id = ?""",
+            (participant_id, row["competition_id"])).fetchone()
+        if not person:
+            raise ApiError("One of those people is not at this competition")
+        conn.execute(
+            """INSERT OR IGNORE INTO run_passengers (run_id, participant_id, direction)
+               VALUES (?,?,?)""", (run_id, person["id"], row["direction"]))
+    audit(conn, "transport.passengers", "competition", row["competition_id"],
+          f"run {run_id}: {len(ids)} passenger(s)")
+    conn.commit()
+    return jsonify(run_to_json(conn, row))
+
+
+@app.delete("/api/transport-runs/<int:run_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_run(run_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM transport_runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        raise NotFound("That run isn't on the plan")
+    conn.execute("DELETE FROM run_passengers WHERE run_id = ?", (run_id,))
+    conn.execute("DELETE FROM transport_runs WHERE id = ?", (run_id,))
+    audit(conn, "transport.delete", "competition", row["competition_id"], f"run {run_id}")
+    conn.commit()
+    return jsonify({"deleted": True})
 
 
 # ---- the duty roster ----------------------------------------------------------
@@ -19666,6 +20087,10 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "transport": {"label": "Transport", "scope": "all",
+                  "about": "The driver's manifest: every run, its vehicle and its time, who is on "
+                           "it with their flight and their team, and anybody whose flight nobody "
+                           "is meeting."},
     "duties": {"label": "Duty roster", "scope": "all",
                "about": "Who is on which position for which session — the sheet on the wall by "
                         "the pool — plus what is still vacant and how hard each official is "
@@ -19770,7 +20195,8 @@ def competition_report(competition_id, kind):
                "timetable": _timetable_report, "doping": _doping_report,
                "dives": _dives_report, "ceremonies": _ceremony_report,
                "open_water": _open_water_report, "records": _record_book_report,
-               "coach_cards": _coach_card_report, "duties": _duty_report}[kind]
+               "coach_cards": _coach_card_report, "duties": _duty_report,
+               "transport": _transport_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -19845,6 +20271,44 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _transport_report(conn, competition, _delegation_ids):
+    """One sheet a driver can hold: the run, and who is on it."""
+    plan = transport_plan(conn, competition["id"])
+    headers = ["Run", "Direction", "When", "Airport", "Vehicle", "Seats", "Going to", "Driver",
+               "Contact", "Passenger", "Team", "Flight", "Flight time", "Phone"]
+    table = []
+    for run in plan["runs"]:
+        head = [f"Run {run['id']}", humanise(run["direction"]),
+                (run["runs_at"] or "").replace("T", " "), run["airport"] or "",
+                f"{run['vehicles']} × {run['vehicle_label']}" if run["vehicle_label"] else "",
+                run["seats"] or "", run["destination"] or "", run["driver"] or "",
+                run["contact"] or ""]
+        if not run["passengers"]:
+            table.append(head + ["— nobody on it —", "", "", "", ""])
+        for person in run["passengers"]:
+            table.append(head + [person["full_name"] or "", person["team"] or "",
+                                 person["flight"] or "",
+                                 (person["when"] or "").replace("T", " "),
+                                 person["phone"] or ""])
+    summary = [[f"Run {r['id']}", humanise(r["direction"]),
+                (r["runs_at"] or "").replace("T", " "), r["airport"] or "",
+                f"{r['vehicles']} × {r['vehicle_label']}" if r["vehicle_label"] else "",
+                r["heads"], r["seats"] or "",
+                "OVER" if r["overloaded"] else (r["spare_seats"] if r["spare_seats"] is not None else ""),
+                ", ".join(r["teams"]), r["status_label"], r["driver"] or ""]
+               for r in plan["runs"]]
+    unmet = [[leg["full_name"], leg["team"] or "", humanise(leg["direction"]),
+              leg["flight"] or "", (leg["when"] or "").replace("T", " ") or "no time on file",
+              leg["airport"] or "", leg["phone"] or ""]
+             for leg in plan["unmet"]]
+    sheets = [("Manifests", headers, table),
+              ("Runs", ["Run", "Direction", "When", "Airport", "Vehicle", "On it", "Seats",
+                        "Spare", "Teams", "Status", "Driver"], summary),
+              ("Nobody meeting them", ["Name", "Team", "Direction", "Flight", "When", "Airport",
+                                       "Phone"], unmet)]
+    return "Transport", headers, table, sheets
 
 
 def _duty_report(conn, competition, _delegation_ids):
@@ -24210,6 +24674,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="timetable">Timetable</button>
       <button data-pane="tournament">Tournament</button>
       <button data-pane="openwater" id="tab-openwater" style="display:none;">Open water</button>
+      <button data-pane="transport">Transport</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -24621,6 +25086,39 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         </div>
         <div id="to-board-error" class="field-error" style="display:none"></div>
         <div id="to-board-ok" class="field-ok" style="display:none"></div>
+      </div>
+    </div>
+
+    <div id="pane-transport" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Meeting the flights</h2>
+          <span class="muted" id="tp-note">Arrivals, departures and the buses that do them</span></div>
+        <p class="muted" style="margin-top:-6px;">Every flight is already on file. This is the step
+          between four hundred arrival times and a driver with a clipboard: flights landing within
+          the hour at one airport share a run, a run holds what the vehicle holds, and it leaves
+          the airport a while after the last of them is on the ground. Anybody nobody is meeting is
+          named &mdash; that is the person left standing at arrivals.</p>
+        <div class="grid-3">
+          <div><label for="tp-direction">Plan</label><select id="tp-direction">
+            <option value="">Arrivals and departures</option>
+            <option value="arrival">Arrivals only</option>
+            <option value="departure">Departures only</option></select></div>
+          <div><label for="tp-window">Flights within (minutes)</label>
+            <input id="tp-window" type="number" min="5" max="480" value="60" /></div>
+          <div><label for="tp-vehicle">Vehicle</label><select id="tp-vehicle">
+            <option value="">Work it out from the numbers</option></select></div>
+          <div><label for="tp-destination">Going to</label><input id="tp-destination" type="text"
+            placeholder="The official hotel" /></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small primary" id="tp-plan-btn">Plan the runs</button></div>
+        </div>
+        <div id="tp-error" class="field-error" style="display:none"></div>
+      </div>
+      <div id="tp-runs"></div>
+      <div class="card" id="tp-unmet-card" style="display:none;">
+        <div class="card-head"><h2>Nobody is meeting these</h2>
+          <span class="muted" id="tp-unmet-note"></span></div>
+        <div id="tp-unmet"></div>
       </div>
     </div>
 
@@ -25430,6 +25928,98 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
     /* ---------- meetings ---------- */
     let meetings = null;
+
+    /* ---------- transport: meeting the flights ---------- */
+    async function loadTransport() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/transport`);
+        if ($("tp-vehicle").options.length <= 1) {
+          data.vehicles.forEach((v) =>
+            $("tp-vehicle").add(new Option(`${v.label} (${v.seats} seats)`, v.code)));
+        }
+        $("tp-note").textContent = `${data.runs.length} run(s) · ${data.carried} of ${data.legs}`
+          + ` flight(s) met`;
+        $("tp-runs").innerHTML = data.runs.length === 0
+          ? `<div class="card"><div class="empty-state">No runs planned yet.</div></div>`
+          : data.runs.map((r) => `<div class="card">
+              <div class="card-head">
+                <h2>${r.runs_at ? esc(formatDateTime(r.runs_at)) : "not timed"}
+                  ${r.airport ? `<span class="muted">${esc(r.airport)}</span>` : ""}</h2>
+                <span class="${r.overloaded ? "field-error" : "muted"}">
+                  ${esc(fieldLabel(r.direction))} · ${r.heads} on board
+                  ${r.seats ? `of ${r.seats}` : ""}
+                  ${r.overloaded ? " — more people than seats" : ""}</span></div>
+              <div class="grid-3">
+                <div><label>Vehicle</label><select data-run="${r.id}" data-field="vehicle_type">
+                  <option value="">—</option>
+                  ${data.vehicles.map((v) =>
+                    `<option value="${v.code}">${esc(v.label)}</option>`).join("")}</select></div>
+                <div><label>How many</label><input data-run="${r.id}" data-field="vehicles"
+                  type="number" min="1" value="${r.vehicles || 1}" /></div>
+                <div><label>Leaves at</label><input data-run="${r.id}" data-field="runs_at"
+                  type="text" value="${esc(r.runs_at || "")}" /></div>
+                <div><label>Going to</label><input data-run="${r.id}" data-field="destination"
+                  type="text" value="${esc(r.destination || "")}" /></div>
+                <div><label>Driver</label><input data-run="${r.id}" data-field="driver"
+                  type="text" value="${esc(r.driver || "")}" /></div>
+                <div><label>Contact</label><input data-run="${r.id}" data-field="contact"
+                  type="text" value="${esc(r.contact || "")}" /></div>
+                <div><label>State</label><select data-run="${r.id}" data-field="status">
+                  ${data.statuses.map((st) =>
+                    `<option value="${st.code}">${esc(st.label)}</option>`).join("")}</select></div>
+                <div style="display:flex;align-items:flex-end;gap:8px;">
+                  <button class="small primary" data-run-save="${r.id}">Save</button>
+                  <button class="small danger" data-run-del="${r.id}">Remove</button></div>
+              </div>
+              <table class="data" style="margin-top:10px;"><thead><tr><th>Passenger</th>
+                <th>Team</th><th style="width:110px;">Flight</th>
+                <th style="width:160px;">Flight time</th><th style="width:150px;">Phone</th>
+                </tr></thead><tbody>
+                ${r.passengers.map((p) => `<tr><td>${esc(p.full_name || "")}</td>
+                  <td class="muted">${esc(p.team || "")}</td>
+                  <td>${esc(p.flight || "")}</td>
+                  <td class="muted nowrap">${p.when ? esc(formatDateTime(p.when)) : ""}</td>
+                  <td class="muted">${esc(p.phone || "")}</td></tr>`).join("")
+                  || `<tr><td colspan="5" class="muted">Nobody on it.</td></tr>`}
+              </tbody></table>
+            </div>`).join("");
+        data.runs.forEach((r) => {
+          const v = document.querySelector(`[data-run="${r.id}"][data-field="vehicle_type"]`);
+          if (v) v.value = r.vehicle_type || "";
+          const st = document.querySelector(`[data-run="${r.id}"][data-field="status"]`);
+          if (st) st.value = r.status;
+        });
+        show("tp-unmet-card", data.unmet.length > 0);
+        $("tp-unmet-note").textContent = `${data.unmet.length} flight(s)`;
+        $("tp-unmet").innerHTML = data.unmet.length === 0 ? "" :
+          `<table class="data"><thead><tr><th>Name</th><th>Team</th><th style="width:110px;">Way</th>
+            <th style="width:110px;">Flight</th><th style="width:170px;">When</th>
+            <th style="width:90px;">Airport</th></tr></thead><tbody>
+            ${data.unmet.map((u) => `<tr><td>${esc(u.full_name)}</td>
+              <td class="muted">${esc(u.team || "")}</td>
+              <td class="muted">${esc(fieldLabel(u.direction))}</td>
+              <td>${esc(u.flight || "")}</td>
+              <td class="muted nowrap">${u.when ? esc(formatDateTime(u.when))
+                : "<em>no time on file</em>"}</td>
+              <td class="muted">${esc(u.airport || "")}</td></tr>`).join("")}</tbody></table>`;
+        $("tp-runs").querySelectorAll("[data-run-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("tp-error", async () => {
+            const id = b.dataset.runSave, payload = {};
+            document.querySelectorAll(`[data-run="${id}"]`).forEach((el) => {
+              payload[el.dataset.field] = el.value === "" ? null : el.value;
+            });
+            await api(`/api/transport-runs/${id}`,
+              { method: "PATCH", body: JSON.stringify(payload) });
+            await loadTransport();
+          })));
+        $("tp-runs").querySelectorAll("[data-run-del]").forEach((b) =>
+          b.addEventListener("click", () => guard("tp-error", async () => {
+            if (!confirm("Take this run off the plan? Its passengers go back to being unmet.")) return;
+            await api(`/api/transport-runs/${b.dataset.runDel}`, { method: "DELETE" });
+            await loadTransport();
+          })));
+      } catch (e) { showError("tp-error", e.message); }
+    }
 
     /* ---------- open water ---------- */
     async function loadOpenWater() {
@@ -26254,9 +26844,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "tournament", "openwater", "startlists", "withdrawals", "reports"]
-          .forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+         "timetable", "tournament", "openwater", "transport", "startlists", "withdrawals",
+         "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
+        if (btn.dataset.pane === "transport") await loadTransport();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
@@ -26374,6 +26965,17 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       ["mt-venue", "mt-link", "mt-language"].forEach((id) => { $(id).value = ""; });
       await loadMeetings();
       await loadCompetition();
+    }));
+
+    $("tp-plan-btn").addEventListener("click", () => guard("tp-error", async () => {
+      const made = await api(`/api/competitions/${competitionId}/transport/plan`,
+        { method: "POST", body: JSON.stringify({
+            direction: $("tp-direction").value || null,
+            window_minutes: Number($("tp-window").value) || 60,
+            vehicle_type: $("tp-vehicle").value || null,
+            destination: $("tp-destination").value || null }) });
+      await loadTransport();
+      showError("tp-error", `${made.created} run(s) planned.`);
     }));
 
     $("duty-panel-btn").addEventListener("click", () => guard("duty-error", async () => {
@@ -33922,6 +34524,135 @@ def run_selftest():
         status, gone = call("DELETE", f"/api/sessions/{evening['id']}", staff_token)
         check("removing a session leaves its events alone, just unscheduled",
               status == 200 and gone["deleted"], gone)
+
+        # --- transport: meeting the flights -----------------------------------------------
+        # "Free transportation will be provided to all participating teams from
+        # and to the airport, the training sites and competition venue."
+        check("a fleet is the fewest vehicles, then the fewest empty seats",
+              vehicle_plan(3)["label"] == "1 × Car"
+              and vehicle_plan(11)["label"] == "1 × Minibus"
+              and vehicle_plan(45)["label"] == "1 × Coach",
+              [vehicle_plan(n)["label"] for n in (3, 11, 45)])
+        check("and forty-six people go in a coach and a car, not two coaches",
+              vehicle_plan(46)["label"] == "1 × Coach + 1 × Car"
+              and vehicle_plan(46)["seats"] == 48,
+              vehicle_plan(46))
+        check("a named vehicle is what gets sent, however many it takes",
+              vehicle_plan(46, "minibus")["label"] == "3 × Minibus", vehicle_plan(46, "minibus"))
+        # Two flights landing in the same minute are nought minutes apart, and
+        # nought is falsy — which is how they ended up on separate buses.
+        same_minute = group_legs([
+            {"when": "2026-06-30T06:00", "airport": "BKK", "full_name": "A"},
+            {"when": "2026-06-30T06:00", "airport": "BKK", "full_name": "B"},
+            {"when": "2026-06-30T06:40", "airport": "BKK", "full_name": "C"},
+            {"when": "2026-06-30T08:30", "airport": "BKK", "full_name": "D"}])
+        check("two flights landing in the same minute share a bus",
+              [len(g["legs"]) for g in same_minute] == [3, 1],
+              [[l["full_name"] for l in g["legs"]] for g in same_minute])
+        # And a flight into the other airport between them must not split them.
+        interleaved = group_legs([
+            {"when": "2026-06-30T06:00", "airport": "BKK", "full_name": "A"},
+            {"when": "2026-06-30T06:10", "airport": "DMK", "full_name": "B"},
+            {"when": "2026-06-30T06:20", "airport": "BKK", "full_name": "C"}])
+        check("and one into the other airport between them does not split them",
+              sorted(len(g["legs"]) for g in interleaved) == [1, 2],
+              [(g["airport"], [l["full_name"] for l in g["legs"]]) for g in interleaved])
+
+        travellers = []
+        for index, (flight, when, airport) in enumerate([
+                ("TG404", "2026-06-30T06:00", "BKK"), ("TG404", "2026-06-30T06:00", "BKK"),
+                ("SQ976", "2026-06-30T06:40", "BKK"), ("MH780", "2026-06-30T08:30", "BKK"),
+                ("VN601", "2026-06-30T09:00", "DMK"), ("QZ250", "2026-06-30T14:20", "BKK")]):
+            status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                 {"designation_code": "AT", "full_name": f"Traveller {index}"})
+            who = [p for p in added["roster"] if p["full_name"] == f"Traveller {index}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 {"arrival_flight": flight, "arrival_at": when, "arrival_airport": airport,
+                  "departure_flight": "TG405", "departure_at": "2026-07-07T19:00",
+                  "departure_airport": airport})
+            travellers.append(who)
+        status, before = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
+        check("every flight on file is waiting to be met before anything is planned",
+              status == 200 and len(before["runs"]) == 0 and len(before["unmet"]) >= 12,
+              {"runs": len(before["runs"]), "unmet": len(before["unmet"])})
+
+        status, planned = call("POST", f"/api/competitions/{comp_id}/transport/plan", staff_token,
+                               {"direction": "arrival", "destination": "Thammasat, Rangsit"})
+        check("flights landing within the hour at one airport share a run",
+              status == 201 and planned["created"] == 4,
+              [(r["airport"], r["runs_at"], r["heads"]) for r in planned["runs"]])
+        bangkok_early = [r for r in planned["runs"]
+                         if r["airport"] == "BKK" and r["heads"] == 3][0]
+        check("with the three who landed between 06:00 and 06:40 on it",
+              sorted(p["flight"] for p in bangkok_early["passengers"])
+              == ["SQ976", "TG404", "TG404"],
+              [(p["full_name"], p["flight"]) for p in bangkok_early["passengers"]])
+        check("and the bus leaves after the last of them is on the ground, not as it lands",
+              bangkok_early["runs_at"] == "2026-06-30T07:25", bangkok_early["runs_at"])
+        check("a different airport is a different run, however close the times",
+              any(r["airport"] == "DMK" for r in planned["runs"]),
+              [r["airport"] for r in planned["runs"]])
+        check("each run says what it needs and how many seats are spare",
+              bangkok_early["vehicle_label"] == "Car" and bangkok_early["spare_seats"] == 0,
+              {"vehicle": bangkok_early["vehicle_label"], "spare": bangkok_early["spare_seats"]})
+        check("and the departures are still waiting, because only arrivals were planned",
+              all(leg["direction"] == "departure" for leg in planned["unmet"]),
+              {leg["direction"] for leg in planned["unmet"]})
+
+        status, again = call("POST", f"/api/competitions/{comp_id}/transport/plan", staff_token,
+                             {"direction": "arrival"})
+        check("planning the arrivals again finds nothing left to do",
+              status == 400 and "already has a run" in again.get("error", ""), again)
+        status, out = call("POST", f"/api/competitions/{comp_id}/transport/plan", staff_token,
+                           {"direction": "departure"})
+        departure_run = out["runs"][0] if out["runs"] else {}
+        check("the departures plan too, and a departure run leaves well before the flight",
+              out["created"] >= 1
+              and any(r["direction"] == "departure" and r["runs_at"] < "2026-07-07T19:00"
+                      for r in out["runs"]),
+              [(r["direction"], r["runs_at"]) for r in out["runs"]])
+        check("and then nobody is left standing at arrivals",
+              not out["unmet"], out["unmet"][:3])
+
+        run_id = bangkok_early["id"]
+        status, crewed = call("PATCH", f"/api/transport-runs/{run_id}", staff_token,
+                              {"driver": "Khun Somchai", "contact": "+66 81 234 5678",
+                               "status": "confirmed", "vehicle_type": "minibus"})
+        check("a run takes a driver, a number and a confirmation",
+              status == 200 and crewed["driver"] == "Khun Somchai"
+              and crewed["status_label"].startswith("Confirmed"), crewed["status_label"])
+        check("and changing the vehicle changes the seats with it, rather than leaving a trap",
+              crewed["seats"] == 20 and crewed["spare_seats"] == 17,
+              {"seats": crewed["seats"], "spare": crewed["spare_seats"]})
+        status, bad_vehicle = call("PATCH", f"/api/transport-runs/{run_id}", staff_token,
+                                   {"vehicle_type": "helicopter"})
+        check("a vehicle the operator does not run is refused", status == 400, bad_vehicle)
+
+        status, moved = call("PUT", f"/api/transport-runs/{run_id}/passengers", staff_token,
+                             {"participant_ids": [travellers[0]["id"]]})
+        check("somebody who misses a flight comes off the run",
+              moved["heads"] == 1, [p["full_name"] for p in moved["passengers"]])
+        status, orphaned = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
+        check("and is named again as somebody nobody is meeting",
+              len(orphaned["unmet"]) == 2,
+              [(u["full_name"], u["direction"]) for u in orphaned["unmet"]])
+        status, outsider = call("PUT", f"/api/transport-runs/{run_id}/passengers", staff_token,
+                                {"participant_ids": [99999]})
+        check("and somebody who is not at this competition cannot be put on a bus",
+              status == 400 and "not at this competition" in outsider.get("error", ""), outsider)
+
+        status, _ = call("GET", f"/api/competitions/{comp_id}/transport", biz_admin_token)
+        check("a team does not plan the buses", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/transport?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        transport_csv = response.get_data(as_text=True)
+        check("the driver's manifest prints, with the flight beside each name",
+              response.status_code == 200 and "Khun Somchai" in transport_csv
+              and "TG404" in transport_csv, transport_csv[:200])
+        call("DELETE", f"/api/transport-runs/{run_id}", staff_token)
+        status, after = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
+        check("and a run can be taken off the plan again",
+              all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
 
         # --- the duty roster --------------------------------------------------------------
         # "Referee, Referee, Referee, Starter, Starter, Chief Finish Judge,

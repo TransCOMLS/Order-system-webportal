@@ -380,6 +380,41 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+### Transport
+
+Flights were on file — the boarding-pass reader has been putting them there
+since it was built — but meeting them was somebody's spreadsheet. Every team
+sends its arrivals, they land in clumps across a day and a half, and somebody
+has to turn three hundred landing times into a list of buses with a driver, a
+pickup time and a passenger list.
+
+- **Build the plan and the flights group themselves into runs.** Flights into
+  the same airport landing within an hour of each other share a vehicle; the
+  next clump gets its own. The window is a setting, so a meet that would rather
+  wait ninety minutes and send one bus can.
+- **Airport first, then time.** A flight into the other airport landing between
+  two into this one used to split a run that should have held — Don Mueang at
+  09:40 would break up the pair into Suvarnabhumi at 09:20 and 09:55. The
+  flights are bucketed by airport before anything is compared.
+- **The fleet is the smallest one that seats them**, fewest vehicles first and
+  then fewest empty seats: eleven people go in a minibus rather than a coach,
+  two in a car, and forty-six in a coach *and a car* rather than two coaches.
+  Name a vehicle type and that is what is sent.
+- **A run leaves 45 minutes after the aircraft lands**, not at the landing
+  time, because that is what goes on the driver's sheet — bags and immigration
+  come first. A departure run works backwards from the flight instead.
+- **Rebuilding leaves the runs already confirmed with the operator alone.** The
+  plan is a proposal until somebody rings the bus company; after that it is a
+  booking, and a rebuild routes around it.
+- **A run carries a vehicle and a driver, a plate, a meeting point and a
+  note**, moves through planned → confirmed → on the road → done, and can be
+  cancelled without losing who was on it.
+- **Anybody the plan did not pick up is listed** under "Nobody is meeting
+  these", which is the line that matters at 6am: a flight with no run against
+  it is a team standing at arrivals.
+- **The transport sheet prints** — one page per run with its passengers, and a
+  page of the flights nobody is meeting — in all three formats.
+
 ### The public scoreboard
 
 A championship exists to produce a result, and the result is public: it goes on
@@ -1147,7 +1182,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 983 checks: signup for both account types (and that signup
+database and runs 1,007 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1171,8 +1206,9 @@ and the judges' panels that score them, coach cards and the difficulty they
 declare, medal ceremonies and the podium the
 minus one rule leaves, open water from the course to the classification, the
 record book and what a meet does to it, the public scoreboard and what it must
-not leak, the duty roster and the clashes it refuses to write down, and the
-certificates. It makes no network calls.
+not leak, the duty roster and the clashes it refuses to write down, the
+transport plan and the runs it groups flights into, and the certificates. It
+makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
