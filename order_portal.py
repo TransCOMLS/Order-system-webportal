@@ -252,6 +252,10 @@ CREATE TABLE IF NOT EXISTS competitions (
     letter_signatory_title TEXT,
     qualifying_window_months INTEGER,
     qualifying_enforced INTEGER NOT NULL DEFAULT 0,
+    public_page       INTEGER NOT NULL DEFAULT 0,
+    tagline           TEXT,
+    hero_media_id     INTEGER REFERENCES attachments(id),
+    accent_colour     TEXT,
     withdrawal_notice_hours REAL NOT NULL DEFAULT 1,
     withdrawal_free_until TEXT,
     withdrawal_fee    REAL NOT NULL DEFAULT 0,
@@ -431,6 +435,40 @@ CREATE TABLE IF NOT EXISTS run_passengers (
     direction      TEXT NOT NULL DEFAULT 'arrival',
     note           TEXT,
     UNIQUE (run_id, participant_id, direction)
+);
+
+CREATE TABLE IF NOT EXISTS public_blocks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    kind           TEXT NOT NULL,
+    heading        TEXT,
+    body           TEXT,
+    media_id       INTEGER REFERENCES attachments(id),
+    link_url       TEXT,
+    settings       TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_visible     INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS public_media (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    block_id       INTEGER NOT NULL REFERENCES public_blocks(id) ON DELETE CASCADE,
+    attachment_id  INTEGER NOT NULL REFERENCES attachments(id),
+    caption        TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS news_items (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    headline       TEXT NOT NULL,
+    body           TEXT,
+    media_id       INTEGER REFERENCES attachments(id),
+    published_at   TEXT,
+    is_pinned      INTEGER NOT NULL DEFAULT 0,
+    written_by     INTEGER REFERENCES users(id),
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS training_venues (
@@ -1416,6 +1454,9 @@ CREATE INDEX IF NOT EXISTS idx_visa_letters_competition ON visa_letters(competit
 CREATE INDEX IF NOT EXISTS idx_visa_rules_country ON visa_rules(country);
 CREATE INDEX IF NOT EXISTS idx_standards_competition ON qualifying_standards(competition_id);
 CREATE INDEX IF NOT EXISTS idx_training_venues ON training_venues(competition_id);
+CREATE INDEX IF NOT EXISTS idx_public_blocks ON public_blocks(competition_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_public_media ON public_media(block_id);
+CREATE INDEX IF NOT EXISTS idx_news_competition ON news_items(competition_id);
 CREATE INDEX IF NOT EXISTS idx_training_slots ON training_slots(competition_id, slot_date);
 CREATE INDEX IF NOT EXISTS idx_training_requests ON training_requests(competition_id);
 CREATE INDEX IF NOT EXISTS idx_run_passengers ON run_passengers(run_id);
@@ -1561,6 +1602,10 @@ COLUMN_ADDITIONS = {
         ("letter_signatory_title", "TEXT"),
         ("qualifying_window_months", "INTEGER"),
         ("qualifying_enforced", "INTEGER NOT NULL DEFAULT 0"),
+        ("public_page", "INTEGER NOT NULL DEFAULT 0"),
+        ("tagline", "TEXT"),
+        ("hero_media_id", "INTEGER REFERENCES attachments(id)"),
+        ("accent_colour", "TEXT"),
         ("withdrawal_notice_hours", "REAL NOT NULL DEFAULT 1"),
         ("withdrawal_free_until", "TEXT"),
         ("withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
@@ -12488,6 +12533,590 @@ def update_duty(duty_id):
     return jsonify(duty_roster(conn, competition, session))
 
 
+# ---- the public face ----------------------------------------------------------
+#
+# Until now the root of this portal served a sign-in form. That is right for
+# the people who work a meet and wrong for everybody else: a grandmother in
+# another country who wants to know whether her granddaughter made the final
+# met a password box. A championship is a public event, and most of the people
+# who care about it will never have an account.
+#
+# So there are two public surfaces. A landing page that lists the meets, and a
+# page per meet that the organising committee composes itself out of blocks —
+# a photograph, a paragraph, the medal tally, the results as they come in, a
+# video from the stream — arranged in whatever order reads best. That last part
+# is the point: an organising committee that wants its hero picture above the
+# tally rather than below it should not have to ask anybody.
+#
+# Three rules keep it safe, because this is the one part of the system a
+# stranger can reach:
+#
+#   * Media is public only where it has been deliberately put on a public page.
+#     Uploading a passport scan and a pool photograph both make an attachment;
+#     only the one placed in a block can be fetched without signing in.
+#   * A video is an embed from a host on a list, built from an id the portal
+#     parsed out of the URL. Staff paste a link; the portal never renders
+#     markup somebody typed.
+#   * Staff text is escaped and then given paragraphs. A newsletter is not
+#     worth a cross-site scripting hole.
+
+PUBLIC_BLOCKS = {
+    "hero": {"label": "Hero", "about": "A big picture with the meet's name over it.",
+             "media": "one", "body": True},
+    "text": {"label": "Words", "about": "A heading and a few paragraphs.",
+             "media": "none", "body": True},
+    "photo": {"label": "Photograph", "about": "One picture with a caption.",
+              "media": "one", "body": True},
+    "gallery": {"label": "Gallery", "about": "Several pictures in a grid.",
+                "media": "many", "body": False},
+    "video": {"label": "Video", "about": "A clip from YouTube or Vimeo.",
+              "media": "none", "body": True, "link": True},
+    "medals": {"label": "Medal tally", "about": "Live, from the results as they are filed.",
+               "media": "none", "body": False},
+    "results": {"label": "Latest results", "about": "The most recent finals, as they land.",
+                "media": "none", "body": False},
+    "timetable": {"label": "What is on", "about": "The sessions, and what is in each.",
+                  "media": "none", "body": False},
+    "news": {"label": "News", "about": "The latest announcements from the committee.",
+             "media": "none", "body": False},
+    "countdown": {"label": "Countdown", "about": "Days until the meet opens.",
+                  "media": "none", "body": True},
+    "sponsors": {"label": "Sponsors", "about": "A row of logos.",
+                 "media": "many", "body": True},
+}
+# A block that shows results shows nothing until results are published, whatever
+# the page itself is doing — the page can be up months early with a countdown
+# and a photograph while the racing has not happened.
+RESULT_BLOCKS = ("medals", "results")
+PUBLIC_IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp", "image/gif", "image/svg+xml")
+# Hosts a video may come from. Anything else is refused rather than embedded,
+# because an <iframe> pointing wherever somebody pasted is an open door.
+VIDEO_HOSTS = {
+    "youtube": re.compile(r"(?:youtube\.com/(?:watch\?v=|embed/|live/)|youtu\.be/)([\w-]{6,20})"),
+    "vimeo": re.compile(r"vimeo\.com/(?:video/)?(\d{6,12})"),
+}
+
+
+def video_embed(url):
+    """A paste-anything URL turned into one embed we are willing to serve.
+
+    Returns (host, embed_url) or (None, None). The id is pulled out and a fresh
+    URL built from it rather than the given one being passed through, so a link
+    carrying anything else on the end cannot bring it along.
+    """
+    text = (url or "").strip()
+    if not text:
+        return None, None
+    for host, pattern in VIDEO_HOSTS.items():
+        found = pattern.search(text)
+        if not found:
+            continue
+        code = found.group(1)
+        if host == "youtube":
+            return host, f"https://www.youtube-nocookie.com/embed/{code}"
+        return host, f"https://player.vimeo.com/video/{code}"
+    return None, None
+
+
+def public_paragraphs(text):
+    """Staff prose, escaped, then split into paragraphs.
+
+    The escaping is the point and the paragraphs are the courtesy: somebody
+    writing a note about tomorrow's finals presses return twice and expects a
+    gap, and should not have to know what a <p> is.
+    """
+    import html as html_module
+    chunks = [chunk.strip() for chunk in re.split(r"\n\s*\n", (text or "").strip()) if chunk.strip()]
+    return [html_module.escape(chunk).replace("\n", "<br />") for chunk in chunks]
+
+
+def public_media_url(attachment_id):
+    return f"/public/media/{attachment_id}" if attachment_id else None
+
+
+def block_to_json(conn, row, published):
+    """One block, as the public page needs it."""
+    spec = PUBLIC_BLOCKS.get(row["kind"], {})
+    settings = {}
+    if row["settings"]:
+        try:
+            settings = json.loads(row["settings"])
+        except (TypeError, ValueError):
+            settings = {}
+    out = {
+        "id": row["id"], "kind": row["kind"],
+        "label": spec.get("label", row["kind"]),
+        "heading": row["heading"], "body": row["body"],
+        "paragraphs": public_paragraphs(row["body"]) if spec.get("body") else [],
+        "media": public_media_url(row["media_id"]),
+        "link_url": row["link_url"],
+        "gallery": [], "settings": settings,
+        "is_visible": bool(row["is_visible"]),
+        "sort_order": row["sort_order"],
+        "needs_results": row["kind"] in RESULT_BLOCKS,
+        "live": row["kind"] not in ("hero", "text", "photo", "gallery", "video", "sponsors"),
+    }
+    if spec.get("media") == "many":
+        out["gallery"] = [
+            {"id": m["id"], "url": public_media_url(m["attachment_id"]), "caption": m["caption"]}
+            for m in conn.execute(
+                "SELECT * FROM public_media WHERE block_id = ? ORDER BY sort_order, id",
+                (row["id"],))]
+    if row["kind"] == "video":
+        host, embed = video_embed(row["link_url"])
+        out["video_host"], out["video_embed"] = host, embed
+    if row["kind"] in RESULT_BLOCKS and not published:
+        out["waiting"] = "Results are not published yet"
+    return out
+
+
+def public_media_is_public(conn, attachment_id):
+    """Is this attachment on a public page of a meet whose page is up?
+
+    The whole of the public media rule lives in this one query, so there is one
+    place to read and one place to get it right. An attachment is reachable
+    without a login only if a visible block, a gallery entry, a news item or a
+    competition's own hero points at it, and the meet's page is published.
+    """
+    return bool(conn.execute(
+        """SELECT 1 FROM competitions c WHERE c.public_page = 1 AND (
+                c.hero_media_id = :a
+                OR EXISTS (SELECT 1 FROM public_blocks b WHERE b.competition_id = c.id
+                           AND b.is_visible = 1 AND b.media_id = :a)
+                OR EXISTS (SELECT 1 FROM public_blocks b JOIN public_media m ON m.block_id = b.id
+                           WHERE b.competition_id = c.id AND b.is_visible = 1
+                           AND m.attachment_id = :a)
+                OR EXISTS (SELECT 1 FROM news_items n WHERE n.competition_id = c.id
+                           AND n.published_at IS NOT NULL AND n.media_id = :a))
+           LIMIT 1""", {"a": attachment_id}).fetchone())
+
+
+def news_to_json(row, conn=None):
+    return {
+        "id": row["id"], "headline": row["headline"], "body": row["body"],
+        "paragraphs": public_paragraphs(row["body"]),
+        "media": public_media_url(row["media_id"]),
+        "published_at": row["published_at"], "is_pinned": bool(row["is_pinned"]),
+        "written_by": (conn.execute("SELECT name FROM users WHERE id = ?",
+                                    (row["written_by"],)).fetchone() or {"name": None})["name"]
+        if conn and row["written_by"] else None,
+    }
+
+
+def public_competition_card(row):
+    """A meet as the landing page shows it."""
+    return {
+        "id": row["id"], "name": row["name"], "short_name": row["short_name"],
+        "tagline": row["tagline"], "venue": row["venue"], "city": row["city"],
+        "country": row["country"], "start_date": row["start_date"], "end_date": row["end_date"],
+        "hero": public_media_url(row["hero_media_id"]),
+        "accent": row["accent_colour"] or None,
+        "results_published": bool(row["results_published"]),
+        "status": row["status"],
+    }
+
+
+@app.get("/api/public/meets")
+def public_competition_list():
+    """Every meet with its page turned on. No sign-in, no account, no cookie."""
+    conn = db()
+    rows = conn.execute(
+        """SELECT * FROM competitions WHERE public_page = 1
+           ORDER BY start_date IS NULL, start_date DESC, id DESC""").fetchall()
+    today = date.today().isoformat()
+    cards = [public_competition_card(row) for row in rows]
+    for card in cards:
+        if card["start_date"] and card["end_date"]:
+            card["when"] = ("now" if card["start_date"] <= today <= card["end_date"]
+                            else "past" if card["end_date"] < today else "soon")
+        else:
+            card["when"] = "soon"
+    return jsonify({"items": cards,
+                    "on_now": [c for c in cards if c["when"] == "now"],
+                    "company": {"name": COMPANY["name"], "email": COMPANY["email"]},
+                    "system": {"name": SYSTEM["name"], "short": SYSTEM["short"]}})
+
+
+@app.get("/api/public/meets/<int:competition_id>")
+def public_competition_page(competition_id):
+    """One meet's page: the blocks the committee arranged, in their order."""
+    conn = db()
+    row = conn.execute("SELECT * FROM competitions WHERE id = ? AND public_page = 1",
+                       (competition_id,)).fetchone()
+    if not row:
+        raise NotFound("No public page for that competition")
+    published = bool(row["results_published"])
+    blocks = [block_to_json(conn, b, published) for b in conn.execute(
+        """SELECT * FROM public_blocks WHERE competition_id = ? AND is_visible = 1
+           ORDER BY sort_order, id""", (competition_id,))]
+    news = [news_to_json(n, conn) for n in conn.execute(
+        """SELECT * FROM news_items WHERE competition_id = ? AND published_at IS NOT NULL
+           ORDER BY is_pinned DESC, published_at DESC LIMIT 12""", (competition_id,))]
+    # The live blocks are not filled in here. They are fetched by the page from
+    # the public endpoints the scoreboard already uses, so there is exactly one
+    # definition of what a result may say about a person and one place to get
+    # it right — rather than a second copy that drifts.
+    return jsonify({
+        "competition": public_competition_card(row),
+        "blocks": blocks,
+        "news": news,
+        "results_published": published,
+        "system": {"name": SYSTEM["name"], "short": SYSTEM["short"]},
+        "company": {"name": COMPANY["name"], "email": COMPANY["email"]},
+    })
+
+
+@app.get("/public/media/<int:attachment_id>")
+def public_media(attachment_id):
+    """An image that has been put on a public page, and nothing else.
+
+    A 404 rather than a 403 for everything else: whether an attachment exists
+    is not a stranger's business either.
+    """
+    conn = db()
+    if not public_media_is_public(conn, attachment_id):
+        raise NotFound("No such image")
+    row = conn.execute("SELECT * FROM attachments WHERE id = ?", (attachment_id,)).fetchone()
+    if not row or row["content_type"] not in PUBLIC_IMAGE_TYPES:
+        raise NotFound("No such image")
+    return Response(row["content"], mimetype=row["content_type"], headers={
+        "Content-Disposition": f'inline; filename="{row["filename"]}"',
+        # A photograph on a public page does not change; let the browser keep it.
+        "Cache-Control": "public, max-age=86400",
+    })
+
+
+
+@app.get("/api/competitions/<int:competition_id>/page")
+@require_auth
+@require_role(*STAFF_ROLES)
+def get_public_page(competition_id):
+    """The page as staff edit it — every block, hidden ones included."""
+    conn = db()
+    row = load_competition(conn, competition_id)
+    blocks = [block_to_json(conn, b, bool(row["results_published"])) for b in conn.execute(
+        """SELECT * FROM public_blocks WHERE competition_id = ?
+           ORDER BY sort_order, id""", (competition_id,))]
+    news = [news_to_json(n, conn) for n in conn.execute(
+        "SELECT * FROM news_items WHERE competition_id = ? ORDER BY created_at DESC",
+        (competition_id,))]
+    return jsonify({
+        "public_page": bool(row["public_page"]),
+        "tagline": row["tagline"], "accent_colour": row["accent_colour"],
+        "hero": public_media_url(row["hero_media_id"]),
+        "results_published": bool(row["results_published"]),
+        "blocks": blocks, "news": news,
+        "kinds": [{"code": code, **spec} for code, spec in PUBLIC_BLOCKS.items()],
+        "url": f"/live.html?id={competition_id}",
+    })
+
+
+@app.post("/api/competitions/<int:competition_id>/page/blocks")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_public_block(competition_id):
+    """Put a block on the page. New blocks go on the end; order is changed after."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    kind = (data.get("kind") or "").strip()
+    if kind not in PUBLIC_BLOCKS:
+        raise ApiError(f"A block is one of: {', '.join(PUBLIC_BLOCKS)}")
+    link = clean_text(data.get("link_url"), max_length=500) or None
+    if kind == "video" and link:
+        host, _embed = video_embed(link)
+        if not host:
+            raise ApiError("A video has to be a YouTube or Vimeo link — "
+                           "those are the two this portal will embed")
+    last = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM public_blocks WHERE competition_id = ?",
+        (competition_id,)).fetchone()["n"]
+    conn.execute(
+        """INSERT INTO public_blocks (competition_id, kind, heading, body, link_url,
+                                      settings, sort_order)
+           VALUES (?,?,?,?,?,?,?)""",
+        (competition_id, kind, clean_text(data.get("heading"), max_length=160) or None,
+         clean_text(data.get("body"), max_length=6000) or None, link,
+         json.dumps(data.get("settings") or {}), last + 10))
+    block_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "page.block.add", "competition", competition_id, kind)
+    conn.commit()
+    row = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, row, False)), 201
+
+
+@app.patch("/api/page-blocks/<int:block_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_public_block(block_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the page")
+    data = body()
+    fields, args = [], []
+    if "heading" in data:
+        fields.append("heading = ?")
+        args.append(clean_text(data.get("heading"), max_length=160) or None)
+    if "body" in data:
+        fields.append("body = ?")
+        args.append(clean_text(data.get("body"), max_length=6000) or None)
+    if "link_url" in data:
+        link = clean_text(data.get("link_url"), max_length=500) or None
+        if row["kind"] == "video" and link and not video_embed(link)[0]:
+            raise ApiError("A video has to be a YouTube or Vimeo link")
+        fields.append("link_url = ?")
+        args.append(link)
+    if "is_visible" in data:
+        fields.append("is_visible = ?")
+        args.append(1 if data["is_visible"] else 0)
+    if "settings" in data:
+        fields.append("settings = ?")
+        args.append(json.dumps(data.get("settings") or {}))
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE public_blocks SET {', '.join(fields)} WHERE id = ?", args + [block_id])
+    audit(conn, "page.block", "competition", row["competition_id"], f"block {block_id}")
+    conn.commit()
+    after = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, after, False))
+
+
+@app.put("/api/competitions/<int:competition_id>/page/order")
+@require_auth
+@require_role(*STAFF_ROLES)
+def reorder_public_page(competition_id):
+    """The whole running order at once.
+
+    Sent as a list of block ids in the order they should read. Taking the list
+    rather than a pair of ids means a drag that moves one block three places
+    does not become three separate writes that could half-apply.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    wanted = body().get("blocks") or []
+    mine = {row["id"] for row in conn.execute(
+        "SELECT id FROM public_blocks WHERE competition_id = ?", (competition_id,))}
+    if set(wanted) != mine:
+        raise ApiError("Send every block of this page exactly once, in the order you want it")
+    for position, block_id in enumerate(wanted, start=1):
+        conn.execute("UPDATE public_blocks SET sort_order = ? WHERE id = ?",
+                     (position * 10, block_id))
+    audit(conn, "page.order", "competition", competition_id, f"{len(wanted)} block(s)")
+    conn.commit()
+    return jsonify({"blocks": [block_to_json(conn, b, False) for b in conn.execute(
+        "SELECT * FROM public_blocks WHERE competition_id = ? ORDER BY sort_order, id",
+        (competition_id,))]})
+
+
+@app.delete("/api/page-blocks/<int:block_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_public_block(block_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the page")
+    conn.execute("DELETE FROM public_media WHERE block_id = ?", (block_id,))
+    conn.execute("DELETE FROM public_blocks WHERE id = ?", (block_id,))
+    audit(conn, "page.block.delete", "competition", row["competition_id"], row["kind"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/page-blocks/<int:block_id>/media")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_block_media(block_id):
+    """A picture onto a block. Pictures only — this is a page, not a file store."""
+    conn = db()
+    row = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the page")
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                             kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("A page takes a picture — JPEG, PNG, WebP, GIF or SVG")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?",
+                 (row["competition_id"], stored["id"]))
+    spec = PUBLIC_BLOCKS.get(row["kind"], {})
+    if spec.get("media") == "many":
+        last = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) AS n FROM public_media WHERE block_id = ?",
+            (block_id,)).fetchone()["n"]
+        conn.execute(
+            "INSERT INTO public_media (block_id, attachment_id, caption, sort_order) "
+            "VALUES (?,?,?,?)",
+            (block_id, stored["id"], clean_text(request.form.get("caption"), max_length=200)
+             or None, last + 10))
+    else:
+        conn.execute("UPDATE public_blocks SET media_id = ? WHERE id = ?",
+                     (stored["id"], block_id))
+    audit(conn, "page.media", "competition", row["competition_id"], stored["filename"])
+    conn.commit()
+    after = conn.execute("SELECT * FROM public_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, after, False)), 201
+
+
+@app.delete("/api/page-media/<int:media_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_block_media(media_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM public_media WHERE id = ?", (media_id,)).fetchone()
+    if not row:
+        raise NotFound("That picture isn't on the page")
+    conn.execute("DELETE FROM public_media WHERE id = ?", (media_id,))
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.patch("/api/competitions/<int:competition_id>/page")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_public_page(competition_id):
+    """Turn the page on, and set the things that sit above the blocks.
+
+    Turning it on is deliberate and separate from publishing results: a
+    committee wants the page up months early with a countdown and a photograph
+    while the racing has not happened.
+    """
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    fields, args = [], []
+    if "public_page" in data:
+        fields.append("public_page = ?")
+        args.append(1 if data["public_page"] else 0)
+    if "tagline" in data:
+        fields.append("tagline = ?")
+        args.append(clean_text(data.get("tagline"), max_length=200) or None)
+    if "accent_colour" in data:
+        colour = (clean_text(data.get("accent_colour"), max_length=9) or "").strip()
+        if colour and not re.fullmatch(r"#[0-9A-Fa-f]{6}", colour):
+            raise ApiError("A colour is a hex value like #0C5C61")
+        fields.append("accent_colour = ?")
+        args.append(colour or None)
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE competitions SET {', '.join(fields)} WHERE id = ?",
+                 args + [competition_id])
+    audit(conn, "page.settings", "competition", competition_id,
+          "on" if data.get("public_page") else "")
+    conn.commit()
+    return get_public_page(competition_id)
+
+
+@app.post("/api/competitions/<int:competition_id>/page/hero")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_page_hero(competition_id):
+    conn = db()
+    load_competition(conn, competition_id)
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("A hero takes a picture — JPEG, PNG, WebP, GIF or SVG")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?",
+                 (competition_id, stored["id"]))
+    conn.execute("UPDATE competitions SET hero_media_id = ? WHERE id = ?",
+                 (stored["id"], competition_id))
+    audit(conn, "page.hero", "competition", competition_id, stored["filename"])
+    conn.commit()
+    return jsonify({"hero": public_media_url(stored["id"])}), 201
+
+
+@app.post("/api/competitions/<int:competition_id>/news")
+@require_auth
+@require_role(*STAFF_ROLES)
+def add_news(competition_id):
+    """An announcement. Written now, published when somebody says so."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = body()
+    headline = clean_text(data.get("headline"), "Headline", required=True, max_length=200)
+    published = data.get("publish")
+    conn.execute(
+        """INSERT INTO news_items (competition_id, headline, body, published_at, is_pinned,
+                                   written_by)
+           VALUES (?,?,?,?,?,?)""",
+        (competition_id, headline, clean_text(data.get("body"), max_length=8000) or None,
+         utc_now().isoformat(timespec="seconds") if published else None,
+         1 if data.get("is_pinned") else 0, g.current_user["sub"]))
+    news_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "news.add", "competition", competition_id, headline)
+    conn.commit()
+    row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    return jsonify(news_to_json(row, conn)), 201
+
+
+@app.patch("/api/news/<int:news_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_news(news_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    if not row:
+        raise NotFound("That announcement isn't on file")
+    data = body()
+    fields, args = [], []
+    for key, limit in (("headline", 200), ("body", 8000)):
+        if key in data:
+            fields.append(f"{key} = ?")
+            args.append(clean_text(data.get(key), max_length=limit) or None)
+    if "publish" in data:
+        fields.append("published_at = ?")
+        args.append(utc_now().isoformat(timespec="seconds") if data["publish"] else None)
+    if "is_pinned" in data:
+        fields.append("is_pinned = ?")
+        args.append(1 if data["is_pinned"] else 0)
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE news_items SET {', '.join(fields)} WHERE id = ?", args + [news_id])
+    audit(conn, "news", "competition", row["competition_id"], f"news {news_id}")
+    conn.commit()
+    after = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    return jsonify(news_to_json(after, conn))
+
+
+@app.post("/api/news/<int:news_id>/image")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_news_image(news_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    if not row:
+        raise NotFound("That announcement isn't on file")
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("An announcement takes a picture — JPEG, PNG, WebP, GIF or SVG")
+    conn.execute("UPDATE attachments SET competition_id = ? WHERE id = ?",
+                 (row["competition_id"], stored["id"]))
+    conn.execute("UPDATE news_items SET media_id = ? WHERE id = ?", (stored["id"], news_id))
+    conn.commit()
+    after = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    return jsonify(news_to_json(after, conn)), 201
+
+
+@app.delete("/api/news/<int:news_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_news(news_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    if not row:
+        raise NotFound("That announcement isn't on file")
+    conn.execute("DELETE FROM news_items WHERE id = ?", (news_id,))
+    audit(conn, "news.delete", "competition", row["competition_id"], row["headline"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+
 # ---- the public scoreboard ----------------------------------------------------
 #
 # A championship exists to produce a result, and the result is public: it goes
@@ -12531,6 +13160,22 @@ def load_published_competition(competition_id):
     row = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
     if not row or not row["results_published"]:
         raise NotFound("No published results for that competition")
+    return conn, row
+
+
+def load_visible_competition(competition_id):
+    """A competition whose *schedule* anybody may read, or a 404.
+
+    Wider than load_published_competition on purpose. Results are published once
+    the racing is over and the referee is content; the timetable and the start
+    lists are what a family reads the week before, when no result exists yet.
+    So a meet with its public page up exposes those two, and only those two,
+    ahead of its results.
+    """
+    conn = db()
+    row = conn.execute("SELECT * FROM competitions WHERE id = ?", (competition_id,)).fetchone()
+    if not row or not (row["results_published"] or row["public_page"]):
+        raise NotFound("Nothing published for that competition")
     return conn, row
 
 
@@ -12639,7 +13284,7 @@ def public_medals(competition_id):
 @app.get("/api/public/competitions/<int:competition_id>/start-lists")
 def public_start_lists(competition_id):
     """Heats and lanes, which is what a spectator reads before a race."""
-    conn, competition = load_published_competition(competition_id)
+    conn, competition = load_visible_competition(competition_id)
     clauses, params = ["h.competition_id = ?"], [competition_id]
     if request.args.get("event_id", "").isdigit():
         clauses.append("h.competition_event_id = ?")
@@ -12679,7 +13324,7 @@ def public_start_lists(competition_id):
 @app.get("/api/public/competitions/<int:competition_id>/timetable")
 def public_timetable(competition_id):
     """When each session starts and what is in it."""
-    conn, competition = load_published_competition(competition_id)
+    conn, competition = load_visible_competition(competition_id)
     sessions = load_sessions(conn, competition_id)
     by_session = {}
     for row in conn.execute(
@@ -24033,6 +24678,75 @@ TRANSLATIONS = {
         "Add age group": "เพิ่มรุ่นอายุ",
         "Add an account": "เพิ่มบัญชี",
         "Add an element": "เพิ่มท่า",
+        # The public face: the landing page, a meet's own page, and the pane
+        # staff arrange them in. These are the strings a spectator reads, so
+        # they matter more than most — most of the people looking at them will
+        # never see any other part of this system.
+        "Championships": "การแข่งขันชิงแชมป์",
+        # The prose on the public pages is translated even though prose
+        # elsewhere is not: these few sentences are the front door, and the
+        # people reading them are the least likely of anyone here to read
+        # English. They are short enough to hold in a dictionary honestly.
+        "Results are not published yet": "ยังไม่ได้เผยแพร่ผลการแข่งขัน",
+        "Championship results, medal tallies and news.":
+            "ผลการแข่งขัน ตารางเหรียญ และข่าวสาร",
+        "Results, medal tallies and what is on each day. No sign-in needed — these pages are for everyone.":
+            "ผลการแข่งขัน ตารางเหรียญ และรายการแข่งขันของแต่ละวัน "
+            "ไม่ต้องเข้าสู่ระบบ — หน้าเหล่านี้เปิดให้ทุกคน",
+        "Federations and customers sign in to register a team, enter athletes, book rooms and travel, and see their invoices.":
+            "สมาคมและลูกค้าเข้าสู่ระบบเพื่อลงทะเบียนทีม ส่งรายชื่อนักกีฬา "
+            "จองห้องพักและการเดินทาง และดูใบแจ้งหนี้ของตน",
+        "is on now — results as they are filed.":
+            "กำลังแข่งขันอยู่ — ผลจะขึ้นทันทีที่บันทึก",
+        "On now": "กำลังแข่งขัน",
+        "Racing today": "แข่งขันวันนี้",
+        "Racing now": "กำลังแข่งขันอยู่",
+        "Taking part?": "เข้าร่วมแข่งขันหรือไม่?",
+        "I have a registration code": "ฉันมีรหัสลงทะเบียน",
+        "Full results": "ผลการแข่งขันทั้งหมด",
+        "Every result": "ผลการแข่งขันทุกรายการ",
+        "Latest results": "ผลล่าสุด",
+        "What is on": "กำหนดการแข่งขัน",
+        "Countdown": "นับถอยหลัง",
+        "Sponsors": "ผู้สนับสนุน",
+        "Opening": "วันเปิดการแข่งขัน",
+        "days to go": "วันก่อนเริ่มแข่ง",
+        "day to go": "วันก่อนเริ่มแข่ง",
+        "Finished": "จบการแข่งขันแล้ว",
+        "Dates to be confirmed.": "รอยืนยันวันแข่งขัน",
+        "No medals decided yet.": "ยังไม่มีการตัดสินเหรียญ",
+        "No results filed yet.": "ยังไม่มีการบันทึกผลการแข่งขัน",
+        "The timetable is not up yet.": "ยังไม่มีกำหนดการแข่งขัน",
+        "No announcements yet.": "ยังไม่มีประกาศ",
+        "No photographs yet.": "ยังไม่มีรูปภาพ",
+        "No championship pages are up yet.": "ยังไม่มีหน้าการแข่งขันที่เผยแพร่",
+        "This page has not been filled in yet.": "ยังไม่ได้จัดทำหน้านี้",
+        "Public page": "หน้าสาธารณะ",
+        "The page the public sees": "หน้าที่ผู้ชมทั่วไปเห็น",
+        "Open it": "เปิดดู",
+        "Page": "หน้า",
+        "Colour": "สี",
+        "Blocks": "บล็อก",
+        "Add block": "เพิ่มบล็อก",
+        "Add picture": "เพิ่มรูปภาพ",
+        "Add announcement": "เพิ่มประกาศ",
+        "Save this block": "บันทึกบล็อกนี้",
+        "Set the banner photograph": "ตั้งภาพแบนเนอร์",
+        "One line under the name": "ข้อความหนึ่งบรรทัดใต้ชื่อ",
+        "Video link": "ลิงก์วิดีโอ",
+        "Heading": "หัวข้อ",
+        "Headline": "พาดหัวข่าว",
+        "The announcement": "เนื้อหาประกาศ",
+        "Publish it now": "เผยแพร่ทันที",
+        "Unpublish": "ยกเลิกการเผยแพร่",
+        "Hide": "ซ่อน",
+        "Show": "แสดง",
+        # The kinds of block, as they read in the picker.
+        "Hero": "แบนเนอร์หลัก",
+        "Words": "ข้อความบรรยาย",
+        "Photograph": "รูปภาพ",
+        "Gallery": "แกลเลอรีภาพ",
+        "Video": "วิดีโอ",
         "Add entry": "เพิ่มรายการที่ส่ง",
         "Add people": "เพิ่มบุคคล",
         "Add price": "เพิ่มราคา",
@@ -24415,7 +25129,8 @@ def thai_collisions(table):
                   {"Female", "Women"}, {"Male", "Men"}, {"People", "Person"},
                   {"Entries closed", "Entries close"}, {"Cannot tell", "Nobody can tell"},
                   {"Add", "Add them"}, {"Notes", "Note"}, {"Files", "File"},
-                  {"Contact person", "Contact"}]
+                  {"Contact person", "Contact"},
+                  {"days to go", "day to go"}]
 
     def plainly(word):
         # Entry/Entries and category/categories are one word in Thai as surely
@@ -24501,6 +25216,113 @@ body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-
    words, so the browser is told to break on syllables rather than anywhere. */
 :root[lang="th"] body { line-height: 1.75; word-break: normal; line-break: loose; }
 :root[lang="th"] .badge, :root[lang="th"] .stat-value { line-height: 1.6; }
+
+/* ---------- the public face ----------
+ * A spectator page is read on a phone, in a stand, by somebody who has never
+ * seen this system and never will again. It gets its own wider measures, its
+ * own type scale and a hero that can carry a photograph, and it takes the
+ * meet's own accent colour so two championships do not look like the same
+ * website with the names changed. */
+.pub { --pub-accent: #0C5C61; }
+.pub-hero { position: relative; min-height: 340px; display: flex; align-items: flex-end;
+  background: var(--pub-accent); background-size: cover; background-position: center;
+  color: #fff; overflow: hidden; }
+.pub-hero::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(to top, rgba(0,0,0,.78) 0%, rgba(0,0,0,.30) 55%, rgba(0,0,0,.12) 100%); }
+.pub-hero-inner { position: relative; z-index: 1; padding: 34px 26px 30px; width: 100%;
+  max-width: 1120px; margin: 0 auto; }
+.pub-hero h1 { font-size: clamp(30px, 6vw, 54px); line-height: 1.04; margin: 0 0 8px;
+  text-shadow: 0 1px 12px rgba(0,0,0,.35); }
+.pub-hero .pub-when { font-size: 15px; opacity: .92; }
+.pub-hero .pub-tagline { font-size: clamp(16px, 2.4vw, 20px); opacity: .95; margin-top: 10px;
+  max-width: 44ch; }
+.pub-live { display: inline-flex; align-items: center; gap: 7px; background: #C2371F; color: #fff;
+  border-radius: 100px; padding: 3px 12px; font-size: 12.5px; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; margin-bottom: 12px; }
+.pub-live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #fff; }
+.pub-wrap { max-width: 1120px; margin: 0 auto; padding-inline: 20px; }
+.pub-block { padding-block: 40px; border-bottom: 1px solid var(--border); }
+/* The last block before the footer would otherwise draw its own rule right
+ * above the footer's, which reads as a mistake rather than a division. */
+.pub-block:last-child, .pub-wrap > .pub-block:last-of-type { border-bottom: none; }
+.pub-block h2 { font-size: clamp(22px, 3.2vw, 30px); margin: 0 0 14px; }
+.pub-block p { font-size: 17px; line-height: 1.65; max-width: 64ch; margin: 0 0 12px; }
+.pub-figure { margin: 0; }
+.pub-figure img { width: 100%; height: auto; display: block; border-radius: 6px; }
+.pub-figure figcaption { font-size: 14px; color: var(--muted); margin-top: 8px; }
+.pub-gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 12px; }
+.pub-gallery img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 6px;
+  display: block; }
+.pub-embed { position: relative; width: 100%; aspect-ratio: 16 / 9; border-radius: 6px;
+  overflow: hidden; background: #000; }
+.pub-embed iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+.pub-sponsors { display: flex; flex-wrap: wrap; gap: 26px; align-items: center; }
+.pub-sponsors img { max-height: 54px; width: auto; }
+.pub-count { display: flex; gap: 22px; flex-wrap: wrap; }
+.pub-count div { text-align: center; }
+.pub-count { gap: 34px; }
+.pub-count b { display: block; font-size: clamp(34px, 7vw, 56px); line-height: 1;
+  color: var(--pub-accent); font-variant-numeric: tabular-nums; }
+.pub-count .small b { font-size: clamp(19px, 3vw, 26px); padding-block: 12px 4px; }
+.pub-count span { font-size: 13px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .08em; }
+.pub-medals td.flagcell { font-weight: 600; }
+.pub-medals .g, .pub-medals .s, .pub-medals .b { font-variant-numeric: tabular-nums;
+  text-align: right; }
+.pub-news { display: grid; gap: 18px; }
+.pub-news article { display: grid; grid-template-columns: 160px 1fr; gap: 16px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  overflow: hidden; }
+.pub-news article.noimg { grid-template-columns: 1fr; }
+.pub-news img { width: 100%; height: 100%; min-height: 120px; object-fit: cover; display: block; }
+.pub-news .pub-news-body { padding: 16px 18px; }
+.pub-news h3 { margin: 0 0 6px; font-size: 19px; color: var(--ink); font-weight: 600; }
+.pub-news time { font-size: 13px; color: var(--muted); }
+.pub-meets { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 18px; }
+.pub-meet { display: block; color: inherit; text-decoration: none; border-radius: 10px;
+  overflow: hidden; border: 1px solid var(--border); background: var(--surface);
+  transition: transform .12s ease, box-shadow .12s ease; }
+.pub-meet:hover { transform: translateY(-2px); box-shadow: 0 6px 18px rgba(0,0,0,.1); }
+.pub-meet .shot { aspect-ratio: 16 / 9; background: #DCE5E4; background-size: cover;
+  background-position: center; display: block; }
+.pub-meet .meat { padding: 15px 17px 17px; }
+.pub-meet h3 { margin: 0 0 5px; font-size: 19px; color: var(--ink); font-weight: 600; }
+.pub-meet .muted { font-size: 14px; }
+.pub-foot { padding-block: 34px 48px; color: var(--muted); font-size: 14px;
+  border-top: 1px solid var(--border); margin-top: 20px; }
+.pp-thumbs { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.pp-thumb { display: grid; gap: 4px; justify-items: center; }
+.pp-thumb img { width: 110px; height: 82px; object-fit: cover; border-radius: 5px;
+  border: 1px solid var(--border); display: block; }
+.pub-jump { display: flex; gap: 6px; flex-wrap: wrap; overflow-x: auto; background: var(--surface);
+  border-bottom: 1px solid var(--border); padding: 10px 20px; }
+.pub-jump a { font-size: 13.5px; padding: 4px 11px; border-radius: 100px; background: var(--bg);
+  white-space: nowrap; }
+.pub-result { margin-bottom: 18px; }
+.pub-result h3 { color: var(--ink); font-size: 17px; margin-bottom: 6px; font-weight: 600; }
+.pub-podium { list-style: none; margin: 0; padding: 0; counter-reset: place; }
+.pub-podium li { display: grid; grid-template-columns: 24px 1fr auto auto; gap: 10px;
+  align-items: baseline; padding: 5px 0; border-bottom: 1px solid var(--border); }
+.pub-podium li::before { counter-increment: place; content: counter(place); color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+.pub-podium li:nth-child(1)::before { content: "\1F947"; }
+.pub-podium li:nth-child(2)::before { content: "\1F948"; }
+.pub-podium li:nth-child(3)::before { content: "\1F949"; }
+.pub-session { border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+  padding: 14px 16px; margin-bottom: 12px; }
+.pub-session.on { border-color: var(--pub-accent); border-left-width: 4px; }
+.pub-session-head { display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline;
+  margin-bottom: 8px; }
+.pub-events { margin: 0; padding-left: 18px; columns: 2; column-gap: 26px; font-size: 14.5px; }
+.pub-events li { break-inside: avoid; padding: 2px 0; }
+@media (max-width: 620px) { .pub-events { columns: 1; } }
+@media (max-width: 620px) {
+  .pub-news article { grid-template-columns: 1fr; }
+  .pub-news img { min-height: 170px; }
+  .pub-hero { min-height: 260px; }
+}
 .lang-switch { display: inline-flex; gap: 2px; margin-left: 10px; border: 1px solid var(--border); border-radius: 100px; padding: 2px; }
 .lang-float { position: fixed; top: 14px; right: 16px; z-index: 50; }
 .lang-float .lang-switch { background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,.08); }
@@ -24520,8 +25342,9 @@ code { background: #F2F1EC; padding: 1px 5px; border-radius: 4px; font-size: 13p
 .page-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; gap: 12px; flex-wrap: wrap; }
 button, .btn { font: inherit; cursor: pointer; border: 1px solid var(--border); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 8px 14px; }
 button:hover, .btn:hover { border-color: #C9C6BA; }
-button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-button.primary:hover { opacity: 0.92; }
+button.primary, .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+button.primary:hover, .btn.primary:hover { opacity: 0.92; }
+.btn.primary:hover { text-decoration: none; }
 button.danger { color: var(--danger); border-color: #E7C9C9; }
 button.small { padding: 5px 10px; font-size: 13px; }
 button.link { border: none; background: none; color: var(--accent); padding: 0; }
@@ -28117,6 +28940,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
+      <button data-pane="publicpage">Public page</button>
     </div>
 
     <div id="pane-overview">
@@ -28978,6 +29802,59 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card"><div class="card-head"><h2>Registered teams</h2>
         <a class="btn small" id="entries-csv" href="#">Entries (CSV)</a></div>
         <div id="teams-list"></div></div>
+    </div>
+
+    <div id="pane-publicpage" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>The page the public sees</h2>
+          <a class="btn small" id="pp-view" href="#" target="_blank">Open it</a></div>
+        <p class="muted" style="margin-top:-6px;">Turning the page on is separate from publishing results.
+          Put the page up months early with a photograph and a countdown; the medal tally and the results
+          fill themselves in when the racing starts.</p>
+        <div id="pp-error" class="field-error" style="display:none"></div>
+        <div class="grid-2">
+          <div><label for="pp-on">Page</label>
+            <select id="pp-on"><option value="0">Off &mdash; nobody outside can see it</option>
+              <option value="1">On &mdash; anybody can read it</option></select></div>
+          <div><label for="pp-accent">Colour</label>
+            <input id="pp-accent" type="text" placeholder="#0C5C61" /></div>
+        </div>
+        <label for="pp-tagline">One line under the name</label>
+        <input id="pp-tagline" type="text" maxlength="200"
+               placeholder="e.g. Four days of racing at the Rajamangala Aquatic Centre" />
+        <div class="actions"><button class="small primary" id="pp-save">Save</button>
+          <span class="muted" id="pp-saved"></span></div>
+        <div class="toolbar" style="margin-top:10px;">
+          <input type="file" id="pp-hero-file" accept="image/*" />
+          <button class="small" id="pp-hero-btn">Set the banner photograph</button>
+        </div>
+        <div id="pp-hero"></div>
+      </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>Blocks</h2><span class="muted">Top to bottom, as the page reads</span></div>
+        <div class="toolbar">
+          <select id="pp-kind" class="grow"></select>
+          <button class="small primary" id="pp-add">Add block</button>
+        </div>
+        <div class="muted" id="pp-kind-about" style="font-size:12.5px;margin:-6px 0 10px;"></div>
+        <div id="pp-blocks"></div>
+      </div>
+
+      <div class="card section-title">
+        <div class="card-head"><h2>News</h2><span class="muted">Shown by a News block</span></div>
+        <label for="pp-news-head">Headline</label>
+        <input id="pp-news-head" type="text" maxlength="200" placeholder="e.g. Session 3 starts an hour later" />
+        <label for="pp-news-body">The announcement</label>
+        <textarea id="pp-news-body" rows="4"
+                  placeholder="Leave a blank line between paragraphs."></textarea>
+        <div class="actions">
+          <label class="inline"><input type="checkbox" id="pp-news-publish" checked /> Publish it now</label>
+          <button class="small primary" id="pp-news-add">Add announcement</button>
+        </div>
+        <div id="pp-news-error" class="field-error" style="display:none"></div>
+        <div id="pp-news"></div>
+      </div>
     </div>
   </div>
   <script>/*API_JS_PLACEHOLDER*/</script>
@@ -30893,6 +31770,196 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       show("wd-cancel-actions", review.below.some((e) => !e.already_cancelled));
     }
 
+    /* ---------- the public page ---------- */
+    let publicPage = null;
+
+    async function loadPublicPage() {
+      publicPage = await api(`/api/competitions/${competitionId}/page`);
+      $("pp-view").href = publicPage.url;
+      $("pp-on").value = publicPage.public_page ? "1" : "0";
+      $("pp-tagline").value = publicPage.tagline || "";
+      $("pp-accent").value = publicPage.accent_colour || "";
+      $("pp-hero").innerHTML = publicPage.hero
+        ? `<img src="${esc(publicPage.hero)}" alt="" style="max-width:420px;width:100%;border-radius:6px;margin-top:10px;" />`
+        : `<div class="muted" style="margin-top:8px;">No banner photograph yet. Without one the page uses the meet's colour.</div>`;
+      if (!$("pp-kind").options.length) {
+        $("pp-kind").innerHTML = publicPage.kinds.map((k) =>
+          `<option value="${esc(k.code)}">${esc(k.label)}</option>`).join("");
+        describeKind();
+      }
+      renderPublicBlocks();
+      renderPublicNews();
+    }
+
+    function describeKind() {
+      const picked = (publicPage.kinds || []).find((k) => k.code === $("pp-kind").value);
+      $("pp-kind-about").textContent = picked ? picked.about : "";
+    }
+
+    function blockEditor(block, index, total) {
+      const spec = (publicPage.kinds || []).find((k) => k.code === block.kind) || {};
+      const gallery = (block.gallery || []).map((m) => `
+        <span class="pp-thumb"><img src="${esc(m.url)}" alt="" />
+          <button class="small" data-media="${m.id}">Remove</button></span>`).join("");
+      return `<div class="card section-title" data-block="${block.id}">
+        <div class="card-head">
+          <h3>${esc(spec.label || block.kind)}${block.is_visible ? "" : " — hidden"}</h3>
+          <span class="nowrap">
+            <button class="small" data-move="up" ${index === 0 ? "disabled" : ""}>&uarr;</button>
+            <button class="small" data-move="down" ${index === total - 1 ? "disabled" : ""}>&darr;</button>
+            <button class="small" data-hide="1">${block.is_visible ? "Hide" : "Show"}</button>
+            <button class="small danger" data-remove="1">Delete</button>
+          </span></div>
+        <label>Heading</label>
+        <input type="text" data-field="heading" maxlength="160" value="${esc(block.heading || "")}" />
+        ${spec.body ? `<label>Words</label>
+          <textarea rows="3" data-field="body">${esc(block.body || "")}</textarea>` : ""}
+        ${spec.link ? `<label>Video link</label>
+          <input type="text" data-field="link_url" placeholder="https://www.youtube.com/watch?v=..."
+                 value="${esc(block.link_url || "")}" />
+          <div class="muted" style="font-size:12.5px;">YouTube or Vimeo. Anything else is refused rather than
+            put in a frame on a page strangers read.</div>` : ""}
+        ${block.needs_results && !publicPage.results_published
+          ? `<div class="muted" style="margin-top:8px;">Results are not published yet, so this block says so
+              on the public page instead of showing an empty table.</div>` : ""}
+        ${spec.media && spec.media !== "none" ? `
+          <div class="toolbar" style="margin-top:10px;">
+            <input type="file" accept="image/*" data-file="1" />
+            <button class="small" data-upload="1">Add picture</button>
+          </div>
+          ${block.media ? `<img src="${esc(block.media)}" alt=""
+            style="max-width:320px;width:100%;border-radius:6px;" />` : ""}
+          ${gallery ? `<div class="pp-thumbs">${gallery}</div>` : ""}` : ""}
+        <div class="actions"><button class="small primary" data-save="1">Save this block</button>
+          <span class="muted" data-said="1"></span></div>
+      </div>`;
+    }
+
+    function renderPublicBlocks() {
+      const blocks = publicPage.blocks || [];
+      $("pp-blocks").innerHTML = blocks.length
+        ? blocks.map((b, i) => blockEditor(b, i, blocks.length)).join("")
+        : `<div class="empty-state">Nothing on the page yet. Add a block above.</div>`;
+      $("pp-blocks").querySelectorAll("[data-block]").forEach((card) => {
+        const id = Number(card.dataset.block);
+        const field = (name) => card.querySelector(`[data-field="${name}"]`);
+        const said = card.querySelector("[data-said]");
+        card.querySelector("[data-save]").addEventListener("click", () => guard("pp-error", async () => {
+          const payload = {};
+          ["heading", "body", "link_url"].forEach((name) => {
+            if (field(name)) payload[name] = field(name).value;
+          });
+          await api(`/api/page-blocks/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+          said.textContent = "Saved.";
+          await loadPublicPage();
+        }));
+        card.querySelector("[data-hide]").addEventListener("click", () => guard("pp-error", async () => {
+          const block = publicPage.blocks.find((b) => b.id === id);
+          await api(`/api/page-blocks/${id}`,
+                    { method: "PATCH", body: JSON.stringify({ is_visible: !block.is_visible }) });
+          await loadPublicPage();
+        }));
+        card.querySelector("[data-remove]").addEventListener("click", () => guard("pp-error", async () => {
+          if (!window.confirm("Take this block off the page?")) return;
+          await api(`/api/page-blocks/${id}`, { method: "DELETE" });
+          await loadPublicPage();
+        }));
+        card.querySelectorAll("[data-move]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("pp-error", async () => {
+            const order = publicPage.blocks.map((b) => b.id);
+            const at = order.indexOf(id);
+            const to = btn.dataset.move === "up" ? at - 1 : at + 1;
+            if (to < 0 || to >= order.length) return;
+            order.splice(to, 0, order.splice(at, 1)[0]);
+            await api(`/api/competitions/${competitionId}/page/order`,
+                      { method: "PUT", body: JSON.stringify({ blocks: order }) });
+            await loadPublicPage();
+          }));
+        });
+        const upload = card.querySelector("[data-upload]");
+        if (upload) {
+          upload.addEventListener("click", () => guard("pp-error", async () => {
+            const file = card.querySelector("[data-file]").files[0];
+            if (!file) throw new Error("Pick a picture first");
+            const form = new FormData();
+            form.append("file", file);
+            await api(`/api/page-blocks/${id}/media`, { method: "POST", body: form });
+            await loadPublicPage();
+          }));
+        }
+        card.querySelectorAll("[data-media]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("pp-error", async () => {
+            await api(`/api/page-media/${btn.dataset.media}`, { method: "DELETE" });
+            await loadPublicPage();
+          }));
+        });
+      });
+    }
+
+    function renderPublicNews() {
+      const items = publicPage.news || [];
+      $("pp-news").innerHTML = items.length
+        ? items.map((n) => `<div class="order-row" style="grid-template-columns:1fr auto;"
+            data-news="${n.id}">
+            <div><b>${esc(n.headline)}</b>
+              <div class="meta">${n.published_at ? `Published ${esc(n.published_at.slice(0, 16).replace("T", " "))}`
+                : "Not published"}${n.written_by ? ` · ${esc(n.written_by)}` : ""}</div></div>
+            <div class="nowrap">
+              <button class="small" data-toggle="1">${n.published_at ? "Unpublish" : "Publish"}</button>
+              <button class="small danger" data-drop="1">Delete</button></div></div>`).join("")
+        : `<div class="empty-state">No announcements yet.</div>`;
+      $("pp-news").querySelectorAll("[data-news]").forEach((row) => {
+        const id = Number(row.dataset.news);
+        const item = items.find((n) => n.id === id);
+        row.querySelector("[data-toggle]").addEventListener("click", () => guard("pp-news-error", async () => {
+          await api(`/api/news/${id}`,
+                    { method: "PATCH", body: JSON.stringify({ publish: !item.published_at }) });
+          await loadPublicPage();
+        }));
+        row.querySelector("[data-drop]").addEventListener("click", () => guard("pp-news-error", async () => {
+          if (!window.confirm("Delete this announcement?")) return;
+          await api(`/api/news/${id}`, { method: "DELETE" });
+          await loadPublicPage();
+        }));
+      });
+    }
+
+    $("pp-kind").addEventListener("change", describeKind);
+
+    $("pp-save").addEventListener("click", () => guard("pp-error", async () => {
+      publicPage = await api(`/api/competitions/${competitionId}/page`, { method: "PATCH",
+        body: JSON.stringify({ public_page: $("pp-on").value === "1",
+                               tagline: $("pp-tagline").value,
+                               accent_colour: $("pp-accent").value }) });
+      $("pp-saved").textContent = publicPage.public_page ? "Saved — the page is up." : "Saved — the page is off.";
+      await loadPublicPage();
+    }));
+
+    $("pp-add").addEventListener("click", () => guard("pp-error", async () => {
+      await api(`/api/competitions/${competitionId}/page/blocks`,
+                { method: "POST", body: JSON.stringify({ kind: $("pp-kind").value }) });
+      await loadPublicPage();
+    }));
+
+    $("pp-hero-btn").addEventListener("click", () => guard("pp-error", async () => {
+      const file = $("pp-hero-file").files[0];
+      if (!file) throw new Error("Pick a picture first");
+      const form = new FormData();
+      form.append("file", file);
+      await api(`/api/competitions/${competitionId}/page/hero`, { method: "POST", body: form });
+      $("pp-hero-file").value = "";
+      await loadPublicPage();
+    }));
+
+    $("pp-news-add").addEventListener("click", () => guard("pp-news-error", async () => {
+      await api(`/api/competitions/${competitionId}/news`, { method: "POST", body: JSON.stringify({
+        headline: $("pp-news-head").value, body: $("pp-news-body").value,
+        publish: $("pp-news-publish").checked }) });
+      $("pp-news-head").value = "";
+      $("pp-news-body").value = "";
+      await loadPublicPage();
+    }));
+
     /* ---------- wiring ---------- */
     document.querySelectorAll("#tabs button").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -30901,7 +31968,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
          "timetable", "tournament", "openwater", "transport", "visas", "meals", "qualifying",
          "training", "startlists", "withdrawals",
-         "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+         "reports", "publicpage"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "transport") await loadTransport();
         if (btn.dataset.pane === "visas") await loadVisas();
@@ -30926,6 +31993,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "tournament") await loadTournament();
         if (btn.dataset.pane === "startlists") await loadStartLists();
         if (btn.dataset.pane === "programme") await loadJudges();
+        if (btn.dataset.pane === "publicpage") await loadPublicPage();
       });
     });
 
@@ -34161,6 +35229,317 @@ ACCOUNT_TEMPLATE = r'''<!doctype html>
 </body></html>'''
 
 
+
+HOME_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>/*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body class="pub">
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div>
+    <div class="nav"><a href="/scoreboard.html">Results</a><a href="/login.html">Sign in</a></div></div>
+
+  <div id="banner"></div>
+
+  <div class="pub-wrap">
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="pub-block" id="on-now-block" style="display:none;">
+      <h2>On now</h2>
+      <div id="on-now" class="pub-meets"></div>
+    </div>
+
+    <div class="pub-block">
+      <h2>Championships</h2>
+      <p class="muted" style="margin-top:-6px;">Results, medal tallies and what is on each day. No sign-in needed &mdash; these pages are for everyone.</p>
+      <div id="meets" class="pub-meets">Loading&hellip;</div>
+    </div>
+
+    <div class="pub-block">
+      <h2>Taking part?</h2>
+      <p class="muted">Federations and customers sign in to register a team, enter athletes, book rooms and travel, and see their invoices.</p>
+      <p><a class="btn primary" href="/login.html">Sign in</a>
+         <a class="btn small" href="/join.html">I have a registration code</a></p>
+    </div>
+
+    <div class="pub-foot" id="foot"></div>
+  </div>
+
+<script>/*API_JS_PLACEHOLDER*/
+
+  async function publicGet(path) {
+    const res = await fetch(path);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Nothing there");
+    return data;
+  }
+
+  function when(meet) {
+    const parts = [meet.start_date, meet.end_date].filter(Boolean);
+    return parts.length === 2 && parts[0] !== parts[1] ? `${parts[0]} – ${parts[1]}`
+      : (parts[0] || "dates to come");
+  }
+
+  function meetCard(meet) {
+    const where = [meet.venue, meet.city, meet.country].filter(Boolean).join(" · ");
+    return `<a class="pub-meet" href="/live.html?id=${meet.id}">
+      <span class="shot" ${meet.hero ? `style="background-image:url('${esc(meet.hero)}')"` : ""}></span>
+      <span class="meat" data-no-i18n>
+        <h3>${esc(meet.name)}</h3>
+        <div class="muted">${esc(when(meet))}</div>
+        <div class="muted">${esc(where)}</div>
+      </span></a>`;
+  }
+
+  async function load() {
+    try {
+      const data = await publicGet("/api/public/meets");
+      const live = data.on_now || [];
+      show("on-now-block", live.length > 0);
+      $("on-now").innerHTML = live.map(meetCard).join("");
+      const rest = data.items.filter((m) => !live.some((l) => l.id === m.id));
+      $("meets").innerHTML = rest.length
+        ? rest.map(meetCard).join("")
+        : (live.length ? "" : `<div class="empty-state">No championship pages are up yet.</div>`);
+      const hero = live[0] || data.items[0];
+      $("banner").innerHTML = `<div class="pub-hero" ${hero && hero.hero
+        ? `style="background-image:url('${esc(hero.hero)}')"` : ""}>
+        <div class="pub-hero-inner">
+          ${live.length ? `<span class="pub-live">Racing today</span>` : ""}
+          <h1 data-no-i18n>${esc(data.system.name)}</h1>
+          <p class="pub-tagline">${live.length
+            ? `<span data-no-i18n>${esc(live[0].name)}</span> is on now — results as they are filed.`
+            : "Championship results, medal tallies and news."}</p>
+        </div></div>`;
+      $("foot").innerHTML = `${esc(data.company.name)} ·
+        <a href="mailto:${esc(data.company.email)}">${esc(data.company.email)}</a>`;
+      document.title = data.system.short;
+    } catch (e) { showError("error", e.message); }
+  }
+  load();
+</script>
+</body></html>
+'''
+
+
+LIVE_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>/*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body class="pub">
+  <div class="topbar"><div class="brand"><a href="/" style="color:inherit;">/*SYSTEM_SHORT*/</a></div>
+    <div class="nav" id="nav"><a href="/scoreboard.html">Full results</a><a href="/login.html">Sign in</a></div></div>
+
+  <div id="banner"></div>
+  <div id="jump" class="pub-jump"></div>
+
+  <div class="pub-wrap">
+    <div id="error" class="error-banner" style="display:none"></div>
+    <div id="blocks">Loading&hellip;</div>
+    <div class="pub-foot" id="foot"></div>
+  </div>
+
+<script>/*API_JS_PLACEHOLDER*/
+
+  const meetId = Number(new URLSearchParams(location.search).get("id") || 0);
+  let PAGE = null;
+
+  async function publicGet(path) {
+    const res = await fetch(path);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Nothing there");
+    return data;
+  }
+
+  /* A live block asks for its own data after the page is drawn. If that meet has
+     no results yet the endpoint says so with a 404, which is not an error worth
+     shouting about on a spectator page — the block just says it is waiting. */
+  async function quietGet(path) {
+    try { return await publicGet(path); } catch (e) { return null; }
+  }
+
+  function dateRange(meet) {
+    const parts = [meet.start_date, meet.end_date].filter(Boolean);
+    if (parts.length === 2 && parts[0] !== parts[1]) return `${parts[0]} – ${parts[1]}`;
+    return parts[0] || "";
+  }
+
+  function waiting(message) {
+    return `<div class="empty-state">${esc(message)}</div>`;
+  }
+
+  function paragraphs(block) {
+    /* Already escaped server-side, where the escaping belongs. */
+    return (block.paragraphs || []).map((p) => `<p data-no-i18n>${p}</p>`).join("");
+  }
+
+  function medalTable(data) {
+    if (!data || !data.tally || !data.tally.length) return waiting("No medals decided yet.");
+    return `<div class="table-wrap"><table class="pub-medals">
+      <thead><tr><th>#</th><th>Team</th><th class="g">Gold</th><th class="s">Silver</th>
+        <th class="b">Bronze</th><th class="g">Total</th></tr></thead>
+      <tbody data-no-i18n>${data.tally.map((row) => `<tr>
+        <td>${row.rank}</td>
+        <td class="flagcell">${esc(row.team)}${row.noc_code ? ` <span class="muted">${esc(row.noc_code)}</span>` : ""}</td>
+        <td class="g">${row.gold}</td><td class="s">${row.silver}</td>
+        <td class="b">${row.bronze}</td><td class="g">${row.total}</td></tr>`).join("")}</tbody>
+    </table></div>`;
+  }
+
+  function latestResults(data) {
+    if (!data || !data.events || !data.events.length) return waiting("No results filed yet.");
+    /* The most recent finals first, and only the podium: a spectator page is not
+       the place for every heat — the full board is one click away. */
+    const finals = data.events.filter((ev) => (ev.results || []).some((r) => r.place));
+    const shown = finals.slice(-6).reverse();
+    if (!shown.length) return waiting("No results filed yet.");
+    return shown.map((ev) => `<div class="pub-result">
+      <h3 data-no-i18n>${ev.event_no ? `${esc(String(ev.event_no))}. ` : ""}${esc(ev.event_name)}${
+        ev.age_group ? ` <span class="muted">${esc(ev.age_group)}</span>` : ""}</h3>
+      <ol class="pub-podium" data-no-i18n>${(ev.results || []).filter((r) => r.place && r.place <= 3)
+        .sort((a, b) => a.place - b.place)
+        .map((r) => `<li><b>${esc(r.athlete_name || r.team_name || "")}</b>
+          <span class="muted">${esc(r.team_name || "")}</span>
+          <span class="nowrap">${esc(r.result_time || r.score || "")}</span></li>`).join("")}</ol>
+    </div>`).join("") + `<p><a class="btn small" href="/scoreboard.html?id=${meetId}">Every result</a></p>`;
+  }
+
+  function timetable(data) {
+    if (!data || !data.sessions || !data.sessions.length) return waiting("The timetable is not up yet.");
+    const today = new Date().toISOString().slice(0, 10);
+    return data.sessions.map((s) => `<div class="pub-session${s.session_date === today ? " on" : ""}">
+      <div class="pub-session-head" data-no-i18n>
+        <b>${esc(s.name || `Session ${s.session_no || ""}`)}</b>
+        <span class="muted">${esc([s.session_date, s.starts_at].filter(Boolean).join(" · "))}</span>
+        ${s.warm_up_at ? `<span class="muted">Warm-up ${esc(s.warm_up_at)}</span>` : ""}
+        ${s.venue ? `<span class="muted">${esc(s.venue)}</span>` : ""}
+      </div>
+      <ul class="pub-events" data-no-i18n>${(s.events || []).map((ev) => `<li${ev.cancelled ? ` class="muted"` : ""}>
+        ${ev.event_no ? `<b>${esc(String(ev.event_no))}</b> ` : ""}${esc(ev.name)}${
+          ev.cancelled ? " — cancelled" : ""}</li>`).join("")}</ul>
+    </div>`).join("");
+  }
+
+  function newsList(items) {
+    if (!items || !items.length) return waiting("No announcements yet.");
+    return `<div class="pub-news">${items.map((n) => `
+      <article class="${n.media ? "" : "noimg"}">
+        ${n.media ? `<img src="${esc(n.media)}" alt="" />` : ""}
+        <div class="pub-news-body" data-no-i18n>
+          <h3>${esc(n.headline)}</h3>
+          <time>${esc((n.published_at || "").slice(0, 16).replace("T", " "))}</time>
+          ${(n.paragraphs || []).map((p) => `<p>${p}</p>`).join("")}
+        </div></article>`).join("")}</div>`;
+  }
+
+  function countdown(block, meet) {
+    const start = meet.start_date;
+    if (!start) return waiting("Dates to be confirmed.");
+    const days = Math.ceil((new Date(start + "T00:00:00") - new Date()) / 86400000);
+    if (days > 0) {
+      return `<div class="pub-count"><div><b>${days}</b><span>${days === 1 ? "day to go" : "days to go"}</span></div>
+        <div class="small"><b>${esc(start)}</b><span>Opening</span></div></div>`;
+    }
+    const over = meet.end_date && meet.end_date < new Date().toISOString().slice(0, 10);
+    return `<div class="pub-count"><div><b>${over ? "Finished" : "On now"}</b>
+      <span>${esc(dateRange(meet))}</span></div></div>`;
+  }
+
+  function blockBody(block, meet) {
+    switch (block.kind) {
+      case "text": return paragraphs(block);
+      case "photo":
+        return `<figure class="pub-figure">${block.media ? `<img src="${esc(block.media)}" alt="" />` : ""}
+          ${block.body ? `<figcaption data-no-i18n>${esc(block.body)}</figcaption>` : ""}</figure>`;
+      case "gallery":
+        return (block.gallery || []).length
+          ? `<div class="pub-gallery">${block.gallery.map((m) => `<img src="${esc(m.url)}"
+              alt="${esc(m.caption || "")}" title="${esc(m.caption || "")}" />`).join("")}</div>`
+          : waiting("No photographs yet.");
+      case "video":
+        return block.video_embed
+          ? `<div class="pub-embed"><iframe src="${esc(block.video_embed)}" title="${esc(block.heading || "Video")}"
+              allow="accelerometer; encrypted-media; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>`
+             + paragraphs(block)
+          : waiting("That video link is not one we can show.");
+      case "sponsors":
+        return (block.gallery || []).length
+          ? `<div class="pub-sponsors">${block.gallery.map((m) => `<img src="${esc(m.url)}"
+              alt="${esc(m.caption || "")}" />`).join("")}</div>` + paragraphs(block)
+          : paragraphs(block);
+      case "countdown": return countdown(block, meet) + paragraphs(block);
+      case "news": return newsList(PAGE.news);
+      case "medals": case "results":
+        /* The page can be up months before a result exists. Say which it is —
+           "not published yet" is a different thing from "nobody has won". */
+        if (block.waiting) return waiting(block.waiting);
+        return `<div id="live-${block.id}">${waiting("Loading…")}</div>`;
+      case "timetable":
+        return `<div id="live-${block.id}">${waiting("Loading…")}</div>`;
+      case "hero": return paragraphs(block);
+      default: return paragraphs(block);
+    }
+  }
+
+  async function fillLive(block) {
+    const target = $(`live-${block.id}`);
+    if (!target) return;
+    if (block.kind === "medals") {
+      target.innerHTML = medalTable(await quietGet(`/api/public/competitions/${meetId}/medals`));
+    } else if (block.kind === "results") {
+      target.innerHTML = latestResults(await quietGet(`/api/public/competitions/${meetId}`));
+    } else {
+      target.innerHTML = timetable(await quietGet(`/api/public/competitions/${meetId}/timetable`));
+    }
+  }
+
+  async function load() {
+    if (!meetId) { showError("error", "No championship named in the address."); $("blocks").innerHTML = ""; return; }
+    try {
+      PAGE = await publicGet(`/api/public/meets/${meetId}`);
+    } catch (e) {
+      $("blocks").innerHTML = "";
+      showError("error", e.message);
+      return;
+    }
+    const meet = PAGE.competition;
+    document.title = `${meet.name} · ${PAGE.system.short}`;
+    if (meet.accent) document.body.style.setProperty("--pub-accent", meet.accent);
+
+    const hero = PAGE.blocks.find((b) => b.kind === "hero");
+    const heroImage = (hero && hero.media) || meet.hero;
+    /* The meet's own name, its tagline and every heading the committee typed are
+       theirs. A block headed "Opening" must stay "Opening" even in Thai, or a
+       dictionary that happens to know that word rewrites somebody's page. */
+    $("banner").innerHTML = `<div class="pub-hero" ${heroImage
+      ? `style="background-image:url('${esc(heroImage)}')"` : ""}>
+      <div class="pub-hero-inner">
+        ${meet.status === "in_progress" ? `<span class="pub-live">Racing now</span>` : ""}
+        <h1 data-no-i18n>${esc((hero && hero.heading) || meet.name)}</h1>
+        <div class="pub-when" data-no-i18n>${esc([dateRange(meet), meet.venue, meet.city, meet.country]
+          .filter(Boolean).join(" · "))}</div>
+        ${meet.tagline ? `<p class="pub-tagline" data-no-i18n>${esc(meet.tagline)}</p>` : ""}
+      </div></div>`;
+
+    const body = PAGE.blocks.filter((b) => b.kind !== "hero");
+    $("blocks").innerHTML = body.length
+      ? body.map((block) => `<section class="pub-block" id="block-${block.id}">
+          ${block.heading ? `<h2 data-no-i18n>${esc(block.heading)}</h2>` : ""}
+          ${blockBody(block, meet)}</section>`).join("")
+      : `<section class="pub-block"><h2 data-no-i18n>${esc(meet.name)}</h2>
+          <div class="empty-state">This page has not been filled in yet.</div></section>`;
+
+    $("jump").innerHTML = body.filter((b) => b.heading).map((b) =>
+      `<a href="#block-${b.id}" data-no-i18n>${esc(b.heading)}</a>`).join("");
+
+    $("foot").innerHTML = `${esc(PAGE.company.name)} ·
+      <a href="mailto:${esc(PAGE.company.email)}">${esc(PAGE.company.email)}</a> ·
+      <a href="/">All competitions</a>`;
+
+    body.filter((b) => b.live && !b.waiting).forEach(fillLive);
+  }
+  load();
+</script>
+</body></html>
+'''
+
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     '<rect width="32" height="32" rx="7" fill="#2F5D50"/>'
@@ -34218,6 +35597,8 @@ PAGES = {
     "/results.html": render_page(RESULTS_TEMPLATE),
     "/start.html": render_page(START_TEMPLATE),
     "/finance.html": render_page(FINANCE_TEMPLATE),
+    "/home.html": render_page(HOME_TEMPLATE),
+    "/live.html": render_page(LIVE_TEMPLATE),
 }
 
 
@@ -34253,7 +35634,10 @@ for _path, _html in PAGES.items():
                      view_func=_page_view(_html), methods=["GET"])
 
 
-app.add_url_rule("/", endpoint="root", view_func=_page_view(PAGES["/login.html"]),
+# The front door is the public landing page, not the sign-in form. Most people
+# who reach this system are never going to have an account: they are somebody's
+# parent looking for a start time. Sign in is a link on it, one click away.
+app.add_url_rule("/", endpoint="root", view_func=_page_view(PAGES["/home.html"]),
                  methods=["GET"])
 
 
@@ -34271,7 +35655,7 @@ def favicon_ico():
 def not_found(e):
     if request.path.startswith("/api/"):
         return jsonify({"error": "Not found"}), 404
-    return Response(PAGES["/login.html"], mimetype="text/html"), 404
+    return Response(PAGES["/home.html"], mimetype="text/html"), 404
 
 
 # --------------------------------------------------------------------------
@@ -40096,6 +41480,191 @@ def run_selftest():
         status, data = call("GET", f"/api/competitions/{comp_id}/reports/athletes?format=docx", staff_token)
         check("an unknown format is refused", status == 400, data)
 
+        # --- the public face: a page for people who will never sign in --------------------
+        # A championship has an audience far larger than its entry list. The rule
+        # that matters here is the one that is easy to get wrong: nothing becomes
+        # visible to a stranger by accident. A picture is reachable only because
+        # somebody deliberately put it on a page that is deliberately turned on.
+        status, landing = call("GET", "/api/public/meets")
+        check("the landing page needs no sign-in", status == 200, status)
+        check("and a meet whose page is off is not on it",
+              not any(m["id"] == comp_id for m in landing["items"]),
+              [m["id"] for m in landing["items"]])
+        status, _ = call("GET", f"/api/public/meets/{comp_id}")
+        check("nor can its page be read by guessing the address", status == 404, status)
+
+        status, page = call("PATCH", f"/api/competitions/{comp_id}/page", staff_token,
+                            {"public_page": True, "tagline": "Four days of racing",
+                             "accent_colour": "#0C5C61"})
+        check("staff put the page up", status == 200 and page["public_page"] is True, page)
+        status, bad = call("PATCH", f"/api/competitions/{comp_id}/page", staff_token,
+                           {"accent_colour": "cornflower"})
+        check("a colour has to be a colour", status == 400, bad)
+        status, _ = call("PATCH", f"/api/competitions/{comp_id}/page", biz_admin_token,
+                         {"public_page": False})
+        check("a team cannot take the meet's page down", status == 403, status)
+
+        status, landing = call("GET", "/api/public/meets")
+        check("and then it is on the landing page",
+              status == 200 and any(m["id"] == comp_id for m in landing["items"]),
+              [m["id"] for m in landing["items"]])
+        check("with the tagline and the colour the committee chose",
+              next(m for m in landing["items"] if m["id"] == comp_id)["tagline"]
+              == "Four days of racing",
+              next(m for m in landing["items"] if m["id"] == comp_id))
+        check("and the name of the system and the company for the footer",
+              landing["system"]["short"] == SYSTEM["short"]
+              and landing["company"]["name"] == COMPANY["name"], landing["system"])
+
+        # Blocks, which are what makes the page rearrangeable rather than fixed.
+        status, text_block = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                                  {"kind": "text", "heading": "Welcome",
+                                   "body": "Tickets at the gate.\n\nBring a hat."})
+        check("a block goes on the page", status == 201 and text_block["kind"] == "text", text_block)
+        check("and prose in it becomes paragraphs, not one run-on line",
+              text_block["paragraphs"] == ["Tickets at the gate.", "Bring a hat."],
+              text_block["paragraphs"])
+        status, refused = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                               {"kind": "whatever"})
+        check("a block has to be one of the kinds that exist", status == 400, refused)
+
+        # Escaping. Staff are trusted, but a heading typed by a tired volunteer at
+        # 23:00 still must not be able to run in a stranger's browser.
+        status, nasty = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                             {"kind": "text", "heading": "Notice",
+                              "body": "<script>alert(1)</script>"})
+        check("anything typed into a block is escaped before it reaches a reader",
+              "<script>" not in nasty["paragraphs"][0] and "&lt;script&gt;" in nasty["paragraphs"][0],
+              nasty["paragraphs"])
+        call("DELETE", f"/api/page-blocks/{nasty['id']}", staff_token)
+
+        # Video: an <iframe> pointing wherever somebody pasted is an open door.
+        status, refused = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                               {"kind": "video", "link_url": "https://example.test/clip.mp4"})
+        check("a video from anywhere else is refused rather than framed", status == 400, refused)
+        status, video = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                             {"kind": "video",
+                              "link_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=90"})
+        check("a YouTube link is accepted", status == 201, video)
+        check("and is rebuilt from its id, so nothing on the end comes along",
+              video["video_embed"] == "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+              video["video_embed"])
+
+        status, medals_block = call("POST", f"/api/competitions/{comp_id}/page/blocks", staff_token,
+                                    {"kind": "medals", "heading": "Medal tally"})
+        check("a live block is marked live so the page knows to go and fetch it",
+              status == 201 and medals_block["live"] is True, medals_block)
+
+        # Order. A drag that moves one block three places is one write, not three.
+        status, order = call("GET", f"/api/competitions/{comp_id}/page", staff_token)
+        ids = [b["id"] for b in order["blocks"]]
+        status, partial = call("PUT", f"/api/competitions/{comp_id}/page/order", staff_token,
+                               {"blocks": ids[:1]})
+        check("a partial running order is refused, not half-applied", status == 400, partial)
+        status, reordered = call("PUT", f"/api/competitions/{comp_id}/page/order", staff_token,
+                                 {"blocks": list(reversed(ids))})
+        check("the whole running order is taken at once",
+              status == 200 and [b["id"] for b in reordered["blocks"]] == list(reversed(ids)),
+              [b["id"] for b in reordered["blocks"]])
+
+        # A picture is public because it was put on a page, and for no other reason.
+        png = (b"\x89PNG\r\n\x1a\n" + b"\x00" * 24)
+        response = client.post(f"/api/competitions/{comp_id}/page/blocks",
+                               json={"kind": "photo", "heading": "The pool"},
+                               headers={"Authorization": f"Bearer {staff_token}"})
+        photo_id = response.get_json()["id"]
+        response = client.post(f"/api/page-blocks/{photo_id}/media",
+                               data={"file": (io.BytesIO(png), "pool.png")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("a picture goes onto a block", response.status_code == 201, response.get_json())
+        media_url = (response.get_json() or {})["media"]
+        check("and is addressed through the public route, not the attachment store",
+              media_url and media_url.startswith("/public/media/"), media_url)
+        check("and a stranger can fetch it", client.get(media_url).status_code == 200,
+              client.get(media_url).status_code)
+        response = client.post(f"/api/page-blocks/{photo_id}/media",
+                               data={"file": (io.BytesIO(b"not a picture"), "notes.txt")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("a page takes pictures and nothing else", response.status_code == 400,
+              response.status_code)
+
+        # The half that matters: everything else in the attachment store stays shut.
+        probe = connect_db(DB_PATH)
+        private = probe.execute(
+            "SELECT id FROM attachments WHERE kind != 'public_media' ORDER BY id LIMIT 1").fetchone()
+        probe.close()
+        check("there is a private attachment to try", private is not None)
+        if private:
+            check("an attachment nobody put on a page is not there at all — 404, not 403",
+                  client.get(f"/public/media/{private['id']}").status_code == 404,
+                  client.get(f"/public/media/{private['id']}").status_code)
+        call("PATCH", f"/api/page-blocks/{photo_id}", staff_token, {"is_visible": False})
+        check("hiding the block takes its picture away with it",
+              client.get(media_url).status_code == 404, client.get(media_url).status_code)
+        call("PATCH", f"/api/page-blocks/{photo_id}", staff_token, {"is_visible": True})
+        check("and showing it again brings it back",
+              client.get(media_url).status_code == 200, client.get(media_url).status_code)
+
+        def staff_order_now(cid):
+            return call("GET", f"/api/competitions/{cid}/page", staff_token)[1]["blocks"]
+
+        status, public_view = call("GET", f"/api/public/meets/{comp_id}")
+        check("the page reads back signed out", status == 200, status)
+        visible_in_order = [b["id"] for b in staff_order_now(comp_id) if b["is_visible"]]
+        check("with the blocks in the order the committee arranged",
+              [b["id"] for b in public_view["blocks"]] == visible_in_order,
+              [[b["id"] for b in public_view["blocks"]], visible_in_order])
+        call("PATCH", f"/api/page-blocks/{text_block['id']}", staff_token, {"is_visible": False})
+        status, public_view = call("GET", f"/api/public/meets/{comp_id}")
+        check("a hidden block is not on the public page at all",
+              not any(b["id"] == text_block["id"] for b in public_view["blocks"]),
+              [b["id"] for b in public_view["blocks"]])
+        status, staff_view = call("GET", f"/api/competitions/{comp_id}/page", staff_token)
+        check("though staff still see it, to turn it back on",
+              any(b["id"] == text_block["id"] for b in staff_view["blocks"]))
+        call("PATCH", f"/api/page-blocks/{text_block['id']}", staff_token, {"is_visible": True})
+
+        # News.
+        status, news = call("POST", f"/api/competitions/{comp_id}/news", staff_token,
+                            {"headline": "Session 3 starts an hour later",
+                             "body": "The heats over-ran.", "publish": False})
+        check("an announcement can be written before it is published",
+              status == 201 and news["published_at"] is None, news)
+        status, public_view = call("GET", f"/api/public/meets/{comp_id}")
+        check("and an unpublished one is nowhere near the public page",
+              not any(n["id"] == news["id"] for n in public_view["news"]), public_view["news"])
+        call("PATCH", f"/api/news/{news['id']}", staff_token, {"publish": True})
+        status, public_view = call("GET", f"/api/public/meets/{comp_id}")
+        check("publishing it puts it there",
+              any(n["id"] == news["id"] for n in public_view["news"]),
+              [n["headline"] for n in public_view["news"]])
+        status, _ = call("POST", f"/api/competitions/{comp_id}/news", biz_admin_token,
+                         {"headline": "We should win"})
+        check("a team does not write the committee's announcements", status == 403, status)
+
+        # A committee that heads a block "Opening" must still read "Opening" in
+        # Thai. The dictionary knows that word, so every place a page prints
+        # something somebody typed has to be marked as data, not chrome.
+        live_page = PAGES["/live.html"]
+        check("a block's heading is data, so the translator leaves it alone",
+              'data-no-i18n>${esc(block.heading)}' in live_page,
+              "block heading is not marked data-no-i18n")
+        check("and so are the meet's own name, its tagline and its news",
+              live_page.count("pub-news-body\" data-no-i18n") == 1
+              and 'class="pub-tagline" data-no-i18n' in live_page
+              and 'data-no-i18n>${esc((hero && hero.heading) || meet.name)}' in live_page)
+        check("and the championship names on the landing page",
+              'class="meat" data-no-i18n' in PAGES["/home.html"])
+
+        # The schedule goes public with the page; the results wait for the referee.
+        status, timetable_public = call("GET", f"/api/public/competitions/{comp_id}/timetable")
+        check("the timetable is readable once the page is up", status == 200, status)
+        status, _ = call("GET", f"/api/public/competitions/{comp_id}/start-lists")
+        check("and so are the start lists — that is what a family reads beforehand",
+              status == 200, status)
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -40486,6 +42055,31 @@ def seed_demo_meet(quiet=False):
         if letter.get("id"):
             call("PATCH", f"/api/visa-letters/{letter['id']}", admin, {"status": "issued"})
 
+    # The public face, so the demo has a front door as well as a back office.
+    # No photographs are invented here — a picture is somebody's, and a demo
+    # that ships one would be shipping a picture nobody chose. The page comes
+    # up in the meet's colour with the blocks in place, ready for a real one.
+    call("PATCH", f"/api/competitions/{cid}/page", admin, {
+        "public_page": True, "accent_colour": "#0C5C61",
+        "tagline": "Four days of racing at the Thammasat Aquatic Centre"})
+    for block in ({"kind": "hero", "heading": DEMO_MEET_NAME},
+                  {"kind": "countdown", "heading": "Opening"},
+                  {"kind": "text", "heading": "Coming to watch",
+                   "body": "Entry to the stand is free and there is no ticket to book.\n\n"
+                           "The pool is a 35-minute drive from the team hotels; the shuttle "
+                           "that carries the teams is not for spectators."},
+                  {"kind": "news", "heading": "Announcements"},
+                  {"kind": "timetable", "heading": "What is on"},
+                  {"kind": "medals", "heading": "Medal tally"},
+                  {"kind": "results", "heading": "Latest results"},
+                  {"kind": "gallery", "heading": "The pool"},
+                  {"kind": "sponsors", "heading": "With thanks to"}):
+        call("POST", f"/api/competitions/{cid}/page/blocks", admin, block)
+    call("POST", f"/api/competitions/{cid}/news", admin, {
+        "headline": "Warm-up for session 1 opens at 07:30",
+        "body": "The pool is open from 07:30 and the session starts at 09:00.",
+        "publish": True})
+
     # Read the counts back off the API rather than off what was sent, so the
     # line printed is what somebody opening the pages will actually find.
     counts = {}
@@ -40508,6 +42102,7 @@ def seed_demo_meet(quiet=False):
     say(f"Demo meet seeded as competition {cid}: " +
         ", ".join(f"{n} {label}" for label, n in counts.items() if n))
     say(f"  Open http://localhost:PORT/competition.html?id={cid} as admin@portal.local")
+    say(f"  The public page is up at http://localhost:PORT/live.html?id={cid} — no sign-in")
     return cid
 
 

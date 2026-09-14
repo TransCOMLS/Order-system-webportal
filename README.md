@@ -182,6 +182,85 @@ CSV and Excel are UTF-8 and carry Thai perfectly well, and most of what goes to
 an outside reader — an invitation letter to an embassy, a rooming list to a
 hotel — is wanted in English anyway.
 
+## The public face
+
+Most people who ever reach this system will never have an account. They are
+somebody's parent looking for a start time, a federation press officer after the
+medal tally, a sponsor checking their logo is up. So the front door is a public
+landing page, not a sign-in form — sign in is a link on it.
+
+```
+/                 every championship whose page is up, and what is racing today
+/live.html?id=N   one championship's own page
+/scoreboard.html  the full results board, as before
+```
+
+**A page is built out of blocks, and the committee arranges them.** There are
+eleven kinds — a hero banner, words, a photograph, a gallery, a video, the medal
+tally, the latest results, what is on, news, a countdown and a row of sponsor
+logos. Each is added, given a heading, filled in, hidden, deleted, and moved up
+or down from **Competition → Public page**. The order is stored as a number per
+block and saved as one whole list, so a block moved three places is one write
+rather than three that could half-apply.
+
+The meet carries its own tagline, banner photograph and accent colour, so two
+championships do not look like the same website with the names changed.
+
+**Turning the page on is separate from publishing results.** A committee wants
+the page up months early with a photograph and a countdown while the racing has
+not happened, so `public_page` and `results_published` are two switches. A medal
+tally or a results block on a page whose results are not published says so
+rather than showing an empty table. The timetable and the start lists, though,
+go public with the page — those are what a family reads the week before, when no
+result exists yet.
+
+### What is safe about it
+
+This is the part of the system a stranger can reach without any credential at
+all, so the rules are narrow and each lives in one place:
+
+- **A picture is public because somebody put it on a page, and for no other
+  reason.** `/public/media/<id>` serves an attachment only if a *visible* block,
+  a gallery entry, a published news item or the meet's own hero points at it,
+  and that meet's page is up. Hiding the block takes the picture away with it.
+  Everything else in the attachment store — passports, boarding passes,
+  regulations — answers 404, not 403: whether it exists is not a stranger's
+  business either. One honest caveat: a public picture is served with a
+  day's cache lifetime, so hiding a block stops it being *served* at once but a
+  browser that already fetched it may keep showing its copy until that expires.
+  Treat the public page as publication, which is what it is.
+- **A video is rebuilt, not passed through.** Only YouTube and Vimeo links are
+  accepted; the id is pulled out of whatever was pasted and a fresh
+  `youtube-nocookie.com/embed/<id>` built from it, so nothing riding on the end
+  of the link comes along. Any other host is refused rather than framed.
+- **Everything typed into a block is escaped** before it reaches a reader, and
+  blank lines become paragraphs, so a volunteer writing a notice at 23:00 gets
+  the gaps they expect and cannot accidentally run anything in somebody's
+  browser.
+- **An announcement is written and published separately**, and an unpublished
+  one is nowhere near the public page.
+- **The live blocks fetch the same public endpoints the scoreboard uses.** There
+  is one definition of what a result may say about a person, not a second copy
+  that drifts.
+
+### Thai on the public pages
+
+The public pages go through the same `render_page()` as everything else, so the
+English · ไทย switch works on them too — and two rules meet here that are worth
+saying out loud.
+
+**The prose on these pages is translated, even though prose elsewhere is not.**
+The rule everywhere else is that a paragraph explaining a rule is a translation
+job for a person, not a dictionary lookup. These few sentences are the
+exception: they are the front door, the people reading them are the least likely
+of anyone here to read English, and there are only four of them.
+
+**A committee's own words are never translated.** A block headed "Opening" must
+still read "Opening" in Thai — the dictionary knows that word, and without care
+it would rewrite somebody's page. So the meet's name, its tagline, every block
+heading, the news, the captions, the session names and the results themselves
+are marked as data, and three checks in the suite keep them that way.
+
 ## Competitions
 
 Training camps are ordinary orders. A sanctioned competition is switched on
@@ -1435,7 +1514,8 @@ existed are brought into the hash chain. Upgrading never means `--reset` — the
 database from the first version of this file opens in the current one with its
 orders, users and payments intact.
 
-Pages: `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
+Pages: `/` (the public landing page), `/live.html` (one championship's public
+page), `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
 `/catalogue.html` (price list), `/team.html` (accounts), `/account.html`,
 `/verify.html` (public receipt check), `/sheet.html` (printable operations

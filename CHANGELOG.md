@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **40,618**. The dependency list
+The file started at **1,230 lines** and is now **42,207**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,96 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### A public face — 1,166 checks
+Everything built so far was for somebody with an account. But most people who
+ever reach this system will never have one: they are somebody's parent looking
+for a start time, a federation press officer after the medal tally, a sponsor
+checking their logo is up. They were being shown a sign-in form.
+
+The front door is now a landing page — every championship whose page is up,
+what is racing today, and sign in as a link on it rather than the wall in front
+of it. Each meet then has a page of its own at `/live.html?id=N`, and that page
+is not fixed: it is built out of **blocks the committee arranges**.
+
+Eleven kinds of block: a hero banner, words, a photograph, a gallery, a video,
+the medal tally, the latest results, what is on, news, a countdown, a row of
+sponsor logos. Each is added, headed, filled in, hidden, deleted and moved up or
+down from **Competition → Public page**. The meet carries its own tagline,
+banner photograph and accent colour, so two championships on the same install do
+not look like one website with the names changed.
+
+The running order is saved as the whole list at once rather than a pair of ids,
+because a drag that moves one block three places should be one write, not three
+that could half-apply. A partial list is refused outright.
+
+**Putting the page up is a different switch from publishing results.** A
+committee wants the page live months early with a photograph and a countdown
+while the racing has not happened, so `public_page` and `results_published` are
+separate. A medal tally on a page whose results are not out says so rather than
+showing an empty table. The timetable and the start lists, though, go public
+with the page — those are what a family reads the week before, when no result
+exists yet, and the two endpoints that serve them were widened to say so.
+
+This is the part of the system a stranger reaches with no credential at all, so
+the rules are narrow and each lives in exactly one place:
+
+- **A picture is public because somebody put it on a page, and for no other
+  reason.** One query decides it: `/public/media/<id>` serves an attachment only
+  if a *visible* block, a gallery entry, a published news item or the meet's own
+  hero points at it, and that meet's page is up. Hiding the block takes its
+  picture away with it, and showing it brings it back. Everything else in the
+  attachment store — passports, boarding passes, regulations — answers 404
+  rather than 403, because whether it exists is not a stranger's business
+  either. A public picture carries a day's cache lifetime, so hiding a block
+  stops it being served at once but cannot reach into a browser that already
+  has a copy — putting something on a public page is publication, and the
+  README says so rather than implying it can be taken back.
+- **A video is rebuilt rather than passed through.** An `<iframe>` pointing
+  wherever somebody pasted is an open door. Only YouTube and Vimeo are accepted,
+  the id is pulled out of whatever was given, and a fresh
+  `youtube-nocookie.com/embed/<id>` is built from it — so a link carrying
+  anything on the end cannot bring it along. Any other host is refused at the
+  point of saving, with a sentence saying why.
+- **Everything typed into a block is escaped** before it reaches a reader, and a
+  blank line becomes a paragraph, so a volunteer writing a notice at 23:00 gets
+  the gaps they expect without knowing what a `<p>` is.
+- **An announcement is written and published separately.** An unpublished one is
+  nowhere near the public page.
+- **The live blocks fetch the public endpoints the scoreboard already uses**
+  rather than growing a second answer to "what may a result say about a person"
+  that drifts from the first.
+
+Thirty-seven checks cover it, and the ones worth having are the negative ones: a
+meet with its page off is not on the landing page and cannot be read by guessing
+the address; an attachment nobody placed is 404; hiding a block takes its picture
+with it; a partial running order is refused; `<script>` typed into a block comes
+back escaped; a team cannot take the committee's page down or write its
+announcements.
+
+The public pages go through the same `render_page()` as everything else, so
+English · ไทย works on them without either of them being edited. Two things
+came out of actually looking at the Thai rather than assuming it:
+
+The dictionary was translating the committee's own words. A block headed
+"Opening" came back as วันเปิดการแข่งขัน, because that is a phrase the table
+knows — the walk cannot tell a heading somebody typed from a heading the
+portal shipped. Every place these pages print something a person wrote is now
+marked as data: the meet's name and tagline, every block heading, the news, the
+captions, the session names, the medal table and the results. Three checks hold
+it there, because this is the kind of thing that comes back.
+
+And the collision check earned its place again: "Words" as a kind of block had
+been given ข้อความ, which was already "Messages", and "All championships" had
+been given the Thai that "All competitions" already had. The first was two ideas
+in one word; the second was a synonym the portal did not need, so the footer
+link now says what the rest of the system says.
+
+The prose on these pages is translated even though prose elsewhere is not. The
+standing rule is that a paragraph explaining a rule is a translation job for a
+person; these four sentences are the front door, read by the people least likely
+of anyone here to read English, and short enough to hold in a dictionary
+honestly.
 
 ### Give it its name — 1,124 checks
 It has been called "Order Portal" since the file was uploaded, which was
