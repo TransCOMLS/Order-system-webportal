@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **33,714**. The dependency list
+The file started at **1,230 lines** and is now **34,661**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,30 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Work out the duty roster — 983 checks
+The officials roster knew who was appointed and what they were licensed for,
+but nobody was on a position. A meet appoints a panel for the week — the
+Thailand Age Group 2026 list is seventeen people, three referees and two
+starters and four judges of stroke among them — and rotates them across a dozen
+sessions, and that rota was being worked out on paper the night before.
+
+What a session needs is now a setting, defaulting to the sport's own shape and
+scaling the per-lane positions to the pool. Build the rota and it fills from
+whoever is appointed to each job, taking whoever has done the fewest sessions,
+so nobody works twice as hard as the person beside them. A position that asks
+for a licence says so, and somebody below the grade is flagged rather than
+quietly accepted. Confirm people on the morning, mark them absent when they do
+not turn up, and the position reopens. It all prints as the sheet that goes on
+the wall by the pool.
+
+The interesting part was the clash rule. "Nobody on two sessions the same day"
+was the obvious rule and it is wrong: a chief timekeeper who does the morning
+heats does the evening finals too, which is exactly how a panel of seventeen
+covers four days — under the strict rule the rota could not staff a second
+session and said the meet was short of eleven people it had. A clash is two
+sessions that *start together*, not two on the same day. Put somebody on both
+by hand and the sheet says so rather than refusing; the referee decides.
 
 ### Put the results on a board anybody can read — 957 checks
 A championship exists to produce a result, and the result is public — it goes

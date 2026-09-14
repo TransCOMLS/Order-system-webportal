@@ -19,7 +19,7 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (957 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (983 checks)
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -346,6 +346,39 @@ clipboard on a beach.
   the classification rather than being overwritten by it.
 - **It all prints**: the races with their courses and cover, every water reading
   with what it meant, and the classification beside the finish order.
+
+### The duty roster
+
+The officials roster knew who was appointed and what they were licensed for,
+but nobody was on a position. A meet appoints a panel for the week — the
+Thailand Age Group 2026 list is seventeen people: three referees, two starters,
+four judges of stroke, one of everything else — and then rotates them across a
+dozen sessions. That rota was being worked out on paper the night before.
+
+- **What a session needs is a setting.** The sport's own shape is the default —
+  a referee, a starter, a chief finish judge, a chief inspector at each end, a
+  chief timekeeper, a timekeeper and a turn judge per lane, four judges of
+  stroke — and a ten-lane pool gets ten of the per-lane ones. Set it once for
+  the meet (a meet with automatic timing appoints no timekeepers) and every
+  session follows, or give one session its own.
+- **Build the rota and it fills from whoever is appointed to each job**, taking
+  whoever has done the fewest sessions so far, so nobody works twice as hard as
+  the person beside them. Tick the box and it will use anybody licensed for the
+  position when there are not enough of the appointed ones.
+- **Nobody is put in two places at once** — but a chief timekeeper who does the
+  morning heats does the evening finals too, which is how a panel of seventeen
+  covers four days. So a clash is two sessions that *start together*, not two on
+  the same day. Put somebody on both by hand and the sheet says so rather than
+  refusing: the referee decides.
+- **A rebuilt rota leaves alone anybody who was put on a position by hand.** It
+  is a proposal; the referee signs it off.
+- **A position that asks for a licence says so**, and somebody below the grade
+  is flagged on the sheet rather than quietly accepted.
+- **Confirm people on the morning, mark them absent when they do not turn up**,
+  and the position reopens.
+- **The duty sheet prints**: one line per position, session by session, with a
+  page of what is still vacant and a page of how many sessions each official
+  has been given.
 
 ### The public scoreboard
 
@@ -1114,7 +1147,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 957 checks: signup for both account types (and that signup
+database and runs 983 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1138,7 +1171,8 @@ and the judges' panels that score them, coach cards and the difficulty they
 declare, medal ceremonies and the podium the
 minus one rule leaves, open water from the course to the classification, the
 record book and what a meet does to it, the public scoreboard and what it must
-not leak, and the certificates. It makes no network calls.
+not leak, the duty roster and the clashes it refuses to write down, and the
+certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

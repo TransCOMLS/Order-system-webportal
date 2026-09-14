@@ -396,6 +396,37 @@ CREATE TABLE IF NOT EXISTS competition_officials (
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS session_duties (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    session_id     INTEGER NOT NULL REFERENCES competition_sessions(id),
+    official_id    INTEGER REFERENCES competition_officials(id),
+    function       TEXT NOT NULL,
+    -- Which one: lane 4's timekeeper, the turn judge at the start end. The
+    -- rules put more than one person on most of these positions, and the sheet
+    -- has to say which is which.
+    position       INTEGER,
+    position_label TEXT,
+    status         TEXT NOT NULL DEFAULT 'assigned'
+                   CHECK (status IN ('assigned','confirmed','absent','stood_down')),
+    note           TEXT,
+    assigned_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    assigned_by    INTEGER REFERENCES users(id),
+    UNIQUE (session_id, function, position)
+);
+
+CREATE TABLE IF NOT EXISTS session_panel (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id INTEGER NOT NULL REFERENCES competitions(id),
+    session_id     INTEGER REFERENCES competition_sessions(id),
+    discipline     TEXT,
+    function       TEXT NOT NULL,
+    needed         INTEGER NOT NULL DEFAULT 1,
+    min_grade      TEXT,
+    note           TEXT,
+    UNIQUE (competition_id, session_id, function)
+);
+
 CREATE TABLE IF NOT EXISTS competition_phases (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     competition_id INTEGER NOT NULL REFERENCES competitions(id),
@@ -1240,6 +1271,9 @@ CREATE INDEX IF NOT EXISTS idx_age_groups_competition ON competition_age_groups(
 CREATE INDEX IF NOT EXISTS idx_comp_disciplines ON competition_disciplines(competition_id);
 CREATE INDEX IF NOT EXISTS idx_phases_competition ON competition_phases(competition_id);
 CREATE INDEX IF NOT EXISTS idx_officials_competition ON competition_officials(competition_id);
+CREATE INDEX IF NOT EXISTS idx_duties_session ON session_duties(session_id);
+CREATE INDEX IF NOT EXISTS idx_duties_official ON session_duties(official_id);
+CREATE INDEX IF NOT EXISTS idx_panel_competition ON session_panel(competition_id);
 CREATE INDEX IF NOT EXISTS idx_drafts_user ON form_drafts(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_reopenings_delegation ON phase_reopenings(delegation_id);
 CREATE INDEX IF NOT EXISTS idx_competition_rates ON competition_rates(competition_id);
@@ -9192,6 +9226,561 @@ def set_dive_rules(competition_id, event_id):
                                 "note": v["note"]} for k, v in DIVE_PANELS.items()]})
 
 
+# ---- the duty roster ----------------------------------------------------------
+#
+#   "Referee, Referee, Referee, Starter, Starter, Control-Room Official,
+#    Chief Finish Judge, Chief Inspector of Start Turns, Chief Inspector of
+#    End Turns, Chief Timekeeper, Judges of Stroke ×4, Announcer, Support Staff"
+#                                   — Thailand Age Group 2026, the appointed panel
+#
+# A meet appoints a panel for the week — three referees, two starters, four
+# judges of stroke — and then rotates them across a dozen sessions. Who is on
+# which position for which session is the sheet the referee pins up on the wall
+# by the pool, and it was being worked out on paper the night before.
+#
+# Two halves: what a session needs, and who is on it. The first is a setting,
+# because a ten-lane pool needs ten timekeepers and a six-lane pool does not,
+# and because a championship with electronic timing runs a different panel from
+# a club meet with stopwatches. The second is the rota — which the portal can
+# propose, spreading the load and never putting one person in two places at
+# once, but which the referee signs off.
+
+# The shape of a session, and how many of each the rules put on it. Positions
+# that scale with the pool say so rather than carrying a number: a timekeeper
+# per lane means eight in an eight-lane pool.
+PANEL_SHAPE = {
+    "swimming": [
+        ("REF", 1, None, "One referee has the session."),
+        ("START", 1, None, "The starter, who may also be a referee at another session."),
+        ("CFJ", 1, None, None),
+        ("CIST", 1, None, "At the start end."),
+        ("CIET", 1, None, "At the turning end."),
+        ("CTK", 1, None, None),
+        ("TK", "per_lane", None, "One timekeeper a lane where timing is manual."),
+        ("IOT", "per_lane", None, "One inspector of turns a lane, each end."),
+        ("JOS", 4, None, "Two a side is the usual panel."),
+        ("CR", 1, None, None),
+        ("REC", 1, None, None),
+        ("ANN", 1, None, None),
+        ("CLERK", 1, None, None),
+    ],
+    "diving": [
+        ("REF", 1, None, None),
+        ("JUDGE", 7, None, "Seven judges for an individual event; eleven for synchronised."),
+        ("REC", 1, None, None),
+        ("ANN", 1, None, None),
+    ],
+    "artistic": [
+        ("REF", 1, None, None),
+        ("JUDGE", 5, None, "Execution, artistic impression and difficulty panels."),
+        ("TC", 1, None, "The technical controller checks the declared elements."),
+        ("REC", 1, None, None),
+    ],
+    "water_polo": [
+        ("REF", 2, None, "Two referees, one each side."),
+        ("JUDGE", 2, None, "Goal judges."),
+        ("REC", 1, None, None),
+        ("ANN", 1, None, None),
+    ],
+    "open_water": [
+        ("REF", 1, None, None),
+        ("CFJ", 1, None, None),
+        ("JUDGE", 4, None, "Turn judges on the buoys."),
+        ("REC", 1, None, None),
+    ],
+}
+DUTY_STATUSES = {
+    "assigned": "Assigned",
+    "confirmed": "Confirmed",
+    "absent": "Did not attend",
+    "stood_down": "Stood down",
+}
+# A position somebody has to hold a licence for. Everything else is the
+# appointing federation's judgement, which is where it belongs.
+GRADE_ORDER = ["TRAINEE", "CLUB", "NATIONAL", "CONT", "WA_BRONZE", "WA_SILVER", "WA_GOLD"]
+
+
+def grade_at_least(grade, minimum):
+    """Is this licence at or above the one the position asks for?"""
+    if not minimum:
+        return True
+    if grade not in GRADE_ORDER or minimum not in GRADE_ORDER:
+        return grade == minimum
+    return GRADE_ORDER.index(grade) >= GRADE_ORDER.index(minimum)
+
+
+def lane_count_for(competition):
+    return int(competition["lanes"] or 8) if "lanes" in competition.keys() else 8
+
+
+def default_panel(competition, discipline, lanes):
+    """What a session of this sport needs, before anybody edits it."""
+    out = []
+    for function, needed, min_grade, note in PANEL_SHAPE.get(discipline or "swimming",
+                                                             PANEL_SHAPE["swimming"]):
+        count = lanes if needed == "per_lane" else int(needed)
+        out.append({"function": function, "needed": count, "min_grade": min_grade, "note": note,
+                    "scales_with_lanes": needed == "per_lane"})
+    return out
+
+
+def session_panel(conn, competition, session):
+    """What this session needs: what was set for it, or the shape of its sport."""
+    lanes = lane_count_for(competition)
+    discipline = session["discipline"] if session else None
+    # A panel set on the session is the panel, not an addition to the default:
+    # cutting a session down to four positions has to actually cut it down.
+    # The meet-wide panel does the same job for every session that has none of
+    # its own, and the sport's shape is the fallback under both.
+    rows = conn.execute(
+        """SELECT * FROM session_panel WHERE competition_id = ? AND session_id = ? ORDER BY id""",
+        (competition["id"], session["id"] if session else None)).fetchall()
+    if not rows:
+        rows = conn.execute(
+            """SELECT * FROM session_panel WHERE competition_id = ? AND session_id IS NULL
+               AND (discipline IS NULL OR discipline = ?) ORDER BY id""",
+            (competition["id"], discipline)).fetchall()
+    if not rows:
+        return default_panel(competition, discipline, lanes)
+    wanted = [{"function": row["function"], "needed": row["needed"],
+               "min_grade": row["min_grade"], "note": row["note"],
+               "scales_with_lanes": False, "set_here": True} for row in rows]
+    return sorted(wanted,
+                  key=lambda p: list(OFFICIAL_FUNCTIONS).index(p["function"])
+                  if p["function"] in OFFICIAL_FUNCTIONS else 99)
+
+
+def sessions_overlap(one, other):
+    """Two sessions a person cannot both be at.
+
+    Not simply "the same day". A meet runs one session at a time in one pool,
+    and the chief timekeeper who does the morning heats does the evening finals
+    too — that is how a panel of seventeen covers a four-day championship.
+
+    What a person cannot do is be in two places at once, so the test is the
+    start time: same day and the same start means two things running together,
+    which is two pools or a mistake either way. Different starts on the same
+    day run one after the other.
+    """
+    if one["id"] == other["id"]:
+        return False
+    if one["session_date"] and other["session_date"] and one["session_date"] != other["session_date"]:
+        return False
+    if one["starts_at"] and other["starts_at"]:
+        return one["starts_at"] == other["starts_at"]
+    # No start time on one of them, so there is nothing to tell them apart by
+    # and the same day is as close as this can get.
+    return True
+
+
+def duty_roster(conn, competition, session):
+    """One session's sheet: every position, who is on it, and what is missing."""
+    duties = conn.execute(
+        """SELECT d.*, o.full_name, o.country, o.grade, o.licence_expiry, o.function AS appointed_as
+           FROM session_duties d LEFT JOIN competition_officials o ON o.id = d.official_id
+           WHERE d.session_id = ? ORDER BY d.function, d.position""", (session["id"],)).fetchall()
+    by_function = {}
+    for row in duties:
+        by_function.setdefault(row["function"], []).append(row)
+
+    positions, problems = [], []
+    for want in session_panel(conn, competition, session):
+        filled = by_function.get(want["function"], [])
+        on_duty = [d for d in filled if d["status"] in ("assigned", "confirmed")]
+        for index in range(1, want["needed"] + 1):
+            duty = next((d for d in filled if (d["position"] or 1) == index), None)
+            entry = {
+                "function": want["function"],
+                "function_label": OFFICIAL_FUNCTIONS.get(want["function"], want["function"]),
+                "position": index,
+                "position_label": (duty["position_label"] if duty else None)
+                                  or position_name(want["function"], index, want["needed"]),
+                "min_grade": want["min_grade"],
+                "min_grade_label": OFFICIAL_GRADES.get(want["min_grade"] or "", want["min_grade"]),
+            }
+            if duty:
+                entry.update({
+                    "duty_id": duty["id"], "official_id": duty["official_id"],
+                    "full_name": duty["full_name"], "country": duty["country"],
+                    "grade": duty["grade"],
+                    "grade_label": OFFICIAL_GRADES.get(duty["grade"] or "", duty["grade"]),
+                    "status": duty["status"],
+                    "status_label": DUTY_STATUSES.get(duty["status"], duty["status"]),
+                    "note": duty["note"],
+                    "licence_ok": grade_at_least(duty["grade"], want["min_grade"]),
+                })
+                if not entry["licence_ok"]:
+                    problems.append(f"{duty['full_name']} is on {entry['function_label']}, which "
+                                    f"asks for {entry['min_grade_label']}")
+            else:
+                # The same keys either way, so a sheet or a screen never has to
+                # ask whether a position is filled before it can read it.
+                entry.update({"duty_id": None, "official_id": None, "full_name": None,
+                              "country": None, "grade": None, "grade_label": None, "note": None,
+                              "status": "vacant", "status_label": "Vacant", "licence_ok": None})
+            positions.append(entry)
+        short = want["needed"] - len(on_duty)
+        if short > 0:
+            problems.append(f"{short} short of "
+                            f"{OFFICIAL_FUNCTIONS.get(want['function'], want['function'])}")
+
+    # Nobody in two places at once. Checked across every session of the meet,
+    # because the clash is with the other session, not with this one.
+    every = conn.execute("SELECT * FROM competition_sessions WHERE competition_id = ?",
+                         (competition["id"],)).fetchall()
+    others = {s["id"]: s for s in every if sessions_overlap(session, s)}
+    clashes = []
+    if others:
+        marks = ",".join("?" * len(others))
+        for row in conn.execute(
+                f"""SELECT d.*, o.full_name, s.name AS session_name FROM session_duties d
+                    JOIN competition_officials o ON o.id = d.official_id
+                    JOIN competition_sessions s ON s.id = d.session_id
+                    WHERE d.session_id IN ({marks}) AND d.status IN ('assigned','confirmed')
+                      AND d.official_id IN (SELECT official_id FROM session_duties
+                                            WHERE session_id = ? AND official_id IS NOT NULL
+                                              AND status IN ('assigned','confirmed'))""",
+                (*others, session["id"])):
+            clashes.append({"official_id": row["official_id"], "full_name": row["full_name"],
+                            "session_id": row["session_id"], "session_name": row["session_name"],
+                            "function": OFFICIAL_FUNCTIONS.get(row["function"], row["function"])})
+    problems += [f"{c['full_name']} is also down for {c['session_name'] or 'another session'}"
+                 for c in clashes]
+    return {
+        "session_id": session["id"], "session_name": session["name"],
+        "session_date": session["session_date"], "session_no": session["session_no"],
+        "discipline": session["discipline"],
+        "warm_up_at": session["warmup_from"], "starts_at": session["starts_at"],
+        "venue": session["venue"],
+        "positions": positions, "clashes": clashes,
+        "filled": sum(1 for p in positions if p["official_id"]),
+        "needed": len(positions),
+        "problems": problems, "ready": not problems,
+    }
+
+
+def position_name(function, index, of):
+    """'Lane 4', 'Turn judge 2' — what the sheet writes beside a name."""
+    if of <= 1:
+        return None
+    if function in ("TK", "IOT"):
+        return f"Lane {index}"
+    return f"{OFFICIAL_FUNCTIONS.get(function, function)} {index}"
+
+
+def load_session(conn, competition_id, session_id):
+    row = conn.execute("SELECT * FROM competition_sessions WHERE id = ? AND competition_id = ?",
+                       (session_id, competition_id)).fetchone()
+    if not row:
+        raise NotFound("That session isn't on this competition")
+    return row
+
+
+@app.get("/api/competitions/<int:competition_id>/duties")
+@require_auth
+@require_role(*STAFF_ROLES)
+def list_duties(competition_id):
+    """The whole roster, session by session — the sheet on the wall."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    sessions = load_sessions(conn, competition_id)
+    if request.args.get("session_id", "").isdigit():
+        sessions = [s for s in sessions if s["id"] == int(request.args["session_id"])]
+    rosters = [duty_roster(conn, competition, s) for s in sessions]
+    officials = conn.execute(
+        """SELECT * FROM competition_officials WHERE competition_id = ? AND status != 'withdrawn'
+           ORDER BY sort_order, id""", (competition_id,)).fetchall()
+    # How hard each person is being worked: a rota nobody can read is a rota
+    # somebody will argue with.
+    load = {}
+    for row in conn.execute(
+            """SELECT official_id, COUNT(*) AS n FROM session_duties
+               WHERE competition_id = ? AND status IN ('assigned','confirmed')
+               GROUP BY official_id""", (competition_id,)):
+        load[row["official_id"]] = row["n"]
+    return jsonify({
+        "sessions": rosters,
+        "officials": [{**official_to_json(o), "sessions": load.get(o["id"], 0)} for o in officials],
+        "functions": [{"code": c, "label": l} for c, l in OFFICIAL_FUNCTIONS.items()],
+        "grades": [{"code": c, "label": l} for c, l in OFFICIAL_GRADES.items()],
+        "statuses": [{"code": c, "label": l} for c, l in DUTY_STATUSES.items()],
+        "ready": sum(1 for r in rosters if r["ready"]),
+        "vacant": sum(r["needed"] - r["filled"] for r in rosters),
+    })
+
+
+@app.put("/api/competitions/<int:competition_id>/panel")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_meet_panel(competition_id):
+    """The panel every session of this meet runs, unless a session says otherwise.
+
+    A meet with automatic timing appoints no timekeepers and a ten-lane pool
+    needs ten, so the shape is set once here rather than a dozen times.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    discipline = clean_text(data.get("discipline"), max_length=30) or None
+    wanted = data.get("panel")
+    if not isinstance(wanted, list):
+        raise ApiError("Send the panel as a list, one entry per position")
+    conn.execute(
+        """DELETE FROM session_panel WHERE competition_id = ? AND session_id IS NULL
+           AND (discipline IS ? OR discipline = ?)""", (competition_id, discipline, discipline))
+    for item in wanted:
+        function, needed, grade, note = read_panel_row(item)
+        if needed:
+            conn.execute(
+                """INSERT INTO session_panel (competition_id, session_id, discipline, function,
+                       needed, min_grade, note) VALUES (?,NULL,?,?,?,?,?)""",
+                (competition_id, discipline, function, needed, grade, note))
+    audit(conn, "duty.meet_panel", "competition", competition_id,
+          f"{discipline or 'every sport'}: {len(wanted)} position(s)")
+    conn.commit()
+    sessions = load_sessions(conn, competition_id)
+    return jsonify({"panel": session_panel(conn, competition, sessions[0] if sessions else None),
+                    "sessions": [duty_roster(conn, competition, s) for s in sessions]})
+
+
+@app.get("/api/competitions/<int:competition_id>/panel")
+@require_auth
+@require_role(*STAFF_ROLES)
+def get_meet_panel(competition_id):
+    """What a session of this meet needs, and what the sport's shape would be."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    sessions = load_sessions(conn, competition_id)
+    discipline = request.args.get("discipline")
+    return jsonify({
+        "panel": session_panel(conn, competition, sessions[0] if sessions else None),
+        "default": default_panel(competition, discipline or "swimming",
+                                 lane_count_for(competition)),
+        "lanes": lane_count_for(competition),
+        "functions": [{"code": c, "label": l} for c, l in OFFICIAL_FUNCTIONS.items()],
+        "grades": [{"code": c, "label": l} for c, l in OFFICIAL_GRADES.items()],
+    })
+
+
+def read_panel_row(item):
+    """One line of a panel: the position, how many, and any licence it asks for."""
+    function = (clean_text(item.get("function"), max_length=10) or "").upper()
+    if function not in OFFICIAL_FUNCTIONS:
+        raise ApiError(f"A position is one of: {', '.join(OFFICIAL_FUNCTIONS)}")
+    needed = int(item.get("needed") or 0)
+    if not 0 <= needed <= 40:
+        raise ApiError(f"{OFFICIAL_FUNCTIONS[function]}: a session takes up to forty of one thing")
+    grade = (clean_text(item.get("min_grade"), max_length=12) or "").upper() or None
+    if grade and grade not in OFFICIAL_GRADES:
+        raise ApiError(f"A licence grade is one of: {', '.join(OFFICIAL_GRADES)}")
+    return function, needed, grade, clean_text(item.get("note"), max_length=200) or None
+
+
+@app.put("/api/competitions/<int:competition_id>/sessions/<int:session_id>/panel")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_session_panel(competition_id, session_id):
+    """What this session needs — a ten-lane pool needs ten timekeepers."""
+    data = body()
+    conn = db()
+    load_competition(conn, competition_id)
+    session = load_session(conn, competition_id, session_id)
+    wanted = data.get("panel")
+    if not isinstance(wanted, list):
+        raise ApiError("Send the panel as a list, one entry per position")
+    conn.execute("DELETE FROM session_panel WHERE competition_id = ? AND session_id = ?",
+                 (competition_id, session_id))
+    for item in wanted:
+        function, needed, grade, note = read_panel_row(item)
+        if needed:
+            conn.execute(
+                """INSERT INTO session_panel (competition_id, session_id, discipline, function,
+                       needed, min_grade, note) VALUES (?,?,?,?,?,?,?)""",
+                (competition_id, session_id, session["discipline"], function, needed, grade, note))
+    audit(conn, "duty.panel", "competition", competition_id,
+          f"{session['name'] or session['session_date']}: {len(wanted)} position(s)")
+    conn.commit()
+    competition = load_competition(conn, competition_id)
+    return jsonify(duty_roster(conn, competition, load_session(conn, competition_id, session_id)))
+
+
+@app.put("/api/competitions/<int:competition_id>/sessions/<int:session_id>/duties")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_session_duties(competition_id, session_id):
+    """Put people on positions — the whole session at once, because that is the sheet."""
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    session = load_session(conn, competition_id, session_id)
+    duties = data.get("duties")
+    if not isinstance(duties, list):
+        raise ApiError("Send the duties as a list, one entry per position")
+    conn.execute("DELETE FROM session_duties WHERE session_id = ?", (session_id,))
+    seen = set()
+    for item in duties:
+        function = (clean_text(item.get("function"), max_length=10) or "").upper()
+        if function not in OFFICIAL_FUNCTIONS:
+            raise ApiError(f"A position is one of: {', '.join(OFFICIAL_FUNCTIONS)}")
+        official_id = item.get("official_id")
+        if official_id in ("", None):
+            continue                    # a vacant position is simply not written down
+        official = conn.execute(
+            "SELECT * FROM competition_officials WHERE id = ? AND competition_id = ?",
+            (official_id, competition_id)).fetchone()
+        if not official:
+            raise ApiError("One of those officials is not appointed to this competition")
+        position = int(item.get("position") or 1)
+        if (function, position) in seen:
+            raise ApiError(f"Two people are down for {OFFICIAL_FUNCTIONS[function]} {position}")
+        seen.add((function, position))
+        status = str(item.get("status") or "assigned").strip().lower()
+        if status not in DUTY_STATUSES:
+            raise ApiError(f"A duty is one of: {', '.join(DUTY_STATUSES)}")
+        conn.execute(
+            """INSERT INTO session_duties (competition_id, session_id, official_id, function,
+                   position, position_label, status, note, assigned_by)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (competition_id, session_id, official["id"], function, position,
+             clean_text(item.get("position_label"), max_length=60) or None, status,
+             clean_text(item.get("note"), max_length=200) or None, g.current_user["sub"]))
+    audit(conn, "duty.assign", "competition", competition_id,
+          f"{session['name'] or session['session_date']}: {len(seen)} on duty")
+    conn.commit()
+    return jsonify(duty_roster(conn, competition, session))
+
+
+@app.post("/api/competitions/<int:competition_id>/duties/rota")
+@require_auth
+@require_role(*STAFF_ROLES)
+def build_rota(competition_id):
+    """Propose a rota: everybody appointed, spread over the sessions.
+
+    Nobody is put in two places at once and nobody is worked twice as hard as
+    the person beside them — the panel is filled from whoever has done the
+    fewest sessions so far. It is a proposal: the referee moves people about
+    afterwards, which is why it never overwrites a position somebody has
+    already been put on by hand.
+    """
+    data = body()
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    sessions = load_sessions(conn, competition_id)
+    if not sessions:
+        raise ApiError("Set the sessions up first — a rota is a rota across sessions")
+    only = data.get("session_id")
+    if only:
+        sessions = [s for s in sessions if s["id"] == int(only)]
+    officials = conn.execute(
+        """SELECT * FROM competition_officials WHERE competition_id = ? AND status != 'withdrawn'
+           ORDER BY sort_order, id""", (competition_id,)).fetchall()
+    if not officials:
+        raise ApiError("Nobody is appointed yet — put the officials on first")
+
+    load = {o["id"]: 0 for o in officials}
+    booked = {}                          # session_id -> set of official ids already on it
+    for row in conn.execute(
+            """SELECT official_id, session_id FROM session_duties WHERE competition_id = ?
+               AND status IN ('assigned','confirmed')""", (competition_id,)):
+        load[row["official_id"]] = load.get(row["official_id"], 0) + 1
+        booked.setdefault(row["session_id"], set()).add(row["official_id"])
+
+    placed, skipped = 0, []
+    for session in sessions:
+        taken = conn.execute(
+            "SELECT function, position FROM session_duties WHERE session_id = ?",
+            (session["id"],)).fetchall()
+        held = {(t["function"], t["position"] or 1) for t in taken}
+        # Whoever is on another session the same day is not available for this
+        # one, so the clash never gets written down in the first place.
+        elsewhere = set()
+        for other in sessions if only else load_sessions(conn, competition_id):
+            if sessions_overlap(session, other):
+                elsewhere |= booked.get(other["id"], set())
+        for want in session_panel(conn, competition, session):
+            # Somebody appointed to the job comes first; anybody with a licence
+            # at least as good will do when there are not enough of them.
+            pool = [o for o in officials
+                    if o["function"] == want["function"]
+                    and grade_at_least(o["grade"], want["min_grade"])]
+            fallback = [o for o in officials
+                        if o["function"] != want["function"]
+                        and grade_at_least(o["grade"], want["min_grade"])]
+            for index in range(1, want["needed"] + 1):
+                if (want["function"], index) in held:
+                    continue
+                candidates = sorted(
+                    [o for o in pool if o["id"] not in booked.get(session["id"], set())
+                     and o["id"] not in elsewhere],
+                    key=lambda o: (load[o["id"]], o["sort_order"], o["id"]))
+                if not candidates and data.get("use_anyone"):
+                    candidates = sorted(
+                        [o for o in fallback if o["id"] not in booked.get(session["id"], set())
+                         and o["id"] not in elsewhere],
+                        key=lambda o: (load[o["id"]], o["sort_order"], o["id"]))
+                if not candidates:
+                    skipped.append({"session": session["name"] or session["session_date"],
+                                    "function": OFFICIAL_FUNCTIONS.get(want["function"],
+                                                                       want["function"]),
+                                    "position": index,
+                                    "why": "nobody appointed to it is free"})
+                    continue
+                chosen = candidates[0]
+                conn.execute(
+                    """INSERT INTO session_duties (competition_id, session_id, official_id,
+                           function, position, position_label, assigned_by)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (competition_id, session["id"], chosen["id"], want["function"], index,
+                     position_name(want["function"], index, want["needed"]),
+                     g.current_user["sub"]))
+                booked.setdefault(session["id"], set()).add(chosen["id"])
+                load[chosen["id"]] += 1
+                placed += 1
+    audit(conn, "duty.rota", "competition", competition_id,
+          f"{placed} position(s) filled across {len(sessions)} session(s)")
+    conn.commit()
+    rosters = [duty_roster(conn, competition, s) for s in sessions]
+    return jsonify({"placed": placed, "unfilled": skipped, "sessions": rosters,
+                    "busiest": sorted(({"official_id": k, "sessions": v} for k, v in load.items()
+                                       if v), key=lambda x: -x["sessions"])[:5]}), 201
+
+
+@app.patch("/api/duties/<int:duty_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def update_duty(duty_id):
+    """Confirm somebody, or mark them absent when they do not turn up."""
+    data = body()
+    conn = db()
+    row = conn.execute("SELECT * FROM session_duties WHERE id = ?", (duty_id,)).fetchone()
+    if not row:
+        raise NotFound("That duty isn't on the roster")
+    fields = {}
+    if "status" in data:
+        status = str(data.get("status") or "").strip().lower()
+        if status not in DUTY_STATUSES:
+            raise ApiError(f"A duty is one of: {', '.join(DUTY_STATUSES)}")
+        fields["status"] = status
+    if "note" in data:
+        fields["note"] = clean_text(data.get("note"), max_length=200) or None
+    if "official_id" in data:
+        official = conn.execute(
+            "SELECT id FROM competition_officials WHERE id = ? AND competition_id = ?",
+            (data.get("official_id"), row["competition_id"])).fetchone()
+        if not official:
+            raise ApiError("That official is not appointed to this competition")
+        fields["official_id"] = official["id"]
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE session_duties SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                 (*fields.values(), duty_id))
+    audit(conn, "duty.update", "competition", row["competition_id"], ", ".join(fields))
+    conn.commit()
+    competition = load_competition(conn, row["competition_id"])
+    session = load_session(conn, row["competition_id"], row["session_id"])
+    return jsonify(duty_roster(conn, competition, session))
+
+
 # ---- the public scoreboard ----------------------------------------------------
 #
 # A championship exists to produce a result, and the result is public: it goes
@@ -12707,6 +13296,7 @@ OFFICIAL_FUNCTIONS = {
     "START": "Starter",
     "CFJ": "Chief Finish Judge",
     "CIST": "Chief Inspector of Start & Turns",
+    "CIET": "Chief Inspector of End Turns",
     "IOT": "Inspector of Turns",
     "CTK": "Chief Timekeeper",
     "TK": "Timekeeper",
@@ -19076,6 +19666,10 @@ REPORT_KINDS = {
                "about": "Who was selected against the plan's criteria, who told them, who "
                         "chaperoned them, and whether they arrived. Samples stay with the "
                         "testing authority."},
+    "duties": {"label": "Duty roster", "scope": "all",
+               "about": "Who is on which position for which session — the sheet on the wall by "
+                        "the pool — plus what is still vacant and how hard each official is "
+                        "being worked."},
     "coach_cards": {"label": "Coach cards", "scope": "own",
                     "about": "Every artistic swimming routine as declared: the elements in order, "
                              "their declared difficulty, what each one did, and what the routine "
@@ -19176,7 +19770,7 @@ def competition_report(competition_id, kind):
                "timetable": _timetable_report, "doping": _doping_report,
                "dives": _dives_report, "ceremonies": _ceremony_report,
                "open_water": _open_water_report, "records": _record_book_report,
-               "coach_cards": _coach_card_report}[kind]
+               "coach_cards": _coach_card_report, "duties": _duty_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -19251,6 +19845,35 @@ def _doping_report(conn, competition, _delegation_ids):
                         "in this system."]]
     return "Doping control log", headers, table, [("Doping control", headers, table),
                                                   ("The plan", ["", ""], summary)]
+
+
+def _duty_report(conn, competition, _delegation_ids):
+    """The sheet the referee pins up: one line per position, session by session."""
+    sessions = load_sessions(conn, competition["id"])
+    headers = ["Session", "Date", "Starts", "Position", "Which", "Official", "Country",
+               "Licence", "Status", "Note"]
+    table, gaps, load = [], [], {}
+    for session in sessions:
+        roster = duty_roster(conn, competition, session)
+        label = roster["session_name"] or f"Session {roster['session_no'] or ''}".strip()
+        for spot in roster["positions"]:
+            table.append([label, roster["session_date"] or "", roster["starts_at"] or "",
+                          spot["function_label"], spot["position_label"] or "",
+                          spot["full_name"] or "— vacant —", spot["country"] or "",
+                          (spot.get("grade_label") or "")
+                          + ("" if spot.get("licence_ok") is not False else " — below the grade"),
+                          spot["status_label"], spot.get("note") or ""])
+            if spot["full_name"]:
+                load[spot["full_name"]] = load.get(spot["full_name"], 0) + 1
+            else:
+                gaps.append([label, roster["session_date"] or "", spot["function_label"],
+                             spot["position_label"] or "",
+                             spot["min_grade_label"] or "no licence required"])
+    worked = sorted(([name, count] for name, count in load.items()), key=lambda r: (-r[1], r[0]))
+    sheets = [("Duty roster", headers, table),
+              ("Still vacant", ["Session", "Date", "Position", "Which", "Licence needed"], gaps),
+              ("Sessions each", ["Official", "Sessions"], worked)]
+    return "Duty roster", headers, table, sheets
 
 
 def _coach_card_report(conn, competition, delegation_ids):
@@ -23776,6 +24399,31 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Duty roster</h2>
+          <span class="muted" id="duty-note">Who is on which position</span></div>
+        <p class="muted" style="margin-top:-6px;">A panel is appointed for the week &mdash; three
+          referees, two starters, four judges of stroke &mdash; and rotated across the sessions.
+          Build a rota and nobody ends up in two places at once or works twice as hard as the
+          person beside them; then move people about, because the referee signs it off, not this.</p>
+        <div class="actions">
+          <button class="small primary" id="duty-rota-btn">Build the rota</button>
+          <button class="small" id="duty-panel-btn">The panel every session runs</button>
+          <label class="check"><input type="checkbox" id="duty-anyone" />
+            Fill a gap with anyone licensed for it, not only those appointed to that job</label>
+        </div>
+        <div id="duty-panel-box" style="display:none;margin-top:10px;">
+          <p class="muted" style="font-size:12.5px;">How many of each position a session needs. A
+            meet with automatic timing appoints no timekeepers; a ten-lane pool needs ten. Set it
+            once here and every session follows, except one that has been given its own.</p>
+          <div id="duty-panel-rows"></div>
+          <div class="actions"><button class="small primary" id="duty-panel-save">Save the panel</button>
+            <button class="small" id="duty-panel-cancel">Cancel</button></div>
+        </div>
+        <div id="duty-error" class="field-error" style="display:none"></div>
+        <div id="duty-list" style="margin-top:12px;">Loading&hellip;</div>
+      </div>
+
+      <div class="card section-title">
         <div class="card-head"><h2>Medal ceremonies</h2>
           <span class="muted" id="cer-note">Who stands where, and when</span></div>
         <p class="muted" style="margin-top:-6px;">A handbook writes them into the running order between
@@ -24918,6 +25566,79 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("ow-error", e.message); }
     }
 
+    /* ---------- the duty roster ---------- */
+    let dutyData = null;
+    async function loadDuties() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/duties`);
+        dutyData = data;
+        $("duty-note").textContent = data.sessions.length === 0
+          ? "Set the sessions up first"
+          : `${data.sessions.length} session(s) · ${data.ready} ready · ${data.vacant} position(s) vacant`;
+        const people = data.officials.map((o) =>
+          `<option value="${o.id}">${esc(o.full_name)} — ${esc(o.function_label)}`
+          + `${o.grade_label ? ` (${esc(o.grade_label)})` : ""}</option>`).join("");
+        $("duty-list").innerHTML = data.sessions.length === 0
+          ? `<p class="muted">No sessions yet. A rota is a rota across sessions.</p>`
+          : data.sessions.map((s) => `<details class="card section-title"
+              style="margin-bottom:12px;"${s.ready ? "" : " open"}>
+              <summary class="card-head" style="cursor:pointer;">
+                <h3 style="margin:0;display:inline;">${esc(s.session_name
+                  || ("Session " + (s.session_no || "")))}</h3>
+                <span class="${s.ready ? "field-ok" : "muted"}">${s.filled}/${s.needed}
+                  ${s.ready ? "· ready" : "· " + esc(s.problems.slice(0, 2).join("; "))}</span>
+              </summary>
+              <div class="muted" style="font-size:12.5px;margin:6px 0 8px;">
+                ${s.session_date ? esc(formatDate(s.session_date)) : ""}
+                ${s.warm_up_at ? ` · warm-up ${esc(s.warm_up_at)}` : ""}
+                ${s.starts_at ? ` · starts ${esc(s.starts_at)}` : ""}
+                ${s.venue ? ` · ${esc(s.venue)}` : ""}</div>
+              <table class="data"><thead><tr><th style="width:230px;">Position</th>
+                <th style="width:110px;">Which</th><th>Official</th>
+                <th style="width:170px;">State</th></tr></thead>
+                <tbody>${s.positions.map((p, i) => `<tr>
+                  <td>${esc(p.function_label)}${p.min_grade_label
+                    ? `<div class="muted">needs ${esc(p.min_grade_label)}</div>` : ""}</td>
+                  <td class="muted">${esc(p.position_label || "")}</td>
+                  <td><select data-duty="${s.session_id}:${p.function}:${p.position}">
+                    <option value="">— vacant —</option>${people}</select>
+                    ${p.licence_ok === false
+                      ? `<div class="field-error">below the grade this position asks for</div>` : ""}</td>
+                  <td>${p.duty_id ? `<select data-dutystate="${p.duty_id}">
+                        ${data.statuses.map((st) =>
+                          `<option value="${st.code}">${esc(st.label)}</option>`).join("")}
+                      </select>` : `<span class="muted">Vacant</span>`}</td>
+                </tr>`).join("")}</tbody></table>
+              <div class="actions"><button class="small primary" data-duty-save="${s.session_id}">
+                Save this sheet</button></div>
+            </details>`).join("");
+        data.sessions.forEach((s) => s.positions.forEach((p) => {
+          const sel = document.querySelector(`[data-duty="${s.session_id}:${p.function}:${p.position}"]`);
+          if (sel) sel.value = p.official_id || "";
+          const state = p.duty_id && document.querySelector(`[data-dutystate="${p.duty_id}"]`);
+          if (state) state.value = p.status;
+        }));
+        $("duty-list").querySelectorAll("[data-duty-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("duty-error", async () => {
+            const id = b.dataset.dutySave;
+            const duties = [...document.querySelectorAll(`[data-duty^="${id}:"]`)].map((sel) => {
+              const [, fn, pos] = sel.dataset.duty.split(":");
+              return { function: fn, position: Number(pos),
+                       official_id: sel.value ? Number(sel.value) : null };
+            }).filter((d) => d.official_id);
+            await api(`/api/competitions/${competitionId}/sessions/${id}/duties`,
+              { method: "PUT", body: JSON.stringify({ duties }) });
+            await loadDuties();
+          })));
+        $("duty-list").querySelectorAll("[data-dutystate]").forEach((sel) =>
+          sel.addEventListener("change", () => guard("duty-error", async () => {
+            await api(`/api/duties/${sel.dataset.dutystate}`,
+              { method: "PATCH", body: JSON.stringify({ status: sel.value }) });
+            await loadDuties();
+          })));
+      } catch (e) { showError("duty-error", e.message); }
+    }
+
     /* ---------- medal ceremonies ---------- */
     async function loadCeremonies() {
       try {
@@ -25538,7 +26259,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
-          await loadPhases(); await loadMeetings(); await loadCeremonies();
+          await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
         }
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
@@ -25653,6 +26374,50 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       ["mt-venue", "mt-link", "mt-language"].forEach((id) => { $(id).value = ""; });
       await loadMeetings();
       await loadCompetition();
+    }));
+
+    $("duty-panel-btn").addEventListener("click", () => guard("duty-error", async () => {
+      const shape = await api(`/api/competitions/${competitionId}/panel`);
+      const current = {};
+      shape.panel.forEach((p) => { current[p.function] = p; });
+      $("duty-panel-rows").innerHTML = `<table class="data"><thead><tr><th>Position</th>
+        <th style="width:110px;" class="num">How many</th>
+        <th style="width:230px;">Licence it asks for</th></tr></thead><tbody>
+        ${shape.functions.map((f) => `<tr>
+          <td>${esc(f.label)}</td>
+          <td><input data-panel="${f.code}" type="number" min="0" max="40" class="num"
+            style="width:80px;" value="${current[f.code] ? current[f.code].needed : ""}" /></td>
+          <td><select data-panelgrade="${f.code}"><option value="">any</option>
+            ${shape.grades.map((g) => `<option value="${g.code}">${esc(g.label)}</option>`).join("")}
+          </select></td></tr>`).join("")}</tbody></table>`;
+      shape.functions.forEach((f) => {
+        const sel = document.querySelector(`[data-panelgrade="${f.code}"]`);
+        if (sel) sel.value = (current[f.code] && current[f.code].min_grade) || "";
+      });
+      show("duty-panel-box", true);
+    }));
+    $("duty-panel-cancel").addEventListener("click", () => show("duty-panel-box", false));
+    $("duty-panel-save").addEventListener("click", () => guard("duty-error", async () => {
+      const panel = [...document.querySelectorAll("[data-panel]")]
+        .filter((el) => el.value !== "" && Number(el.value) > 0)
+        .map((el) => ({ function: el.dataset.panel, needed: Number(el.value),
+                        min_grade: (document.querySelector(
+                          `[data-panelgrade="${el.dataset.panel}"]`) || {}).value || null }));
+      await api(`/api/competitions/${competitionId}/panel`,
+        { method: "PUT", body: JSON.stringify({ panel }) });
+      show("duty-panel-box", false);
+      await loadDuties();
+    }));
+
+    $("duty-rota-btn").addEventListener("click", () => guard("duty-error", async () => {
+      if (!confirm("Fill every vacant position across the sessions? Anybody already put on a "
+        + "position by hand is left alone.")) return;
+      const built = await api(`/api/competitions/${competitionId}/duties/rota`,
+        { method: "POST", body: JSON.stringify({ use_anyone: $("duty-anyone").checked }) });
+      await loadDuties();
+      showError("duty-error", `${built.placed} position(s) filled`
+        + (built.unfilled.length ? `, ${built.unfilled.length} still vacant — `
+           + built.unfilled.slice(0, 3).map((u) => `${u.function} at ${u.session}`).join(", ") : "."));
     }));
 
     $("cer-add-btn").addEventListener("click", () => guard("cer-error", async () => {
@@ -33157,6 +33922,188 @@ def run_selftest():
         status, gone = call("DELETE", f"/api/sessions/{evening['id']}", staff_token)
         check("removing a session leaves its events alone, just unscheduled",
               status == 200 and gone["deleted"], gone)
+
+        # --- the duty roster --------------------------------------------------------------
+        # "Referee, Referee, Referee, Starter, Starter, Chief Finish Judge,
+        # Chief Inspector of Start Turns, Chief Inspector of End Turns, Chief
+        # Timekeeper, Judges of Stroke ×4…" — the panel is appointed for the
+        # week and rotated across the sessions.
+        check("a licence grade compares against the one a position asks for",
+              grade_at_least("WA_GOLD", "WA_BRONZE") and grade_at_least("WA_BRONZE", "WA_BRONZE")
+              and not grade_at_least("NATIONAL", "WA_BRONZE")
+              and grade_at_least("CLUB", None),
+              [grade_at_least("WA_GOLD", "WA_BRONZE"), grade_at_least("NATIONAL", "WA_BRONZE")])
+
+        status, roster = call("GET", f"/api/competitions/{comp_id}/duties?session_id={first['id']}",
+                              staff_token)
+        board = roster["sessions"][0]
+        check("a session knows the panel it needs before anybody is put on it",
+              status == 200 and board["needed"] > 10 and board["filled"] == 0
+              and any(p["function"] == "REF" for p in board["positions"]),
+              {"needed": board["needed"], "filled": board["filled"]})
+        check("and a timekeeper a lane means one for each lane of the pool",
+              len([p for p in board["positions"] if p["function"] == "TK"]) == 8,
+              len([p for p in board["positions"] if p["function"] == "TK"]))
+        check("with the lanes named, because the sheet has to say which is which",
+              [p["position_label"] for p in board["positions"] if p["function"] == "TK"][:3]
+              == ["Lane 1", "Lane 2", "Lane 3"],
+              [p["position_label"] for p in board["positions"] if p["function"] == "TK"][:3])
+        check("an empty session is not ready, and says how short it is",
+              board["ready"] is False and any("short of Referee" in p for p in board["problems"]),
+              board["problems"][:3])
+
+        # A smaller panel for a smaller pool, set on the session itself.
+        status, panel = call("PUT", f"/api/competitions/{comp_id}/sessions/{first['id']}/panel",
+                             staff_token,
+                             {"panel": [{"function": "REF", "needed": 1, "min_grade": "WA_BRONZE"},
+                                        {"function": "START", "needed": 1},
+                                        {"function": "CTK", "needed": 1},
+                                        {"function": "JOS", "needed": 2}]})
+        check("a session's panel can be cut to what the meet actually runs",
+              status == 200 and panel["needed"] == 5, panel["needed"])
+        status, bad_panel = call("PUT", f"/api/competitions/{comp_id}/sessions/{first['id']}/panel",
+                                 staff_token, {"panel": [{"function": "WHISTLER", "needed": 1}]})
+        check("a position the rules do not have is refused",
+              status == 400 and "A position is one of" in bad_panel.get("error", ""), bad_panel)
+
+        # A meet with automatic timing appoints no timekeepers, so the shape is
+        # set once for the whole meet rather than a dozen times.
+        status, shape = call("GET", f"/api/competitions/{comp_id}/panel", staff_token)
+        check("the sport's own shape is offered before anything is set",
+              status == 200 and shape["lanes"] == 8
+              and any(p["function"] == "TK" and p["needed"] == 8 for p in shape["default"]),
+              [(p["function"], p["needed"]) for p in shape["default"]][:4])
+        status, meet_panel = call("PUT", f"/api/competitions/{comp_id}/panel", admin_token,
+                                  {"panel": [{"function": "REF", "needed": 1,
+                                              "min_grade": "WA_BRONZE"},
+                                             {"function": "START", "needed": 1},
+                                             {"function": "CFJ", "needed": 1},
+                                             {"function": "JOS", "needed": 2}]})
+        check("and a panel set for the meet applies to every session that has none of its own",
+              status == 200 and len(meet_panel["panel"]) == 4
+              and all(r["needed"] == 5 for r in meet_panel["sessions"]
+                      if r["session_id"] != first["id"]),
+              [(r["session_name"], r["needed"]) for r in meet_panel["sessions"]])
+        check("but a session that set its own keeps it",
+              [r for r in meet_panel["sessions"] if r["session_id"] == first["id"]][0]["needed"] == 5,
+              [(r["session_id"], r["needed"]) for r in meet_panel["sessions"]])
+
+        # The people. Two referees so the rota has something to choose between.
+        appointed = []
+        for name, function, grade in (("Benjarat Sittikullanant", "REF", "WA_BRONZE"),
+                                      ("Paiboon Charoensanti", "REF", "WA_BRONZE"),
+                                      ("Narin Srimanusrut", "START", "NATIONAL"),
+                                      ("Sarunyu Wittayanon", "CTK", "NATIONAL"),
+                                      ("Somyut Dongbung", "JOS", "NATIONAL"),
+                                      ("Sarawut Bunrodruk", "JOS", "NATIONAL")):
+            status, made = call("POST", f"/api/competitions/{comp_id}/officials", admin_token,
+                                {"full_name": name, "function": function, "grade": grade,
+                                 "country": "Thailand"})
+            appointed.append(made)
+        check("the panel is appointed to the meet, not to a session",
+              all(o.get("id") for o in appointed), [o.get("full_name") for o in appointed])
+
+        status, built = call("POST", f"/api/competitions/{comp_id}/duties/rota", staff_token,
+                             {"session_id": first["id"]})
+        check("a rota fills the session from whoever is appointed to each job",
+              status == 201 and built["placed"] == 5, {"placed": built["placed"],
+                                                       "unfilled": built["unfilled"]})
+        filled = built["sessions"][0]
+        check("and the session is then ready to run",
+              filled["ready"] and filled["filled"] == filled["needed"], filled["problems"])
+        check("with a licensed referee on it, because that position asks for one",
+              [p for p in filled["positions"] if p["function"] == "REF"][0]["licence_ok"],
+              [p for p in filled["positions"] if p["function"] == "REF"][0])
+
+        # A panel of seventeen covers a four-day championship because the chief
+        # timekeeper who does the morning heats does the evening finals too. So
+        # a second session later the same day may reuse them...
+        status, finals = call("POST", f"/api/competitions/{comp_id}/sessions", admin_token,
+                              {"session_date": "2026-07-08", "session_no": 4, "starts_at": "17:30",
+                               "name": "Finals, duty roster"})
+        call("PUT", f"/api/competitions/{comp_id}/sessions/{finals['id']}/panel", staff_token,
+             {"panel": [{"function": "REF", "needed": 1, "min_grade": "WA_BRONZE"},
+                        {"function": "JOS", "needed": 1}]})
+        status, second = call("POST", f"/api/competitions/{comp_id}/duties/rota", staff_token,
+                              {"session_id": finals["id"]})
+        evening_board = second["sessions"][0]
+        morning_names = {p["full_name"] for p in filled["positions"] if p["full_name"]}
+        evening_names = {p["full_name"] for p in evening_board["positions"] if p["full_name"]}
+        check("...so the evening fills even though the morning is already staffed",
+              evening_board["filled"] == evening_board["needed"],
+              {"morning": sorted(morning_names), "evening": sorted(evening_names)})
+        check("and that is not a clash, because the two run one after the other",
+              not evening_board["clashes"] and evening_board["ready"],
+              evening_board["problems"])
+        check("with the work spread: whoever did the morning is not asked first",
+              not (morning_names & evening_names),
+              {"morning": sorted(morning_names), "evening": sorted(evening_names)})
+
+        # ...but two sessions starting at the same moment are two places at once.
+        status, parallel = call("POST", f"/api/competitions/{comp_id}/sessions", admin_token,
+                                {"session_date": "2026-07-08", "session_no": 5,
+                                 "starts_at": "17:30", "name": "Diving, same time"})
+        call("PUT", f"/api/competitions/{comp_id}/sessions/{parallel['id']}/panel", staff_token,
+             {"panel": [{"function": "REF", "needed": 1, "min_grade": "WA_BRONZE"}]})
+        status, alongside = call("POST", f"/api/competitions/{comp_id}/duties/rota", staff_token,
+                                 {"session_id": parallel["id"]})
+        parallel_names = {p["full_name"] for p in alongside["sessions"][0]["positions"]
+                          if p["full_name"]}
+        check("a session starting at the same moment gets somebody else",
+              not (parallel_names & evening_names) if parallel_names else False,
+              {"at 17:30 first": sorted(evening_names), "alongside": sorted(parallel_names)})
+        check("and the check that says so knows the difference",
+              sessions_overlap({"id": 1, "session_date": "2026-07-08", "starts_at": "09:00"},
+                               {"id": 2, "session_date": "2026-07-08", "starts_at": "17:30"})
+              is False
+              and sessions_overlap({"id": 1, "session_date": "2026-07-08", "starts_at": "17:30"},
+                                   {"id": 2, "session_date": "2026-07-08", "starts_at": "17:30"})
+              is True
+              and sessions_overlap({"id": 1, "session_date": "2026-07-08", "starts_at": "09:00"},
+                                   {"id": 2, "session_date": "2026-07-09", "starts_at": "09:00"})
+              is False)
+
+        # Doing it by hand, and the clash it would cause being flagged rather
+        # than silently allowed: the same referee at two things starting at 17:30.
+        evening_ref = [p for p in evening_board["positions"] if p["function"] == "REF"][0]
+        status, forced = call("PUT",
+                              f"/api/competitions/{comp_id}/sessions/{parallel['id']}/duties",
+                              staff_token,
+                              {"duties": [{"function": "REF", "position": 1,
+                                           "official_id": evening_ref["official_id"]}]})
+        check("one person put on two things that start together is flagged, not refused",
+              any("also down for" in p for p in forced["problems"]) and forced["clashes"],
+              forced["problems"])
+        status, restored = call("POST", f"/api/competitions/{comp_id}/duties/rota", staff_token,
+                                {"session_id": parallel["id"]})
+        check("and rebuilding the rota leaves a position somebody was put on by hand alone",
+              [p for p in restored["sessions"][0]["positions"]
+               if p["function"] == "REF"][0]["official_id"] == evening_ref["official_id"],
+              [p["full_name"] for p in restored["sessions"][0]["positions"]])
+
+        duty_id = [p for p in filled["positions"] if p["duty_id"]][0]["duty_id"]
+        status, confirmed = call("PATCH", f"/api/duties/{duty_id}", staff_token,
+                                 {"status": "confirmed"})
+        check("somebody can be confirmed on the morning of the session",
+              status == 200 and any(p["status"] == "confirmed" for p in confirmed["positions"]),
+              [p["status"] for p in confirmed["positions"]])
+        status, absent = call("PATCH", f"/api/duties/{duty_id}", staff_token,
+                              {"status": "absent", "note": "Did not arrive"})
+        check("and marked absent when they do not turn up, which reopens the position",
+              absent["ready"] is False and any("short of" in p for p in absent["problems"]),
+              absent["problems"])
+        call("PATCH", f"/api/duties/{duty_id}", staff_token, {"status": "confirmed"})
+        status, bad_status = call("PATCH", f"/api/duties/{duty_id}", staff_token,
+                                  {"status": "on holiday"})
+        check("a duty state the roster does not have is refused", status == 400, bad_status)
+        status, _ = call("GET", f"/api/competitions/{comp_id}/duties", biz_admin_token)
+        check("and a team does not read the officials' rota", status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/duties?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        duty_csv = response.get_data(as_text=True)
+        check("the duty sheet prints, one line per position",
+              response.status_code == 200 and "Benjarat" in duty_csv
+              and "Chief Timekeeper" in duty_csv, duty_csv[:200])
 
         # --- the public scoreboard --------------------------------------------------------
         # A championship exists to produce a result, and the result is public.
