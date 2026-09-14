@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **39,394**. The dependency list
+The file started at **1,230 lines** and is now **40,590**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,78 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Thai and English, switchable per person — 1,122 checks
+Most of the people who will run a meet on this read Thai, and the portal was
+written in English throughout. There is a switch in the top bar of every page
+now, and the choice is kept against the account rather than only in the
+browser, so a coordinator signing in from the pool office on the morning of the
+meet gets Thai without setting it again.
+
+The shape of the problem decided the shape of the answer. There are several
+thousand user-visible strings here and most of them are not in the markup at
+all — they are built in JavaScript, inside template literals, as each pane
+renders. Wrapping every one of them at the source would be a month of
+mechanical edits across forty thousand lines, and every pane written afterwards
+would have to remember to do it too.
+
+So the translation happens on the rendered page instead. A dictionary maps the
+English string to its Thai, a walk over the document swaps any text node
+matching one exactly, and an observer re-runs it on whatever the next render
+puts in. A pane written a year ago is translated without being touched, and a
+string nobody has got to yet stays in English rather than turning into a
+missing-key marker — which is why the portal is usable at sixty-six per cent
+coverage rather than needing a hundred before it ships.
+
+Two things had to be got right. Nobody's data may be translated: a team called
+"Open water" would be rewritten by a dictionary that knows that phrase, so the
+walk skips any subtree marked as data and touches only the placeholder of a
+field, never its value. And going back has to work, so a reverse map is built
+at load — which is what makes ไทย → English return the page it came from.
+
+The English string is the key, deliberately. It keeps the source readable, it
+means a screen written before any of this existed is covered, and it makes the
+untranslated case degrade to correct English.
+
+`--i18n-report` reads the strings out of the pages themselves rather than out
+of a list somebody maintains by hand, so the coverage figure cannot drift from
+what is actually on screen. It is at 580 of 876 pieces of chrome. Long prose is
+excluded on purpose: a paragraph explaining a rule is a job for a person.
+
+Three things the checks caught, all of them the sort that ship quietly:
+
+The file's own structure check found nine duplicate keys in the new dictionary
+— the same silent shadowing it was built for, this time in my own table.
+
+A check that no Thai word does duty for two unrelated English ones found
+"Departs" and "Issue" both rendered ออก, which is not a round-trip problem but
+a mistranslation: ออก is not how you say *issue a card*. The first version of
+that check demanded every translation be unique and was wrong, because Thai has
+no plural and Event/Events must stay one word; insisting otherwise would have
+produced bad Thai to satisfy a test. It compares singular and plural as one
+word now, and keeps a written list of the pairs that are deliberately the same.
+
+And the switcher vanished after signing in on every page that fills its own top
+bar. Putting it back is the same job as translating whatever replaced it, so it
+happens in the same place.
+
+Thai typography is not Latin typography: Thai stacks a vowel above the
+consonant and a tone mark above that, so the page gives it more line height,
+and it has no spaces between words, so the browser breaks on syllables rather
+than anywhere.
+
+PDFs stay in English, and that is a real limitation rather than an oversight.
+The built-in Helvetica family is WinAnsi-encoded and has no Thai glyphs;
+embedding a Thai font means shipping a font file and writing a TrueType
+subsetter. What the code will not do is fail silently — Thai through the
+Latin-1 encoder comes out as a line of question marks that reads as a broken
+printer rather than a missing font, so it is marked [Thai omitted] instead.
+CSV and Excel are UTF-8 and carry Thai perfectly well.
+
+The translations were written by somebody who reads Thai but is not a native
+speaker, and a Thai colleague should read the table through before this is in
+front of customers. It is one dictionary in one file; correcting a line is a
+one-line change.
 
 ### Give somebody something to look at — 1,110 checks
 Asked how to test this, the honest first answer was: you can't, easily. Starting

@@ -19,8 +19,9 @@ regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,110 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,122 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
+python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
 ```
 
@@ -104,6 +105,73 @@ administrator who created their account — is ever shown one.
 
 An organisation starts on **prepaid** terms; an administrator switches it to
 monthly invoicing (and sets the payment terms) once it's approved.
+
+## Thai and English
+
+Most of the people who will run a meet on this read Thai, and the portal was
+written in English throughout. There is a switch in the top bar of every page —
+**English · ไทย** — and it takes effect immediately.
+
+- **The choice is remembered against the account**, not just the browser, so a
+  coordinator who signs in from the pool office on the morning of the meet gets
+  Thai without setting it again. It is sent with every API call as well, so a
+  refusal comes back in the language the screen is already in.
+- **Translation happens on the rendered page.** There are several thousand
+  user-visible strings here and most are not in the markup at all — they are
+  built in JavaScript as each pane renders. So a dictionary maps the English
+  string to its Thai, a walk over the document swaps any text node matching one
+  exactly, and an observer re-runs it on whatever the next render puts in. A
+  pane written a year ago is translated without being touched.
+- **Nobody's data is translated.** A team called "Open water" would be rewritten
+  by a dictionary that knows that phrase, so the walk skips any subtree marked
+  `data-no-i18n`, and fields that hold data have only their placeholder touched,
+  never their value.
+- **What has no translation yet stays English** rather than becoming a
+  missing-key marker, which is why the portal is usable at any level of
+  coverage.
+- **Thai typography is not Latin typography.** Thai stacks a vowel above the
+  consonant and a tone mark above that, so the page gives it more line height,
+  and it has no spaces between words, so the browser is told to break on
+  syllables rather than anywhere.
+
+### How much is translated, and what is not
+
+```bash
+python3 order_portal.py --i18n-report
+# Thai coverage of the page chrome: 580 of 876 strings (66%), 702 in the table.
+# Still English, most-used first: …
+```
+
+The report reads the strings out of the pages themselves rather than out of a
+list somebody maintains, so it cannot drift from what is on screen. It covers
+the short pieces of chrome a dictionary can hold — headings, buttons, table
+headers, labels, placeholders. **Long prose is excluded on purpose**: a
+paragraph explaining a rule is a translation job for a person, not a dictionary
+lookup, and those paragraphs are still in English.
+
+Growing the coverage is a one-line change per string: run the report, take the
+strings from the top of the list, and add them to `TRANSLATIONS`.
+
+**The translations were written by somebody who reads Thai but is not a native
+speaker.** Before this goes in front of customers a Thai colleague should read
+the table through. It is one dictionary in one file and correcting a line is a
+one-line change.
+
+### PDFs stay in English
+
+The PDF writer here uses the built-in Helvetica family, which is WinAnsi-encoded
+and has no Thai glyphs at all. Embedding a Thai font would mean shipping a font
+file and writing a TrueType subsetter — real work, and not one to do by halves.
+
+So a PDF is a Latin document for now. What the code will *not* do is fail
+silently: Thai run through the Latin-1 encoder comes out as a line of question
+marks that reads as a broken printer rather than a missing font, so it is
+marked `[Thai omitted]` instead. Nobody signs a letter with a hole in it by
+accident.
+
+CSV and Excel are UTF-8 and carry Thai perfectly well, and most of what goes to
+an outside reader — an invitation letter to an embassy, a rooming list to a
+hotel — is wanted in English anyway.
 
 ## Competitions
 
@@ -1442,7 +1510,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,110 checks: signup for both account types (and that signup
+database and runs 1,122 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1471,7 +1539,8 @@ transport plan and the runs it groups flights into, the visa checks and the
 invitation letters that follow them, the caterer's headcount and the dietary
 text it reads, the qualifying standards and what a time in the wrong pool can
 and cannot prove, the training pools and the lanes they will and will not
-hold, and the certificates. It makes no network calls.
+hold, the Thai translations and what a PDF does with them, and the
+certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and

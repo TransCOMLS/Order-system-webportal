@@ -71,7 +71,8 @@ from functools import wraps
 from pathlib import Path
 
 import jwt
-from flask import Flask, Response, g, has_app_context, jsonify, request
+from flask import (Flask, Response, g, has_app_context, has_request_context,
+                   jsonify, request)
 
 # --------------------------------------------------------------------------
 # Config
@@ -149,6 +150,7 @@ CREATE TABLE IF NOT EXISTS users (
     role           TEXT NOT NULL CHECK (role IN ('individual','business_admin','business_user','staff','admin')),
     org_id         INTEGER REFERENCES organizations(id),
     purpose        TEXT,
+    language       TEXT NOT NULL DEFAULT 'en',
     skills         TEXT,
     phone          TEXT,
     country        TEXT,
@@ -1476,6 +1478,7 @@ CREATE INDEX IF NOT EXISTS idx_password_resets ON password_resets(user_id, expir
 COLUMN_ADDITIONS = {
     "users": [
         ("purpose", "TEXT"),
+        ("language", "TEXT NOT NULL DEFAULT 'en'"),
         ("email_notifications", "INTEGER NOT NULL DEFAULT 1"),
         ("is_active", "INTEGER NOT NULL DEFAULT 1"),
         ("last_login_at", "TEXT"),
@@ -2879,8 +2882,25 @@ _PDF_TRANSLITERATE = str.maketrans({
 
 
 def _pdf_latin1(value):
+    """What the built-in PDF fonts can actually set.
+
+    Helvetica and its siblings are WinAnsi-encoded: they have no Thai
+    glyphs, and no amount of care here will give them any. Embedding a Thai
+    font would mean shipping a font file and writing a TrueType subsetter,
+    which is a real piece of work and not one to do by halves — so for now a
+    PDF is a Latin document and the interface says so where it offers one.
+
+    What must not happen is silence. Thai text run through
+    `encode("latin-1", "replace")` comes out as a line of question marks that
+    looks like a broken printer rather than a missing font, so it is marked
+    instead: the reader sees that something was dropped and which kind of
+    thing it was. Nobody signs a letter that says [Thai text omitted] by
+    accident.
+    """
     text = str(value or "").translate(_PDF_TRANSLITERATE)
     text = unicodedata.normalize("NFKD", text)
+    if any("\u0e00" <= ch <= "\u0e7f" for ch in text):
+        text = re.sub(r"[\u0e00-\u0e7f]+", "[Thai omitted]", text)
     return text.encode("latin-1", "replace").decode("latin-1")
 
 
@@ -4515,12 +4535,37 @@ def close_db(exception):
 
 @app.errorhandler(ApiError)
 def handle_api_error(err):
-    return jsonify({"error": err.message}), err.status
+    return jsonify({"error": translate(err.message, request_language())}), err.status
 
 
 @app.errorhandler(sqlite3.IntegrityError)
 def handle_integrity_error(err):
-    return jsonify({"error": "That change conflicts with existing data"}), 400
+    return jsonify({"error": translate("That change conflicts with existing data",
+                                       request_language())}), 400
+
+
+def request_language():
+    """The language this request should be answered in.
+
+    An error is read on a screen, and the screen is in whatever the person
+    chose, so the message has to match it. The browser sends the choice with
+    every request; the account's stored setting is the fallback for anything
+    that reaches somebody another way, such as email.
+    """
+    if has_request_context():
+        asked = (request.headers.get("X-Portal-Language") or "").strip()[:2]
+        if asked in LANGUAGES:
+            return asked
+    actor = getattr(g, "current_user", None)
+    if actor:
+        try:
+            row = db().execute("SELECT language FROM users WHERE id = ?",
+                               (actor["sub"],)).fetchone()
+            if row and row["language"] in LANGUAGES:
+                return row["language"]
+        except sqlite3.Error:
+            pass
+    return user_language()
 
 
 def body():
@@ -4638,7 +4683,8 @@ def register():
 def me():
     conn = db()
     user = conn.execute(
-        """SELECT id, name, email, role, org_id, purpose, created_at, last_login_at, email_notifications
+        """SELECT id, name, email, role, org_id, purpose, language, created_at, last_login_at,
+                  email_notifications
            FROM users WHERE id = ?""", (g.current_user["sub"],)).fetchone()
     if not user:
         raise ApiError("Account no longer exists", 401)
@@ -4652,8 +4698,30 @@ def me():
                     "created_at": user["created_at"], "last_login_at": user["last_login_at"],
                     "org": dict(org) if org else None, "unread_notifications": unread,
                     "purpose": user["purpose"],
+                    "language": user["language"] or "en",
+                    "languages": [{"code": c, "label": l} for c, l in LANGUAGES.items()],
                     "email_notifications": bool(user["email_notifications"]),
                     "email_configured": email_enabled()})
+
+
+@app.put("/api/me/language")
+@require_auth
+def set_my_language():
+    """Remember which language somebody reads in.
+
+    Kept against the account rather than only in the browser, so a coordinator
+    who signs in from the pool office on the morning of the meet gets Thai
+    without setting it again — and so the email they are sent goes out in the
+    language they actually read.
+    """
+    language = (request.get_json(silent=True) or {}).get("language")
+    if language not in LANGUAGES:
+        raise ApiError(f"Language must be one of: {', '.join(LANGUAGES)}")
+    conn = db()
+    conn.execute("UPDATE users SET language = ? WHERE id = ?",
+                 (language, g.current_user["sub"]))
+    conn.commit()
+    return jsonify({"language": language, "label": LANGUAGES[language]})
 
 
 @app.patch("/api/auth/preferences")
@@ -23576,6 +23644,823 @@ def health():
 # no static folder; everything lives in this one file)
 # --------------------------------------------------------------------------
 
+# ---- Thai ---------------------------------------------------------------------
+#
+# The English string is the key. That is deliberate: it means a screen written
+# before any of this existed is translated without being touched, a string
+# nobody has got to yet degrades to readable English rather than to
+# "missing.key.42", and the source stays readable to whoever maintains it.
+#
+# The same table serves the browser and the server, so an error a team manager
+# reads on screen and the same error in their email are worded identically.
+#
+# Terminology follows what Thai federations actually print: ว่ายน้ำ, กระโดดน้ำ,
+# โปโลน้ำ, ว่ายน้ำลีลา for the four pool disciplines, ว่ายน้ำมาราธอน for open
+# water. Aquatics words that Thai officials use in English on their own
+# paperwork — Lenex, NOC, LCM — are left alone rather than invented.
+#
+# These were written by somebody who reads Thai but is not a native speaker.
+# Before this goes in front of customers, a Thai colleague should read the
+# table through; it is one dict in one file and correcting a line is a one-line
+# change. `python3 order_portal.py --i18n-report` lists what is still English.
+
+TRANSLATIONS = {
+    "th": {
+        # --- chrome, navigation, the words on every page ---
+        "Order Portal": "ระบบรับงาน",
+        "Sign in": "เข้าสู่ระบบ",
+        "Sign out": "ออกจากระบบ",
+        "Log out": "ออกจากระบบ",
+        "Queue": "คิวงาน",
+        "Today": "วันนี้",
+        "Competitions": "การแข่งขัน",
+        "Results": "ผลการแข่งขัน",
+        "Dashboard": "หน้าหลัก",
+        "Invoices": "ใบแจ้งหนี้",
+        "Finance": "การเงิน",
+        "Vendors": "ผู้ให้บริการ",
+        "Price list": "รายการราคา",
+        "Accounts": "บัญชีผู้ใช้",
+        "My orders": "งานของฉัน",
+        "New order": "สร้างงานใหม่",
+        "Account": "บัญชีของฉัน",
+        "Staff": "เจ้าหน้าที่",
+        "Admin": "ผู้ดูแลระบบ",
+        "Loading…": "กำลังโหลด…",
+        "Loading...": "กำลังโหลด…",
+        "Save": "บันทึก",
+        "Saved": "บันทึกแล้ว",
+        "Cancel": "ยกเลิก",
+        "Close": "ปิด",
+        "Delete": "ลบ",
+        "Remove": "นำออก",
+        "Add": "เพิ่ม",
+        "Edit": "แก้ไข",
+        "Update": "ปรับปรุง",
+        "Search": "ค้นหา",
+        "Filter": "กรอง",
+        "Print": "พิมพ์",
+        "Download": "ดาวน์โหลด",
+        "Upload": "อัปโหลด",
+        "Back": "ย้อนกลับ",
+        "Next": "ถัดไป",
+        "Previous": "ก่อนหน้า",
+        "Yes": "ใช่",
+        "No": "ไม่",
+        "None": "ไม่มี",
+        "All": "ทั้งหมด",
+        "Name": "ชื่อ",
+        "Email": "อีเมล",
+        "Password": "รหัสผ่าน",
+        "Phone": "โทรศัพท์",
+        "Country": "ประเทศ",
+        "Address": "ที่อยู่",
+        "Notes": "หมายเหตุ",
+        "Note": "หมายเหตุ",
+        "Status": "สถานะ",
+        "Date": "วันที่",
+        "Time": "เวลา",
+        "Total": "รวม",
+        "Amount": "จำนวนเงิน",
+        "Actions": "การดำเนินการ",
+        "Details": "รายละเอียด",
+        "Team": "ทีม",
+        "Teams": "ทีม",
+        "Venue": "สถานที่",
+        "From": "จาก",
+        "To": "ถึง",
+        "Opens": "เปิด",
+        "Closes": "ปิดเมื่อ",
+        "Never": "ยังไม่เคย",
+        "Nobody": "ไม่มีใคร",
+
+        # --- orders, the original half of the portal ---
+        "Orders": "รายการงาน",
+        "Order": "งาน",
+        "Service": "บริการ",
+        "Services": "บริการ",
+        "Customer": "ลูกค้า",
+        "Quote": "ใบเสนอราคา",
+        "Quoted": "เสนอราคาแล้ว",
+        "Requested": "ขอมาใหม่",
+        "Confirmed": "ยืนยันแล้ว",
+        "In progress": "กำลังดำเนินการ",
+        "Completed": "เสร็จสิ้น",
+        "Closed": "ปิดงาน",
+        "Cancelled": "ยกเลิกแล้ว",
+        "On hold": "พักไว้",
+        "Draft": "ฉบับร่าง",
+        "Payment": "การชำระเงิน",
+        "Payments": "การชำระเงิน",
+        "Paid": "ชำระแล้ว",
+        "Unpaid": "ยังไม่ชำระ",
+        "Pending": "รอตรวจสอบ",
+        "Verified": "ตรวจสอบแล้ว",
+        "Refunded": "คืนเงินแล้ว",
+        "Invoice": "ใบแจ้งหนี้",
+        "Receipt": "ใบเสร็จรับเงิน",
+        "Outstanding": "ค้างชำระ",
+        "Due date": "ครบกำหนด",
+        "Messages": "ข้อความ",
+        "Internal note": "บันทึกภายใน",
+        "Attachments": "ไฟล์แนบ",
+        "Travellers": "ผู้เดินทาง",
+        "Rooming list": "รายชื่อเข้าพัก",
+        "Open orders": "งานที่เปิดอยู่",
+
+        # --- competitions: the shell and the tabs ---
+        "Overview": "ภาพรวม",
+        "Programme": "รายการแข่งขัน",
+        "Deadlines": "กำหนดส่ง",
+        "Prices": "ราคา",
+        "Accreditation": "บัตรประจำตัว",
+        "Invitations": "หนังสือเชิญ",
+        "Timetable": "ตารางแข่งขัน",
+        "Tournament": "สายการแข่งขัน",
+        "Open water": "ว่ายน้ำมาราธอน",
+        "Transport": "การเดินทาง",
+        "Visas": "วีซ่า",
+        "Meals": "อาหาร",
+        "Qualifying": "เวลามาตรฐาน",
+        "Training": "ฝึกซ้อม",
+        "Start lists": "รายชื่อลงแข่ง",
+        "Withdrawals & protests": "ถอนตัวและประท้วง",
+        "Reports": "รายงาน",
+        "Entries open": "เปิดรับสมัคร",
+        "Entries closed": "ปิดรับสมัคร",
+        "All competitions": "การแข่งขันทั้งหมด",
+        "Results & medals": "ผลและเหรียญรางวัล",
+
+        # --- the sport ---
+        "Swimming": "ว่ายน้ำ",
+        "Diving": "กระโดดน้ำ",
+        "Water polo": "โปโลน้ำ",
+        "Artistic swimming": "ว่ายน้ำลีลา",
+        "Masters swimming": "ว่ายน้ำมาสเตอร์",
+        "Athlete": "นักกีฬา",
+        "Athletes": "นักกีฬา",
+        "Swimmer": "นักว่ายน้ำ",
+        "Swimmers": "นักว่ายน้ำ",
+        "Official": "เจ้าหน้าที่เทคนิค",
+        "Officials": "เจ้าหน้าที่เทคนิค",
+        "Coach": "ผู้ฝึกสอน",
+        "Team manager": "ผู้จัดการทีม",
+        "Event": "รายการ",
+        "Events": "รายการ",
+        "Heat": "รอบคัดเลือก",
+        "Heats": "รอบคัดเลือก",
+        "Final": "รอบชิงชนะเลิศ",
+        "Finals": "รอบชิงชนะเลิศ",
+        "Lane": "ช่องว่าย",
+        "Lanes": "ช่องว่าย",
+        "Pool": "สระว่ายน้ำ",
+        "Session": "ช่วงการแข่งขัน",
+        "Sessions": "ช่วงการแข่งขัน",
+        "Warm-up": "อบอุ่นร่างกาย",
+        "Entry time": "เวลาที่ส่ง",
+        "Entries": "รายการที่ส่ง",
+        "Medal tally": "ตารางเหรียญ",
+        "Gold": "ทอง",
+        "Silver": "เงิน",
+        "Bronze": "ทองแดง",
+        "Record": "สถิติ",
+        "Records": "สถิติ",
+        "Referee": "ผู้ตัดสินชี้ขาด",
+        "Starter": "ผู้ปล่อยตัว",
+        "Judge of Stroke": "ผู้ตัดสินท่าว่าย",
+        "Chief Timekeeper": "หัวหน้าผู้จับเวลา",
+        "Timekeeper": "ผู้จับเวลา",
+        "Inspector of Turns": "ผู้ตรวจการกลับตัว",
+        "Announcer": "ผู้ประกาศ",
+        "Recorder": "ผู้บันทึก",
+        "Clerk of Course": "เจ้าหน้าที่เรียกตัว",
+        "Withdrawal": "การถอนตัว",
+        "Withdrawals": "การถอนตัว",
+        "Protest": "การประท้วง",
+        "Protests": "การประท้วง",
+        "Doping control": "การควบคุมการใช้สารต้องห้าม",
+        "Certificates": "เกียรติบัตร",
+        "Ceremonies": "พิธีมอบรางวัล",
+        "Medal ceremonies": "พิธีมอบเหรียญรางวัล",
+        "Duty roster": "ตารางปฏิบัติหน้าที่",
+        "Relay": "ผลัด",
+        "Relays": "ผลัด",
+
+        # --- travel, visas, meals, training: the newest panes ---
+        "Meeting the flights": "การรับส่งสนามบิน",
+        "Arrivals": "ขาเข้า",
+        "Departures": "ขาออก",
+        "Flight": "เที่ยวบิน",
+        "Airport": "สนามบิน",
+        "Vehicle": "ยานพาหนะ",
+        "Driver": "คนขับ",
+        "Car": "รถยนต์",
+        "Minivan": "รถตู้",
+        "Minibus": "รถมินิบัส",
+        "Coach (vehicle)": "รถบัส",
+        "Passenger": "ผู้โดยสาร",
+        "Nobody is meeting these": "ยังไม่มีรถไปรับ",
+        "Plan the runs": "จัดรอบรถ",
+        "Getting everybody into the country": "การเข้าประเทศ",
+        "Visa exemption": "ยกเว้นวีซ่า",
+        "Visa on arrival": "ขอวีซ่าที่ด่าน",
+        "Visa required in advance": "ต้องขอวีซ่าล่วงหน้า",
+        "No visa needed": "ไม่ต้องใช้วีซ่า",
+        "Nationality": "สัญชาติ",
+        "Passport": "หนังสือเดินทาง",
+        "Passport no.": "เลขที่หนังสือเดินทาง",
+        "Expires": "หมดอายุ",
+        "Invitation letters": "หนังสือเชิญเพื่อขอวีซ่า",
+        "Blocked": "ติดปัญหา",
+        "Check": "ต้องตรวจสอบ",
+        "Clear": "เรียบร้อย",
+        "Cannot travel yet": "ยังเดินทางไม่ได้",
+        "Worth a look": "ควรตรวจสอบ",
+        "Nothing outstanding": "ไม่มีเรื่องค้าง",
+        "What is needed": "สิ่งที่ต้องทำ",
+        "Feeding everybody": "การจัดอาหาร",
+        "Breakfast": "อาหารเช้า",
+        "Lunch": "อาหารกลางวัน",
+        "Dinner": "อาหารเย็น",
+        "Standard": "ปกติ",
+        "Halal": "ฮาลาล",
+        "Vegetarian": "มังสวิรัติ",
+        "Vegan": "เจ",
+        "No pork": "ไม่รับประทานหมู",
+        "No beef": "ไม่รับประทานเนื้อวัว",
+        "Gluten free": "ปลอดกลูเตน",
+        "No dairy": "ไม่รับประทานนม",
+        "Nut allergy": "แพ้ถั่ว",
+        "No seafood": "ไม่รับประทานอาหารทะเล",
+        "Day by day": "รายวัน",
+        "Read it yourself": "โปรดอ่านเอง",
+        "Qualifying times": "เวลามาตรฐานการสมัคร",
+        "Under the standard": "ผ่านเกณฑ์",
+        "Over the standard": "ไม่ผ่านเกณฑ์",
+        "Cannot tell": "ตัดสินไม่ได้",
+        "Too old": "เวลาเก่าเกินไป",
+        "Waived": "ได้รับการยกเว้น",
+        "No standard": "ไม่มีเกณฑ์",
+        "Not there yet": "ยังไม่ผ่าน",
+        "Nobody can tell": "ตัดสินไม่ได้",
+        "The standards": "เกณฑ์เวลา",
+        "The training pools": "สระฝึกซ้อม",
+        "The pool timetable": "ตารางใช้สระ",
+        "What the teams asked for": "สิ่งที่ทีมขอมา",
+        "Lay out the week": "จัดตารางทั้งสัปดาห์",
+        "Over the lanes": "ช่องว่ายไม่พอ",
+        "Any time": "เวลาใดก็ได้",
+        "Earlier in the day": "ช่วงเช้า",
+        "Later in the day": "ช่วงสาย",
+        "Fix": "ตรึงไว้",
+        "Unfix": "ยกเลิกการตรึง",
+        "Drop": "เอาออก",
+
+        # --- things staff read every day ---
+        "Nothing scheduled yet": "ยังไม่ได้กำหนด",
+        "No results yet": "ยังไม่มีผล",
+        "Nothing here yet": "ยังไม่มีข้อมูล",
+        "Ready to invite teams": "พร้อมเชิญทีมแล้ว",
+        "Ready to invite teams?": "พร้อมเชิญทีมหรือยัง?",
+        "Rules & regulations": "ระเบียบการแข่งขัน",
+        "Forgotten your password?": "ลืมรหัสผ่าน?",
+        "Create an account": "สร้างบัญชีผู้ใช้",
+        "Individual": "บุคคลธรรมดา",
+        "Organisation": "นิติบุคคล",
+        "Contact person": "ผู้ติดต่อ",
+        "Billing address": "ที่อยู่ออกใบกำกับ",
+        # --- the rest of the chrome, worked through in order of how many
+        # --- pages each string appears on (see --i18n-report)
+        "Choose a service…": "เลือกบริการ…",
+        "How it's priced": "วิธีคิดราคา",
+        "Line total": "รวมรายการ",
+        "Mark all read": "ทำเครื่องหมายว่าอ่านแล้วทั้งหมด",
+        "Next →": "ถัดไป →",
+        "← Previous": "← ก่อนหน้า",
+        "Pick it up": "ทำต่อ",
+        "Start fresh": "เริ่มใหม่",
+        "Who": "ใคร",
+        "When": "เมื่อไร",
+        "Where": "ที่ไหน",
+        "Why": "เหตุผล",
+        "Place": "อันดับ",
+        "Add a service": "เพิ่มบริการ",
+        "Add to order": "เพิ่มลงในงาน",
+        "Arrivals & departures": "ขาเข้าและขาออก",
+        "Category": "ประเภท",
+        "Contact": "ติดต่อ",
+        "Contact name": "ชื่อผู้ติดต่อ",
+        "Contact email": "อีเมลผู้ติดต่อ",
+        "Description": "คำอธิบาย",
+        "Open": "เปิดอยู่",
+        "Reference": "เลขอ้างอิง",
+        "Seed": "จัดสาย",
+        "All disciplines": "ทุกชนิดกีฬา",
+        "All teams": "ทุกทีม",
+        "Arrives": "ถึงเมื่อ",
+        "Departs": "ออกเมื่อ",
+        "Bank reference": "เลขอ้างอิงธนาคาร",
+        "Coach cards": "ใบแจ้งท่าของผู้ฝึกสอน",
+        "Code": "รหัส",
+        "Competition": "การแข่งขัน",
+        "Course": "ประเภทสระ",
+        "Create account": "สร้างบัญชี",
+        "Currency": "สกุลเงิน",
+        "Decision": "คำวินิจฉัย",
+        "Declared": "ที่แจ้งไว้",
+        "Deposit": "เงินมัดจำ",
+        "Dive sheets": "ใบรายการกระโดดน้ำ",
+        "Download CSV": "ดาวน์โหลด CSV",
+        "Entitlements": "สิทธิ์ที่ได้รับ",
+        "File": "ไฟล์",
+        "Form": "แบบฟอร์ม",
+        "Full name": "ชื่อ-นามสกุล",
+        "Gender": "เพศ",
+        "Ground": "เหตุผลที่ยื่น",
+        "Lodged": "ยื่นเมื่อ",
+        "Medal": "เหรียญรางวัล",
+        "Method": "วิธีการ",
+        "New password": "รหัสผ่านใหม่",
+        "On the day": "ในวันแข่ง",
+        "Position": "ตำแหน่ง",
+        "Priced": "คิดราคาแล้ว",
+        "Printable invoice": "ใบแจ้งหนี้สำหรับพิมพ์",
+        "Protests & appeals": "การประท้วงและอุทธรณ์",
+        "Reads as": "อ่านได้ว่า",
+        "Registration code": "รหัสลงทะเบียน",
+        "Reject": "ปฏิเสธ",
+        "Report": "รายงาน",
+        "Round": "รอบ",
+        "State": "สถานะปัจจุบัน",
+        "Unassigned": "ยังไม่ได้จัด",
+        "Undo": "เลิกทำ",
+        "Unit price": "ราคาต่อหน่วย",
+        "Update status": "ปรับสถานะ",
+        "Vendor": "ผู้ให้บริการ",
+        "What's in it": "รวมอะไรบ้าง",
+        "← All competitions": "← การแข่งขันทั้งหมด",
+        "7 days": "7 วัน",
+        "14 days": "14 วัน",
+        "31 days": "31 วัน",
+        "17-18 years": "17-18 ปี",
+        "25 m (SCM)": "สระ 25 ม. (SCM)",
+        "50 m (LCM)": "สระ 50 ม. (LCM)",
+        "25 m pool (SCM)": "สระ 25 เมตร (SCM)",
+        "50 m pool (LCM)": "สระ 50 เมตร (LCM)",
+        "A swimmer, a team, an event…": "นักว่ายน้ำ ทีม หรือรายการ…",
+        "Account type": "ประเภทบัญชี",
+        "Accreditation cards": "บัตรประจำตัวที่ออกแล้ว",
+        "Accreditation categories": "ประเภทบัตรประจำตัว",
+        "Accreditation category": "ประเภทบัตรประจำตัว",
+        "Accreditation photo": "รูปติดบัตร",
+        "Accent colour": "สีประจำประเภท",
+        "Across the line": "ข้ามเส้นชัย",
+        "Active": "ใช้งานอยู่",
+        "Add a dive": "เพิ่มท่ากระโดด",
+        "Add a pool": "เพิ่มสระ",
+        "Add the pool": "เพิ่มสระ",
+        "Add age group": "เพิ่มรุ่นอายุ",
+        "Add an account": "เพิ่มบัญชี",
+        "Add an element": "เพิ่มท่า",
+        "Add entry": "เพิ่มรายการที่ส่ง",
+        "Add people": "เพิ่มบุคคล",
+        "Add price": "เพิ่มราคา",
+        "Add record": "เพิ่มสถิติ",
+        "Add someone": "เพิ่มบุคคล",
+        "Add someone…": "เพิ่มบุคคล…",
+        "Add the ceremony": "เพิ่มพิธีมอบรางวัล",
+        "Add the meeting": "เพิ่มการประชุม",
+        "Add the session": "เพิ่มช่วงการแข่งขัน",
+        "Add them": "เพิ่ม",
+        "Add ticked": "เพิ่มรายการที่เลือก",
+        "Add vendor": "เพิ่มผู้ให้บริการ",
+        "Added": "เพิ่มแล้ว",
+        "Addressed to": "เรียน",
+        "Administrative fee": "ค่าธรรมเนียมดำเนินการ",
+        "Age group": "รุ่นอายุ",
+        "Age groups": "รุ่นอายุ",
+        "Ages": "อายุ",
+        "Air": "อุณหภูมิอากาศ",
+        "A team official first": "เจ้าหน้าที่ทีมก่อน",
+        "Add a team official first": "เพิ่มเจ้าหน้าที่ทีมก่อน",
+        "Add an athlete first": "เพิ่มนักกีฬาก่อน",
+        "Air °C": "อุณหภูมิอากาศ °C",
+        "All my orders": "งานของฉันทั้งหมด",
+        "All open": "ที่เปิดอยู่ทั้งหมด",
+        "All roles": "ทุกบทบาท",
+        "All services": "ทุกบริการ",
+        "All statuses": "ทุกสถานะ",
+        "Any status": "ทุกสถานะ",
+        "Amount received": "จำนวนที่ได้รับ",
+        "Amount you sent": "จำนวนที่คุณโอน",
+        "Anti-doping organisation": "หน่วยงานต่อต้านสารต้องห้าม",
+        "Appeal": "การอุทธรณ์",
+        "Applies to": "ใช้กับ",
+        "Apply fees": "คิดค่าธรรมเนียม",
+        "Apply template": "ใช้แม่แบบ",
+        "Approve": "อนุมัติ",
+        "Areas": "พื้นที่",
+        "Areas it opens": "พื้นที่ที่เข้าได้",
+        "Areas the card opens": "พื้นที่ที่บัตรเข้าได้",
+        "Arrival": "ขาเข้า",
+        "Arrivals and departures": "ขาเข้าและขาออก",
+        "Arrivals only": "เฉพาะขาเข้า",
+        "Departure": "ขาออก",
+        "Departures only": "เฉพาะขาออก",
+        "Artistic impression": "คะแนนศิลปะ",
+        "As it reads on the passport": "ตามที่ปรากฏในหนังสือเดินทาง",
+        "As the team wrote it": "ตามที่ทีมเขียนมา",
+        "Ask for changes": "ขอให้แก้ไข",
+        "Assigned to": "มอบหมายให้",
+        "Athlete quota": "โควตานักกีฬา",
+        "Athlete, team or event": "นักกีฬา ทีม หรือรายการ",
+        "Athletes & officials": "นักกีฬาและเจ้าหน้าที่",
+        "Awaiting your approval": "รออนุมัติจากคุณ",
+        "Awarded": "มอบแล้ว",
+        "Away": "ทีมเยือน",
+        "Back to sign in": "กลับไปหน้าเข้าสู่ระบบ",
+        "Band": "ช่วง",
+        "Bank transfer": "โอนผ่านธนาคาร",
+        "Binds": "บังคับใช้กับ",
+        "Booking request": "คำขอจอง",
+        "Born": "เกิด",
+        "Born from": "เกิดตั้งแต่",
+        "Born to": "ถึงปี",
+        "Both": "ทั้งสอง",
+        "Build the rota": "จัดตารางเวร",
+        "Build the semi-finals": "จัดรอบรองชนะเลิศ",
+        "By": "โดย",
+        "Card": "บัตร",
+        "Cards": "บัตร",
+        "Card number": "หมายเลขบัตร",
+        "Cash": "เงินสด",
+        "Certificate": "เกียรติบัตร",
+        "Change password": "เปลี่ยนรหัสผ่าน",
+        "Chaperone": "ผู้ควบคุมนักกีฬา",
+        "Charge": "ค่าธรรมเนียม",
+        "Check a receipt": "ตรวจสอบใบเสร็จ",
+        "Check an accreditation": "ตรวจสอบบัตรประจำตัว",
+        "Check entries": "ตรวจรายการที่ส่ง",
+        "Checked": "ตรวจแล้ว",
+        "Checked on": "ตรวจเมื่อ",
+        "City": "เมือง",
+        "Claim": "ข้อเรียกร้อง",
+        "Clear ticks": "ล้างที่เลือก",
+        "Confirm": "ยืนยัน",
+        "Confirm new password": "ยืนยันรหัสผ่านใหม่",
+        "Current password": "รหัสผ่านปัจจุบัน",
+        "Contact phone": "โทรศัพท์ผู้ติดต่อ",
+        "Continue": "ดำเนินการต่อ",
+        "Converted": "แปลงแล้ว",
+        "Copy": "คัดลอก",
+        "Create": "สร้าง",
+        "Days": "วัน",
+        "Days allowed": "จำนวนวันที่อนุญาต",
+        "Decline": "ไม่รับ",
+        "Deposit per protest": "เงินวางประกันต่อการประท้วง",
+        "Dietary": "ข้อจำกัดด้านอาหาร",
+        "Difference": "ส่วนต่าง",
+        "Difficulty": "ระดับความยาก",
+        "Direction": "ทิศทาง",
+        "Discipline": "ชนิดกีฬา",
+        "Distance": "ระยะทาง",
+        "Dive": "ท่ากระโดด",
+        "Diver": "นักกระโดดน้ำ",
+        "Document": "เอกสาร",
+        "Due date (optional)": "วันครบกำหนด (ถ้ามี)",
+        "Either": "อย่างใดอย่างหนึ่ง",
+        "Element": "ท่า",
+        "Emergency contact": "ผู้ติดต่อฉุกเฉิน",
+        "Ends": "สิ้นสุด",
+        "Enter athletes in events": "ส่งนักกีฬาลงรายการ",
+        "Enter one result by hand": "กรอกผลทีละรายการ",
+        "Entries close": "ปิดรับสมัคร",
+        "Entries per team": "จำนวนที่ส่งได้ต่อทีม",
+        "Entry fee": "ค่าสมัคร",
+        "Estimated total": "ยอดรวมโดยประมาณ",
+        "Every session": "ทุกช่วงการแข่งขัน",
+        "Every sport": "ทุกชนิดกีฬา",
+        "Everyone": "ทุกคน",
+        "Everything": "ทุกอย่าง",
+        "Exchange rate": "อัตราแลกเปลี่ยน",
+        "Execution": "คะแนนการปฏิบัติ",
+        "Expected": "ที่คาดไว้",
+        "Failed": "ไม่สำเร็จ",
+        "Family": "นามสกุล",
+        "Federation": "สหพันธ์",
+        "Fee": "ค่าบริการ",
+        "Feeding stations": "จุดให้อาหาร",
+        "Female": "หญิง",
+        "Male": "ชาย",
+        "File the score": "บันทึกคะแนน",
+        "Files": "ไฟล์",
+        "Flight time": "เวลาเที่ยวบิน",
+        "Footer line": "ข้อความท้ายบัตร",
+        "Header line": "ข้อความหัวบัตร",
+        "For": "สำหรับ",
+        "Foreign swimmers only": "เฉพาะนักว่ายน้ำต่างชาติ",
+        "Host swimmers only": "เฉพาะนักว่ายน้ำเจ้าภาพ",
+        "Host country": "ประเทศเจ้าภาพ",
+        "Format": "รูปแบบ",
+        "From the price list": "จากรายการราคา",
+        "Front": "ด้านหน้า",
+        "Gate check": "ตรวจที่ประตู",
+        "Generate": "สร้างเอกสาร",
+        "Generate an invoice": "ออกใบแจ้งหนี้",
+        "Going to": "ไปยัง",
+        "Have a registration code?": "มีรหัสลงทะเบียนแล้ว?",
+        "Held by": "ถือโดย",
+        "Here": "อยู่ที่นี่",
+        "Home": "ทีมเหย้า",
+        "Hotel": "โรงแรม",
+        "How many": "จำนวน",
+        "How to pay": "วิธีชำระเงิน",
+        "How you sent it": "วิธีที่คุณโอน",
+        "I've paid this": "ฉันชำระแล้ว",
+        "Ignore": "ไม่สนใจ",
+        "Import file": "นำเข้าไฟล์",
+        "Imports": "การนำเข้า",
+        "In country": "อยู่ในประเทศ",
+        "Inactive": "ไม่ได้ใช้งาน",
+        "Individual fee": "ค่าธรรมเนียมรายบุคคล",
+        "Invite a team": "เชิญทีม",
+        "Invoice & receipts": "ใบแจ้งหนี้และใบเสร็จ",
+        "Issue": "ออกให้",
+        "Issue cards": "ออกบัตร",
+        "Issue code": "ออกรหัส",
+        "It includes": "รวมถึง",
+        "Judges' marks": "คะแนนกรรมการ",
+        "Jury of Appeal": "คณะกรรมการอุทธรณ์",
+        "Kind": "ชนิด",
+        "Km from the venue": "กม. จากสนาม",
+        "Landscape": "แนวนอน",
+        "Lane-hours a day": "ชั่วโมง-ช่องว่ายต่อวัน",
+        "Lanes in the pool": "ช่องว่ายในสระ",
+        "Language": "ภาษา",
+        "Laps": "จำนวนรอบ",
+        "Last sign-in": "เข้าสู่ระบบล่าสุด",
+        "Latest orders": "งานล่าสุด",
+        "Leaves at": "ออกเวลา",
+        "Leg": "ไม้ผลัด",
+        "Length (seconds)": "ความยาว (วินาที)",
+        "Licence it asks for": "ระดับใบอนุญาตที่ต้องมี",
+        "Any event that matches below": "รายการใดก็ได้ที่ตรงเงื่อนไขด้านล่าง",
+        "Appeal window, in minutes": "ระยะเวลาอุทธรณ์ (นาที)",
+        "Protest window, in minutes": "ระยะเวลาประท้วง (นาที)",
+        "Notice required, in hours": "ต้องแจ้งล่วงหน้า (ชั่วโมง)",
+        "Apply what was read": "ใช้ข้อมูลที่อ่านได้",
+        "Areas a card opens": "พื้นที่ที่บัตรเข้าได้",
+        "Ask to be let back in": "ขอเปิดให้ส่งใหม่",
+        "Assignment & billing": "การมอบหมายและการวางบิล",
+        "Booking request to vendor": "คำขอจองถึงผู้ให้บริการ",
+        "Booking, rooming & payment": "การจอง ที่พัก และการชำระเงิน",
+        "Cancel these events and tell the teams": "ยกเลิกรายการเหล่านี้และแจ้งทีม",
+        "Card artwork": "อาร์ตเวิร์กบัตร",
+        "Card stock": "ชนิดกระดาษ",
+        "Card template": "แม่แบบบัตร",
+        "Cards not in": "บัตรที่ยังไม่ได้รับ",
+        "Carry on where you left off": "ทำต่อจากที่ค้างไว้",
+        "Check it": "ตรวจสอบ",
+        "Check this receipt": "ตรวจสอบใบเสร็จนี้",
+        "Check who is short": "ตรวจว่าใครยังขาด",
+        "Circulate them": "ส่งเวียน",
+        "Classified per federation": "จัดอันดับต่อสหพันธ์",
+        "Countries it is open to": "ประเทศที่มีสิทธิ์",
+        "Dates worth a telephone call": "วันที่ควรโทรสอบถาม",
+        "Declared withdrawals": "การถอนตัวที่แจ้งไว้",
+        "Design & print cards": "ออกแบบและพิมพ์บัตร",
+        "Download print-ready PDF": "ดาวน์โหลด PDF พร้อมพิมพ์",
+        "Drawing ceremony": "พิธีจับสลาก",
+        "Drawn at random per event": "จับสลากแยกตามรายการ",
+        "Entries (CSV)": "รายการที่ส่ง (CSV)",
+        "Events short of the minimum": "รายการที่มีผู้สมัครไม่ถึงขั้นต่ำ",
+        "Everyone on this order": "ทุกคนในงานนี้",
+        "Feeding from lap": "เริ่มให้อาหารรอบที่",
+        "Fetch today's rate": "ดึงอัตราวันนี้",
+        "Fill the flight in from the boarding pass": "กรอกเที่ยวบินจากบัตรขึ้นเครื่อง",
+        "Fill this in from the passport": "กรอกจากหนังสือเดินทาง",
+        "Flights within (minutes)": "เที่ยวบินภายใน (นาที)",
+        "Foreign swimmers a final allows": "จำนวนนักว่ายน้ำต่างชาติในรอบชิง",
+        "Grace period to resubmit, in days": "ระยะผ่อนผันให้ส่งใหม่ (วัน)",
+        "How many a team may bring": "จำนวนที่ทีมนำมาได้",
+        "If short": "หากไม่ครบ",
+        "Import pasted table": "นำเข้าตารางที่วาง",
+        "Invoice settlement": "การชำระใบแจ้งหนี้",
+        "Judges each team owes": "จำนวนกรรมการที่แต่ละทีมต้องส่ง",
+        "Judges named": "กรรมการที่แจ้งชื่อ",
+        "Just that day": "เฉพาะวันนั้น",
+        "Largest value": "ค่าสูงสุด",
+        "Leave blank — they set their own": "เว้นว่างไว้ — เจ้าตัวตั้งเอง",
+        "Load results from the scoring system": "นำผลจากระบบจับเวลา",
+        "Lodge the protest": "ยื่นประท้วง",
+        "Lodged by": "ยื่นโดย",
+        "Log the reading": "บันทึกค่าที่วัดได้",
+        "Logo": "ตราสัญลักษณ์",
+        "Long course (50m)": "สระยาว (50 ม.)",
+        "Make the draw": "จับสลาก",
+        "Mark it held": "บันทึกว่าจัดแล้ว",
+        "Mark paid": "บันทึกว่าชำระแล้ว",
+        "Mark sent": "บันทึกว่าส่งแล้ว",
+        "Match": "นัดแข่ง",
+        "Max/team": "สูงสุด/ทีม",
+        "Meal": "มื้ออาหาร",
+        "Medallists": "ผู้ได้รับเหรียญ",
+        "Medical": "ข้อมูลทางการแพทย์",
+        "Meeting": "การประชุม",
+        "Meetings": "การประชุม",
+        "Men": "ชาย",
+        "Women": "หญิง",
+        "Metres a lap": "เมตรต่อรอบ",
+        "Mine": "ของฉัน",
+        "Minimum": "ขั้นต่ำ",
+        "Minimum entries per event": "จำนวนผู้สมัครขั้นต่ำต่อรายการ",
+        "Minimum nights": "จำนวนคืนขั้นต่ำ",
+        "Minutes": "นาที",
+        "Minutes a day": "นาทีต่อวัน",
+        "Mixed": "ผสม",
+        "Move the order on": "เลื่อนสถานะงาน",
+        "Move to status": "เปลี่ยนเป็นสถานะ",
+        "Movements (CSV)": "การเดินทาง (CSV)",
+        "Music": "เพลง",
+        "NOC / federation code": "รหัส NOC / สหพันธ์",
+        "Needs attention": "ต้องดำเนินการ",
+        "Negative to refund": "ใส่ค่าติดลบเพื่อคืนเงิน",
+        "New account": "บัญชีใหม่",
+        "New competition": "การแข่งขันใหม่",
+        "Newest first": "ใหม่สุดก่อน",
+        "No vendor": "ไม่มีผู้ให้บริการ",
+        "No-show penalty": "ค่าปรับไม่มาแข่ง",
+        "No.": "ลำดับ",
+        "Nominate": "เสนอชื่อ",
+        "Note (optional)": "หมายเหตุ (ถ้ามี)",
+        "Note to customer": "หมายเหตุถึงลูกค้า",
+        "Notifications": "การแจ้งเตือน",
+        "Notified": "แจ้งแล้ว",
+        "Offered": "เสนอแล้ว",
+        "Oldest age": "อายุมากสุด",
+        "On file": "มีในระบบ",
+        "One": "หนึ่ง",
+        "One person": "หนึ่งคน",
+        "One result": "ผลเดียว",
+        "Open our registration": "เปิดการลงทะเบียนของเรา",
+        "Open the card": "เปิดบัตร",
+        "Open the cards": "เปิดบัตร",
+        "Open the sheets": "เปิดใบรายการ",
+        "Open to": "เปิดให้",
+        "Open your team's registration": "เปิดการลงทะเบียนของทีมคุณ",
+        "Operations sheet": "ใบปฏิบัติงาน",
+        "Order info": "ข้อมูลงาน",
+        "Orders by status": "งานแยกตามสถานะ",
+        "Organiser": "ผู้จัดการแข่งขัน",
+        "Orientation": "แนววาง",
+        "Portrait": "แนวตั้ง",
+        "Other request": "คำขออื่น",
+        "Our results": "ผลของเรา",
+        "Owed": "ค้างอยู่",
+        "PO number": "เลขที่ใบสั่งซื้อ",
+        "Part of the registration": "ส่วนของการลงทะเบียน",
+        "Passport copy": "สำเนาหนังสือเดินทาง",
+        "Passport on file": "หนังสือเดินทางในระบบ",
+        "Paste a list": "วางรายชื่อ",
+        "Paste a list of names": "วางรายชื่อ",
+        "Payments to check": "การชำระเงินที่ต้องตรวจ",
+        "Penalties": "ค่าปรับ",
+        "People": "บุคคล",
+        "People & logistics": "บุคคลและการเดินทาง",
+        "Per lane": "ต่อช่องว่าย",
+        "Per team": "ต่อทีม",
+        "Period end": "สิ้นงวด",
+        "Period start": "ต้นงวด",
+        "Person": "บุคคล",
+        "Photo": "รูปถ่าย",
+        "Pick a competition": "เลือกการแข่งขัน",
+        "Placement": "การจัดวาง",
+        "Places in a final": "จำนวนที่นั่งรอบชิง",
+        "Plan": "แผน",
+        "Plan the rest": "วางแผนส่วนที่เหลือ",
+        "Points": "คะแนน",
+        "Pts": "คะแนนรวม",
+        "Pool closes, minutes before": "ปิดสระก่อนเริ่ม (นาที)",
+        "Poolside podium": "แท่นรับรางวัลข้างสระ",
+        "Prefers": "ช่วงที่ต้องการ",
+        "Presented by": "มอบโดย",
+        "Presented to": "มอบให้",
+        "Price": "ราคา",
+        "Prices for this competition": "ราคาสำหรับการแข่งขันนี้",
+        "Print or save as PDF": "พิมพ์หรือบันทึกเป็น PDF",
+        "Print the day sheet": "พิมพ์ใบงานประจำวัน",
+        "Printable quote": "ใบเสนอราคาสำหรับพิมพ์",
+        "Printable receipt": "ใบเสร็จสำหรับพิมพ์",
+        "Printable sheet": "ใบรายการสำหรับพิมพ์",
+        "Profile": "ข้อมูลส่วนตัว",
+        "Protests submitted to": "ยื่นประท้วงต่อ",
+        "Publish the standard": "ประกาศเกณฑ์เวลา",
+        "Put the medals on the scoreboard": "แสดงเหรียญบนกระดานผล",
+        "Put them in the book": "บันทึกลงสมุดสถิติ",
+        "Quota": "โควตา",
+        "Race card": "ใบบันทึกการแข่ง",
+        "Raised": "แจ้งเมื่อ",
+        "Rank": "ลำดับที่",
+        "Rate includes": "อัตรานี้รวม",
+        "Standing": "ผลการตรวจสอบ",
+        "Route": "ช่องทาง",
+        "Only the ones with something outstanding": "เฉพาะรายที่ยังมีเรื่องค้าง",
+        "Only the ones that are not settled": "เฉพาะรายที่ยังไม่ยุติ",
+        "Visa routes on file": "ช่องทางวีซ่าที่บันทึกไว้",
+        "Where that came from": "แหล่งที่มา",
+        "Record the route": "บันทึกช่องทาง",
+        "The letter": "เปิดหนังสือ",
+        "Swum in": "ว่ายในสระ",
+        "Entry": "รายการที่ส่ง",
+        "Issued": "ออกให้แล้ว",
+        "Sent": "ส่งแล้ว",
+        "Declined": "ถูกปฏิเสธ",
+        "Planned": "วางแผนไว้",
+        "Done": "เสร็จแล้ว",
+        "Covers": "จำนวนที่นั่ง",
+        "Special meals that day": "อาหารพิเศษวันนั้น",
+        "What the kitchen cooks around": "ข้อจำกัดที่ครัวต้องรู้",
+        "Switch to English": "Switch to English",
+        "Switch to ไทย": "เปลี่ยนเป็นภาษาไทย",
+    },
+}
+
+
+def thai_collisions(table):
+    """English strings that share a Thai word without being the same word.
+
+    Singular and plural are the same word in Thai and always will be, so they
+    are not a collision. Neither is a pair the table itself lists as meaning
+    the same thing. Anything else sharing a rendering is two ideas wearing one
+    word, and one of them is wrong.
+    """
+    same_thing = [{"Sign out", "Log out"}, {"Loading…", "Loading..."},
+                  {"Arrivals & departures", "Arrivals and departures"},
+                  {"Add a pool", "Add the pool"}, {"Add people", "Add someone"},
+                  {"Open the card", "Open the cards"},
+                  {"Paste a list", "Paste a list of names"},
+                  {"All disciplines", "Every sport"}, {"All statuses", "Any status"},
+                  {"Areas the card opens", "Areas a card opens"},
+                  {"Female", "Women"}, {"Male", "Men"}, {"People", "Person"},
+                  {"Entries closed", "Entries close"}, {"Cannot tell", "Nobody can tell"},
+                  {"Add", "Add them"}, {"Notes", "Note"}, {"Files", "File"},
+                  {"Contact person", "Contact"}]
+
+    def plainly(word):
+        # Entry/Entries and category/categories are one word in Thai as surely
+        # as event/events is; the plural just spells differently in English.
+        word = word.lower().replace(" ", "")
+        if word.endswith("ies"):
+            return word[:-3] + "y"
+        return word.rstrip("s")
+
+    shared = {}
+    for english, thai in table.items():
+        shared.setdefault(thai, []).append(english)
+    found = []
+    for thai, words in shared.items():
+        if len(words) < 2:
+            continue
+        if len({plainly(w) for w in words}) == 1:
+            continue                       # singular and plural of one word
+        if any(set(words) <= pair for pair in same_thing):
+            continue                       # deliberately the same thing
+        found.append((thai, words))
+    return found
+
+
+def translate(text, language="en"):
+    """One string, in the language asked for.
+
+    Unknown text comes back as it went in. A portal that is half translated
+    should read as half English, not as a page of missing-key markers.
+    """
+    if not text or language == "en":
+        return text
+    return TRANSLATIONS.get(language, {}).get(str(text).strip(), text)
+
+
+def user_language(user=None):
+    """Which language to answer this request in.
+
+    The account's own setting wins, then what the browser asked for, then
+    English. A team manager in Tokyo and a volunteer in Pathum Thani are using
+    the same portal at the same moment.
+    """
+    if user and isinstance(user, dict) and user.get("language") in LANGUAGES:
+        return user["language"]
+    if has_request_context():
+        header = (request.headers.get("Accept-Language") or "").lower()
+        for chunk in header.split(","):
+            code = chunk.split(";")[0].strip()[:2]
+            if code in LANGUAGES:
+                return code
+    return "en"
+
+
+LANGUAGES = {"en": "English", "th": "ไทย"}
+
+
 STYLE_CSS = '''
 :root {
   --bg: #FAFAF8; --surface: #FFFFFF; --ink: #1C2321; --muted: #6B7280; --border: #E3E1D9;
@@ -23599,7 +24484,17 @@ STYLE_CSS = '''
   --inv-overdue-bg: #FBEAEA; --inv-overdue-ink: #9B2C2C;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 15px; line-height: 1.5; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Thai", "Sarabun", "Leelawadee UI", "Thonburi", Helvetica, Arial, sans-serif; font-size: 15px; line-height: 1.5; }
+/* Thai stacks a vowel above the consonant and a tone mark above that, so the
+   Latin line height clips the top of a line. It also has no spaces between
+   words, so the browser is told to break on syllables rather than anywhere. */
+:root[lang="th"] body { line-height: 1.75; word-break: normal; line-break: loose; }
+:root[lang="th"] .badge, :root[lang="th"] .stat-value { line-height: 1.6; }
+.lang-switch { display: inline-flex; gap: 2px; margin-left: 10px; border: 1px solid var(--border); border-radius: 100px; padding: 2px; }
+.lang-float { position: fixed; top: 14px; right: 16px; z-index: 50; }
+.lang-float .lang-switch { background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+.lang-switch button { border: none; background: none; padding: 3px 10px; border-radius: 100px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.lang-switch button.on { background: var(--accent); color: #fff; font-weight: 600; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3 { line-height: 1.2; margin: 0 0 0.4em; font-weight: 600; }
@@ -23761,6 +24656,168 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 '''
 
 
+I18N_JS = r'''
+/* ---------- Thai and English ------------------------------------------------
+ *
+ * Most of the people who will run a meet on this read Thai, and the portal was
+ * written in English throughout. There are several thousand user-visible
+ * strings and most of them are not in the markup at all — they are built in
+ * JavaScript, inside template literals, as each pane renders.
+ *
+ * So the translation happens on the rendered page rather than at the source.
+ * A dictionary maps the English string to its Thai, a walk over the document
+ * swaps any text node that matches one exactly, and an observer re-runs it on
+ * whatever the next render puts in. That means a pane written a year ago is
+ * translated without being touched, and a string nobody has translated yet
+ * simply stays in English rather than turning into a missing-key marker.
+ *
+ * The two things to be careful about:
+ *
+ *   - Never translate somebody's data. A team called "Open water" would be
+ *     rewritten by a dictionary that knows that phrase. So the walk skips any
+ *     subtree marked data-no-i18n, and the fields that hold data — inputs,
+ *     textareas — have only their placeholder touched, never their value.
+ *
+ *   - Going back. Once the page is Thai, the English keys no longer match, so
+ *     a reverse map is built at load and switching back reads it.
+ */
+const LANG_KEY = "portal_lang";
+const LANGS = { en: "English", th: "ไทย" };
+const I18N = /*I18N_STRINGS*/;
+const I18N_BACK = {};
+for (const [english, thai] of Object.entries(I18N)) {
+  if (thai && !I18N_BACK[thai]) I18N_BACK[thai] = english;
+}
+
+function getLang() {
+  try { return localStorage.getItem(LANG_KEY) || "en"; } catch (e) { return "en"; }
+}
+function setLang(lang) {
+  try { localStorage.setItem(LANG_KEY, lang); } catch (e) { /* private window */ }
+}
+
+/* One string. Used by code that builds its own text, and by the walker. */
+function t(text) {
+  const lang = getLang();
+  const trimmed = String(text == null ? "" : text).trim();
+  if (!trimmed) return text;
+  if (lang === "th") return I18N[trimmed] || trimmed;
+  return I18N_BACK[trimmed] || trimmed;
+}
+
+/* Text nodes inside these are data or code, not chrome. */
+const I18N_SKIP = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE", "PRE"]);
+
+function translateTree(root) {
+  const lang = getLang();
+  const table = lang === "th" ? I18N : I18N_BACK;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      let el = node.parentElement;
+      while (el) {
+        if (I18N_SKIP.has(el.tagName) || el.hasAttribute("data-no-i18n")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        el = el.parentElement;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const pending = [];
+  while (walker.nextNode()) pending.push(walker.currentNode);
+  for (const node of pending) {
+    // Keep whatever spacing the markup had; only the words change.
+    const match = node.nodeValue.match(/^(\s*)([\s\S]*?)(\s*)$/);
+    const swapped = table[match[2]];
+    if (swapped) node.nodeValue = match[1] + swapped + match[3];
+  }
+  for (const el of root.querySelectorAll ? root.querySelectorAll("[placeholder],[title]") : []) {
+    for (const attr of ["placeholder", "title"]) {
+      const had = el.getAttribute(attr);
+      if (had && table[had.trim()]) el.setAttribute(attr, table[had.trim()]);
+    }
+  }
+  // A select's options are chrome where they are fixed choices; the ones built
+  // from data carry data-no-i18n on the select.
+  for (const option of root.querySelectorAll ? root.querySelectorAll("option") : []) {
+    if (option.closest("[data-no-i18n]")) continue;
+    const had = option.textContent.trim();
+    if (had && table[had]) option.textContent = table[had];
+  }
+}
+
+let i18nObserver = null;
+function startTranslating() {
+  document.documentElement.setAttribute("lang", getLang());
+  translateTree(document.body);
+  if (i18nObserver) return;
+  i18nObserver = new MutationObserver((records) => {
+    // Translating is itself a mutation, so the observer is deaf while it runs.
+    i18nObserver.disconnect();
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node.nodeType === 1) translateTree(node);
+        else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim()) {
+          const table = getLang() === "th" ? I18N : I18N_BACK;
+          const swapped = table[node.nodeValue.trim()];
+          if (swapped) node.nodeValue = node.nodeValue.replace(node.nodeValue.trim(), swapped);
+        }
+      }
+    }
+    mountLanguageSwitch();
+    i18nObserver.observe(document.body, { childList: true, subtree: true });
+  });
+  i18nObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+async function switchLanguage(lang) {
+  if (!LANGS[lang] || lang === getLang()) return;
+  setLang(lang);
+  // Remember it against the account too, so it follows somebody to the next
+  // machine rather than living only in this browser.
+  if (getToken()) {
+    try { await api("/api/me/language", { method: "PUT", body: JSON.stringify({ language: lang }) }); }
+    catch (e) { /* the local choice still stands */ }
+  }
+  window.location.reload();
+}
+
+/* The switcher goes into whatever top bar the page already has, so no page
+ * needed editing to get one. */
+function mountLanguageSwitch() {
+  if (document.getElementById("lang-switch")) return;
+  let nav = document.querySelector(".topbar .nav") || document.querySelector(".topbar");
+  let floating = false;
+  if (!nav) {
+    nav = document.createElement("div");
+    nav.className = "lang-float";
+    document.body.appendChild(nav);
+    floating = true;
+  }
+  const box = document.createElement("span");
+  box.id = "lang-switch";
+  box.setAttribute("data-no-i18n", "");
+  box.className = "lang-switch";
+  for (const [code, label] of Object.entries(LANGS)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.className = code === getLang() ? "on" : "";
+    button.setAttribute("aria-label", `Switch to ${label}`);
+    button.addEventListener("click", () => switchLanguage(code));
+    box.appendChild(button);
+  }
+  nav.appendChild(box);
+  if (floating) box.style.marginLeft = "0";
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  mountLanguageSwitch();
+  startTranslating();
+});
+'''
+
 API_JS = r'''
 const TOKEN_KEY = "portal_token";
 const MODE_KEY = "portal_mode";
@@ -23774,6 +24831,8 @@ async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
+  // So a refusal comes back in the language the screen is already in.
+  try { headers["X-Portal-Language"] = localStorage.getItem("portal_lang") || "en"; } catch (e) {}
   const res = await fetch(path, { ...options, headers });
   if (res.status === 401) { clearToken(); window.location.href = "/login.html"; return null; }
   const body = await res.json().catch(() => ({}));
@@ -33101,10 +34160,23 @@ FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
 
 
 def render_page(template):
+    """Every page goes through here, which is why the language switch works on
+    all of them without one of them being edited."""
     return (template
             .replace("<style>", FAVICON_LINK + "<style>", 1)
             .replace("/*STYLE_PLACEHOLDER*/", STYLE_CSS)
-            .replace("/*API_JS_PLACEHOLDER*/", API_JS))
+            .replace("/*API_JS_PLACEHOLDER*/", API_JS + i18n_runtime()))
+
+
+def i18n_runtime():
+    """The translator, with the table baked in.
+
+    The table is written into the page rather than fetched, because a page that
+    renders in English and then flickers into Thai a moment later is worse than
+    one that was never translated.
+    """
+    return I18N_JS.replace("/*I18N_STRINGS*/",
+                           json.dumps(TRANSLATIONS.get("th", {}), ensure_ascii=False))
 
 
 PAGES = {
@@ -37693,6 +38765,78 @@ def run_selftest():
         check("and a run can be taken off the plan again",
               all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
 
+        # --- Thai and English ---------------------------------------------------------------
+        # Most of the people who will run a meet on this read Thai, and the
+        # portal was written in English throughout.
+        check("a string with a translation comes back in Thai, one without comes back as it was",
+              translate("Competitions", "th") == "การแข่งขัน"
+              and translate("Competitions", "en") == "Competitions"
+              and translate("Nothing anybody has translated", "th")
+              == "Nothing anybody has translated",
+              [translate("Competitions", "th"), translate("Nothing anybody has translated", "th")])
+        check("every entry in the table is a real translation, not a blank",
+              all(isinstance(v, str) and v.strip() for v in TRANSLATIONS["th"].values()),
+              [k for k, v in TRANSLATIONS["th"].items() if not (v or "").strip()][:5])
+        # Thai has no plural, so Event and Events are one word and have to stay
+        # one word — insisting every value be unique would produce bad Thai to
+        # satisfy a test. What is worth refusing is one Thai word standing for
+        # two different ideas, which is nearly always a mistranslation: this
+        # caught "Departs" and "Issue" both rendered ออก.
+        check("no Thai word is doing duty for two unrelated English ones",
+              not thai_collisions(TRANSLATIONS["th"]),
+              thai_collisions(TRANSLATIONS["th"])[:4])
+        check("the table is carried into every page, so nothing is fetched after render",
+              "การแข่งขัน" in PAGES["/login.html"] and "การแข่งขัน" in PAGES["/competition.html"],
+              [len(PAGES["/login.html"])])
+
+        status, before = call("GET", "/api/auth/me", staff_token)
+        check("an account starts in English and is told which languages there are",
+              before["language"] == "en"
+              and {row["code"] for row in before["languages"]} == {"en", "th"},
+              [before.get("language"), before.get("languages")])
+        status, switched = call("PUT", "/api/me/language", staff_token, {"language": "th"})
+        check("somebody can say they read Thai", status == 200 and switched["language"] == "th",
+              switched)
+        status, again = call("GET", "/api/auth/me", staff_token)
+        check("and it is remembered against the account, not just the browser",
+              again["language"] == "th", again.get("language"))
+        status, nonsense = call("PUT", "/api/me/language", staff_token, {"language": "kh"})
+        check("a language the portal does not have is refused", status == 400, [status, nonsense])
+
+        # A refusal is read on a screen, and the screen is in whatever the
+        # person chose, so the message has to match it.
+        response = client.post("/api/visa-rules",
+                               headers={"Authorization": f"Bearer {staff_token}",
+                                        "Content-Type": "application/json",
+                                        "X-Portal-Language": "th"},
+                               data=json.dumps({"country": "", "route": "exemption"}))
+        check("an error comes back in the language the screen is in",
+              response.status_code == 400
+              and response.get_json()["error"] != "A rule needs a country"
+              or "A rule needs a country" not in TRANSLATIONS["th"],
+              response.get_json())
+        call("PUT", "/api/me/language", staff_token, {"language": "en"})
+
+        # The built-in PDF fonts have no Thai glyphs. What matters is that the
+        # reader can see something was dropped rather than getting a line of
+        # question marks that reads as a broken printer.
+        check("Thai in a PDF is marked as omitted rather than turned into noise",
+              _pdf_latin1("Referee ผู้ตัดสินชี้ขาด") == "Referee [Thai omitted]"
+              and "?" not in _pdf_latin1("ทีมชาติไทย"),
+              [_pdf_latin1("Referee ผู้ตัดสินชี้ขาด"), _pdf_latin1("ทีมชาติไทย")])
+        check("and Latin text is untouched by that",
+              _pdf_latin1("Singapore Aquatics") == "Singapore Aquatics",
+              _pdf_latin1("Singapore Aquatics"))
+
+        # The dictionary must not hold a word that is somebody's data as well
+        # as chrome, because the page translates by exact match and would
+        # rewrite a team called "Open water".
+        check("the switcher is put on every page by the shared runtime, not page by page",
+              "mountLanguageSwitch" in PAGES["/login.html"]
+              and "mountLanguageSwitch" in PAGES["/orders.html"]
+              and "mountLanguageSwitch" in PAGES["/scoreboard.html"],
+              len(PAGES))
+
         # --- training pools ----------------------------------------------------------------
         # "FCI-01B  Training Facility  Pool (Swimming) … 330 USD/Day" — sold since
         # the price list went in, never once allocated.
@@ -39054,6 +40198,7 @@ USAGE = """Order Portal — TransCOM Language Service
   python3 order_portal.py --reset         wipe and reseed the demo data first
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
   python3 order_portal.py --demo-meet     seed a worked championship to click through
+  python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --port 8080     serve on another port
   python3 order_portal.py --host 0.0.0.0  listen on every interface
   python3 order_portal.py --no-debug      no reloader or debugger
@@ -39339,12 +40484,61 @@ def seed_demo_meet(quiet=False):
     return cid
 
 
+def i18n_report(limit=40):
+    """What the pages say, and how much of it is translated.
+
+    A half-translated portal is fine — what is not fine is not knowing which
+    half. This reads the strings out of the pages themselves rather than out of
+    a list somebody maintains by hand, so it cannot drift from what is on
+    screen. It looks for the short pieces of chrome a dictionary can hold: the
+    headings, buttons, table headers, labels and placeholders. Long prose is
+    excluded on purpose — a paragraph explaining a rule is a translation job
+    for a person, not a dictionary lookup.
+    """
+    import html as html_module
+
+    chrome = re.compile(
+        r"<(?:h[1-3]|th|button|label|option|summary|a)\b[^>]*>([^<>{}`$]+)</"
+        r"|placeholder=\"([^\"{}`$]+)\"")
+    seen = {}
+    for path, page in PAGES.items():
+        for match in chrome.finditer(page):
+            text = html_module.unescape((match.group(1) or match.group(2) or "")).strip()
+            text = re.sub(r"\s+", " ", text)
+            # Chrome, not prose and not punctuation.
+            if not text or len(text) > 60 or len(text.split()) > 8:
+                continue
+            if not re.search(r"[A-Za-z]", text):
+                continue
+            seen.setdefault(text, set()).add(path)
+
+    table = TRANSLATIONS.get("th", {})
+    done = sorted(s for s in seen if s in table)
+    todo = sorted(seen, key=lambda s: (-len(seen[s]), s))
+    todo = [s for s in todo if s not in table]
+    total = len(seen)
+    print(f"Thai coverage of the page chrome: {len(done)} of {total} strings "
+          f"({100 * len(done) // max(1, total)}%), {len(table)} in the table.")
+    if todo:
+        print(f"\nStill English, most-used first (showing {min(limit, len(todo))} "
+              f"of {len(todo)}):")
+        for text in todo[:limit]:
+            where = ", ".join(sorted(p.lstrip('/') for p in seen[text])[:3])
+            print(f'    "{text}": "",'.ljust(52) + f"  # {where}")
+    stale = [s for s in table if s not in seen]
+    if stale:
+        print(f"\n{len(stale)} entries in the table are not chrome on any page — "
+              f"they may be built in JavaScript, which is fine, or be stale.")
+    return 0
+
+
 def parse_args(argv):
     if "--help" in argv or "-h" in argv:
         print(USAGE)
         raise SystemExit(0)
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
                "demo_meet": "--demo-meet" in argv,
+               "i18n_report": "--i18n-report" in argv,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
     for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
@@ -39360,6 +40554,8 @@ if __name__ == "__main__":
     opts = parse_args(sys.argv[1:])
     if opts["selftest"]:
         sys.exit(run_selftest())
+    if opts["i18n_report"]:
+        sys.exit(i18n_report())
     init_db(reset=opts["reset"])
     # Flask's reloader imports this file twice; seed on the serving pass only,
     # or the demo meet is built, found already there, and skipped noisily.

@@ -6,76 +6,77 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 39,394. The dependency list has not
+The file started at 1,230 lines and is now 40,590. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
 --------
 
-  Where it started — 1,230 lines, no tests ................................ 84
-  Competitions, in depth .................................................. 98
-      Give somebody something to look at ................................. 101
-      Put the teams in the water ......................................... 141
-      Check the qualifying times ......................................... 184
-      Re-test the lot at championship scale .............................. 235
-      Feed everybody ..................................................... 262
-      Get everybody into the country ..................................... 315
-      Meet the flights ................................................... 368
-      Work out the duty roster ........................................... 407
-      Put the results on a board anybody can read ........................ 433
-      Read the coach card, and score the routine off it .................. 460
-      Stop anybody having to read a password out ......................... 485
-      A record book that carries across meets ............................ 513
-      Load test and re-audit the whole thing ............................. 542
-      Run an open water race ............................................. 572
-      Put the medal ceremonies in the running order ...................... 599
-      Read the dive sheet, and do the diving arithmetic .................. 624
-      Say who swims which leg ............................................ 655
-      Keep the doping control log ........................................ 674
-      Give accommodation the detail the regulation gives it .............. 687
-      Read a flight off a boarding pass .................................. 696
-      Read the programme out of the regulation ........................... 707
-      Run a water polo tournament ........................................ 724
-      Have the file check its own shape .................................. 738
-      Minute the meetings, and record who was not at them ................ 750
-      Give the meet a timetable .......................................... 765
-      Print the certificates ............................................. 778
-      Type the times straight onto the start list ........................ 792
-      Track the judges each team owes, and charge for the ones they... ... 804
-      Work out the heats and lanes ....................................... 818
-      Tell a recognised record from a recorded one ....................... 837
-      Take protests properly, deposit and all ............................ 850
-      Charge withdrawals the way the regulation charges them ............. 868
-      Put the technical panel on the entry list .......................... 888
-      Learn from seven regulations, 2024 to 2026 ......................... 902
-      Take the card design as artwork, and print it properly ............. 917
-      Record what actually arrived, not just what was expected ........... 928
-      Add the report pack, in CSV, Excel and PDF ......................... 937
-      Stop losing half-filled forms ...................................... 946
-      Read a passport instead of retyping it ............................. 952
-      Make accreditation categories match how a championship issues... ... 961
-      Ask the customer what they came for, and stop showing them rates ... 971
-      Take registration in parts, each with its own window ............... 978
-      Build the programme as a grid, with age groups that mean some... ... 985
-      Record which edition of the rules a meet runs under ................ 995
-      Show a team its own results ....................................... 1001
-      Bill each team for its competition on its own invoice ............. 1006
-      Import results from the scoring systems, with medals and records ... 1013
-      Add accreditation cards, printable at CR100/A6, and a gate check ... 1023
-      Add competitions: regulation, programme, prices, codes and te... ... 1030
-  The service business .................................................. 1039
-      Fix a startup failure when upgrading an older database ............ 1042
-      Source each line to its own supplier .............................. 1047
-      Add vendor booking requests, customer itineraries and back-of... ... 1053
-      Send notifications by email, and add a day sheet for staff ........ 1056
-      Add printable quotes, invoices and receipts, and files on an... ... 1062
-      Add rosters, rooming lists, vehicle manifests and flight move... ... 1065
-      Make payments verifiable .......................................... 1071
-      Use the real exchange rate of the day, and keep it updated ........ 1078
-      Add the service price list, multi-item orders and role-gated... ... 1084
-      Fix stale assignment dropdown and mislabelled audit-trail rows .... 1090
-      Build out the order portal: quotes, payments, vendors, invoic... ... 1095
-  Running the tests ..................................................... 1102
+  Where it started — 1,230 lines, no tests ................................ 85
+  Competitions, in depth .................................................. 99
+      Thai and English, switchable per person ............................ 102
+      Give somebody something to look at ................................. 177
+      Put the teams in the water ......................................... 217
+      Check the qualifying times ......................................... 260
+      Re-test the lot at championship scale .............................. 311
+      Feed everybody ..................................................... 338
+      Get everybody into the country ..................................... 391
+      Meet the flights ................................................... 444
+      Work out the duty roster ........................................... 483
+      Put the results on a board anybody can read ........................ 509
+      Read the coach card, and score the routine off it .................. 536
+      Stop anybody having to read a password out ......................... 561
+      A record book that carries across meets ............................ 589
+      Load test and re-audit the whole thing ............................. 618
+      Run an open water race ............................................. 648
+      Put the medal ceremonies in the running order ...................... 675
+      Read the dive sheet, and do the diving arithmetic .................. 700
+      Say who swims which leg ............................................ 731
+      Keep the doping control log ........................................ 750
+      Give accommodation the detail the regulation gives it .............. 763
+      Read a flight off a boarding pass .................................. 772
+      Read the programme out of the regulation ........................... 783
+      Run a water polo tournament ........................................ 800
+      Have the file check its own shape .................................. 814
+      Minute the meetings, and record who was not at them ................ 826
+      Give the meet a timetable .......................................... 841
+      Print the certificates ............................................. 854
+      Type the times straight onto the start list ........................ 868
+      Track the judges each team owes, and charge for the ones they... ... 880
+      Work out the heats and lanes ....................................... 894
+      Tell a recognised record from a recorded one ....................... 913
+      Take protests properly, deposit and all ............................ 926
+      Charge withdrawals the way the regulation charges them ............. 944
+      Put the technical panel on the entry list .......................... 964
+      Learn from seven regulations, 2024 to 2026 ......................... 978
+      Take the card design as artwork, and print it properly ............. 993
+      Record what actually arrived, not just what was expected .......... 1004
+      Add the report pack, in CSV, Excel and PDF ........................ 1013
+      Stop losing half-filled forms ..................................... 1022
+      Read a passport instead of retyping it ............................ 1028
+      Make accreditation categories match how a championship issues... ... 1037
+      Ask the customer what they came for, and stop showing them rates ... 1047
+      Take registration in parts, each with its own window .............. 1054
+      Build the programme as a grid, with age groups that mean some... ... 1061
+      Record which edition of the rules a meet runs under ............... 1071
+      Show a team its own results ....................................... 1077
+      Bill each team for its competition on its own invoice ............. 1082
+      Import results from the scoring systems, with medals and records ... 1089
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 1099
+      Add competitions: regulation, programme, prices, codes and te... ... 1106
+  The service business .................................................. 1115
+      Fix a startup failure when upgrading an older database ............ 1118
+      Source each line to its own supplier .............................. 1123
+      Add vendor booking requests, customer itineraries and back-of... ... 1129
+      Send notifications by email, and add a day sheet for staff ........ 1132
+      Add printable quotes, invoices and receipts, and files on an... ... 1138
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 1141
+      Make payments verifiable .......................................... 1147
+      Use the real exchange rate of the day, and keep it updated ........ 1154
+      Add the service price list, multi-item orders and role-gated... ... 1160
+      Fix stale assignment dropdown and mislabelled audit-trail rows .... 1166
+      Build out the order portal: quotes, payments, vendors, invoic... ... 1171
+  Running the tests ..................................................... 1178
 
 ------------------------------------------------------------------------------
 
@@ -97,6 +98,81 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Thai and English, switchable per person — 1,122 checks
+------------------------------------------------------
+
+Most of the people who will run a meet on this read Thai, and the portal was
+written in English throughout. There is a switch in the top bar of every page
+now, and the choice is kept against the account rather than only in the
+browser, so a coordinator signing in from the pool office on the morning of
+the meet gets Thai without setting it again.
+
+The shape of the problem decided the shape of the answer. There are several
+thousand user-visible strings here and most of them are not in the markup at
+all — they are built in JavaScript, inside template literals, as each pane
+renders. Wrapping every one of them at the source would be a month of
+mechanical edits across forty thousand lines, and every pane written
+afterwards would have to remember to do it too.
+
+So the translation happens on the rendered page instead. A dictionary maps the
+English string to its Thai, a walk over the document swaps any text node
+matching one exactly, and an observer re-runs it on whatever the next render
+puts in. A pane written a year ago is translated without being touched, and a
+string nobody has got to yet stays in English rather than turning into a
+missing-key marker — which is why the portal is usable at sixty-six per cent
+coverage rather than needing a hundred before it ships.
+
+Two things had to be got right. Nobody's data may be translated: a team called
+"Open water" would be rewritten by a dictionary that knows that phrase, so the
+walk skips any subtree marked as data and touches only the placeholder of a
+field, never its value. And going back has to work, so a reverse map is built
+at load — which is what makes ไทย → English return the page it came from.
+
+The English string is the key, deliberately. It keeps the source readable, it
+means a screen written before any of this existed is covered, and it makes the
+untranslated case degrade to correct English.
+
+--i18n-report reads the strings out of the pages themselves rather than out of
+a list somebody maintains by hand, so the coverage figure cannot drift from
+what is actually on screen. It is at 580 of 876 pieces of chrome. Long prose
+is excluded on purpose: a paragraph explaining a rule is a job for a person.
+
+Three things the checks caught, all of them the sort that ship quietly:
+
+The file's own structure check found nine duplicate keys in the new dictionary
+— the same silent shadowing it was built for, this time in my own table.
+
+A check that no Thai word does duty for two unrelated English ones found
+"Departs" and "Issue" both rendered ออก, which is not a round-trip problem but
+a mistranslation: ออก is not how you say issue a card. The first version of
+that check demanded every translation be unique and was wrong, because Thai
+has no plural and Event/Events must stay one word; insisting otherwise would
+have produced bad Thai to satisfy a test. It compares singular and plural as
+one word now, and keeps a written list of the pairs that are deliberately the
+same.
+
+And the switcher vanished after signing in on every page that fills its own
+top bar. Putting it back is the same job as translating whatever replaced it,
+so it happens in the same place.
+
+Thai typography is not Latin typography: Thai stacks a vowel above the
+consonant and a tone mark above that, so the page gives it more line height,
+and it has no spaces between words, so the browser breaks on syllables rather
+than anywhere.
+
+PDFs stay in English, and that is a real limitation rather than an oversight.
+The built-in Helvetica family is WinAnsi-encoded and has no Thai glyphs;
+embedding a Thai font means shipping a font file and writing a TrueType
+subsetter. What the code will not do is fail silently — Thai through the
+Latin-1 encoder comes out as a line of question marks that reads as a broken
+printer rather than a missing font, so it is marked [Thai omitted] instead.
+CSV and Excel are UTF-8 and carry Thai perfectly well.
+
+The translations were written by somebody who reads Thai but is not a native
+speaker, and a Thai colleague should read the table through before this is in
+front of customers. It is one dictionary in one file; correcting a line is a
+one-line change.
 
 Give somebody something to look at — 1,110 checks
 -------------------------------------------------
