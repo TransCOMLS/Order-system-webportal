@@ -6,71 +6,72 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 36,654. The dependency list has not
+The file started at 1,230 lines and is now 37,229. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
 --------
 
-  Where it started — 1,230 lines, no tests ................................ 79
-  Competitions, in depth .................................................. 93
-      Get everybody into the country ...................................... 96
-      Meet the flights ................................................... 149
-      Work out the duty roster ........................................... 188
-      Put the results on a board anybody can read ........................ 214
-      Read the coach card, and score the routine off it .................. 241
-      Stop anybody having to read a password out ......................... 266
-      A record book that carries across meets ............................ 294
-      Load test and re-audit the whole thing ............................. 323
-      Run an open water race ............................................. 353
-      Put the medal ceremonies in the running order ...................... 380
-      Read the dive sheet, and do the diving arithmetic .................. 405
-      Say who swims which leg ............................................ 436
-      Keep the doping control log ........................................ 455
-      Give accommodation the detail the regulation gives it .............. 468
-      Read a flight off a boarding pass .................................. 477
-      Read the programme out of the regulation ........................... 488
-      Run a water polo tournament ........................................ 505
-      Have the file check its own shape .................................. 519
-      Minute the meetings, and record who was not at them ................ 531
-      Give the meet a timetable .......................................... 546
-      Print the certificates ............................................. 559
-      Type the times straight onto the start list ........................ 573
-      Track the judges each team owes, and charge for the ones they... ... 585
-      Work out the heats and lanes ....................................... 599
-      Tell a recognised record from a recorded one ....................... 618
-      Take protests properly, deposit and all ............................ 631
-      Charge withdrawals the way the regulation charges them ............. 649
-      Put the technical panel on the entry list .......................... 669
-      Learn from seven regulations, 2024 to 2026 ......................... 683
-      Take the card design as artwork, and print it properly ............. 698
-      Record what actually arrived, not just what was expected ........... 709
-      Add the report pack, in CSV, Excel and PDF ......................... 718
-      Stop losing half-filled forms ...................................... 727
-      Read a passport instead of retyping it ............................. 733
-      Make accreditation categories match how a championship issues... ... 742
-      Ask the customer what they came for, and stop showing them rates ... 752
-      Take registration in parts, each with its own window ............... 759
-      Build the programme as a grid, with age groups that mean some... ... 766
-      Record which edition of the rules a meet runs under ................ 776
-      Show a team its own results ........................................ 782
-      Bill each team for its competition on its own invoice .............. 787
-      Import results from the scoring systems, with medals and records ... 794
-      Add accreditation cards, printable at CR100/A6, and a gate check ... 804
-      Add competitions: regulation, programme, prices, codes and te... ... 811
-  The service business ................................................... 820
-      Fix a startup failure when upgrading an older database ............. 823
-      Source each line to its own supplier ............................... 828
-      Add vendor booking requests, customer itineraries and back-of... ... 834
-      Send notifications by email, and add a day sheet for staff ......... 837
-      Add printable quotes, invoices and receipts, and files on an... .... 843
-      Add rosters, rooming lists, vehicle manifests and flight move... ... 846
-      Make payments verifiable ........................................... 852
-      Use the real exchange rate of the day, and keep it updated ......... 859
-      Add the service price list, multi-item orders and role-gated... .... 865
-      Fix stale assignment dropdown and mislabelled audit-trail rows ..... 871
-      Build out the order portal: quotes, payments, vendors, invoic... ... 876
-  Running the tests ...................................................... 883
+  Where it started — 1,230 lines, no tests ................................ 80
+  Competitions, in depth .................................................. 94
+      Feed everybody ...................................................... 97
+      Get everybody into the country ..................................... 150
+      Meet the flights ................................................... 203
+      Work out the duty roster ........................................... 242
+      Put the results on a board anybody can read ........................ 268
+      Read the coach card, and score the routine off it .................. 295
+      Stop anybody having to read a password out ......................... 320
+      A record book that carries across meets ............................ 348
+      Load test and re-audit the whole thing ............................. 377
+      Run an open water race ............................................. 407
+      Put the medal ceremonies in the running order ...................... 434
+      Read the dive sheet, and do the diving arithmetic .................. 459
+      Say who swims which leg ............................................ 490
+      Keep the doping control log ........................................ 509
+      Give accommodation the detail the regulation gives it .............. 522
+      Read a flight off a boarding pass .................................. 531
+      Read the programme out of the regulation ........................... 542
+      Run a water polo tournament ........................................ 559
+      Have the file check its own shape .................................. 573
+      Minute the meetings, and record who was not at them ................ 585
+      Give the meet a timetable .......................................... 600
+      Print the certificates ............................................. 613
+      Type the times straight onto the start list ........................ 627
+      Track the judges each team owes, and charge for the ones they... ... 639
+      Work out the heats and lanes ....................................... 653
+      Tell a recognised record from a recorded one ....................... 672
+      Take protests properly, deposit and all ............................ 685
+      Charge withdrawals the way the regulation charges them ............. 703
+      Put the technical panel on the entry list .......................... 723
+      Learn from seven regulations, 2024 to 2026 ......................... 737
+      Take the card design as artwork, and print it properly ............. 752
+      Record what actually arrived, not just what was expected ........... 763
+      Add the report pack, in CSV, Excel and PDF ......................... 772
+      Stop losing half-filled forms ...................................... 781
+      Read a passport instead of retyping it ............................. 787
+      Make accreditation categories match how a championship issues... ... 796
+      Ask the customer what they came for, and stop showing them rates ... 806
+      Take registration in parts, each with its own window ............... 813
+      Build the programme as a grid, with age groups that mean some... ... 820
+      Record which edition of the rules a meet runs under ................ 830
+      Show a team its own results ........................................ 836
+      Bill each team for its competition on its own invoice .............. 841
+      Import results from the scoring systems, with medals and records ... 848
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 858
+      Add competitions: regulation, programme, prices, codes and te... ... 865
+  The service business ................................................... 874
+      Fix a startup failure when upgrading an older database ............. 877
+      Source each line to its own supplier ............................... 882
+      Add vendor booking requests, customer itineraries and back-of... ... 888
+      Send notifications by email, and add a day sheet for staff ......... 891
+      Add printable quotes, invoices and receipts, and files on an... .... 897
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 900
+      Make payments verifiable ........................................... 906
+      Use the real exchange rate of the day, and keep it updated ......... 913
+      Add the service price list, multi-item orders and role-gated... .... 919
+      Fix stale assignment dropdown and mislabelled audit-trail rows ..... 925
+      Build out the order portal: quotes, payments, vendors, invoic... ... 930
+  Running the tests ...................................................... 937
 
 ------------------------------------------------------------------------------
 
@@ -92,6 +93,59 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Feed everybody — 1,054 checks
+-----------------------------
+
+The accommodation rate has always said "inclusive of 3 Meals package/day", and
+dietary has been collected on every participant since the very first version —
+and nothing has ever counted either of them. The hotel wants a number per meal
+per day four days before anybody lands, and that number is not heads × days.
+
+Teams arrive across a day and a half and leave across another. A squad landing
+at 22:40 does not eat dinner that night; one leaving for a 06:00 flight does
+not eat breakfast. So every service has an opening and a closing time and
+somebody is only at the table if they are settled before it closes and have
+not left for the airport before it opens — using the same allowances the
+transport plan already works to, the airport run in and the three-times-that a
+departure needs. Counting the two ends in is how a meet pays for four hundred
+uneaten covers. Counting them out by guesswork is how twenty people find
+nothing laid out.
+
+Everybody is fed for their own stay, from their flights where the portal has
+them and the meet's dates where it does not. A flight eight months outside the
+meet, though, is not a stay: believing one would have the kitchen ordering two
+hundred and sixty days of breakfast. Anything outside the meet's dates plus a
+week either side, or a departure before its own arrival, falls back to the
+meet's own dates and that person is named on the sheet with what is on file —
+the answer to a date nobody can believe is to go and ask, not to guess
+quietly.
+
+The other half is what the kitchen cooks. Free text is right where it is
+collected: a team manager should be able to write "severe peanut allergy,
+carries an EpiPen" without hunting for a checkbox. It is wrong where somebody
+has to cook to it. So the text is read into the requirements a kitchen works
+in, two in one line are both read — "halal, no seafood" is the normal case,
+and reading only the first half is worse than reading neither because the
+person looks handled — and a requirement another already covers is not counted
+twice, since 40 halal plus 40 no-pork for the same 40 people gets 80 special
+meals made. "None", "N/A" and "nil" are answers rather than requirements and
+stay off the list, because a real allergy gets lost among forty people who are
+fine.
+
+And anything the portal cannot place is listed by name with the words as the
+team wrote them, never folded into "other: 4". A caterer can work with
+"Somchai Pattanakit — severe peanut allergy". Nobody can work with "4 other".
+The verbatim text sits beside every requirement on the page and on the printed
+sheet, so the count is a guide and the sentence is the instruction.
+
+The sheet was nearly unusable on the first pass, and the fix is worth
+recording because it was a presentation bug rather than an arithmetic one: the
+special meals were rendered as a paragraph per day — "Breakfast: 4 halal ·
+Breakfast: 1 gluten free · Breakfast: 1 no beef · Lunch: 4 halal · …" — which
+is every figure a caterer needs and none of them findable. It is one row per
+service now, with a column per requirement, which is a column somebody can run
+a finger down.
 
 Get everybody into the country — 1,034 checks
 ---------------------------------------------

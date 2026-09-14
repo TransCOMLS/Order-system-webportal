@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **36,654**. The dependency list
+The file started at **1,230 lines** and is now **37,229**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,54 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Feed everybody — 1,054 checks
+The accommodation rate has always said *"inclusive of 3 Meals package/day"*,
+and `dietary` has been collected on every participant since the very first
+version — and nothing has ever counted either of them. The hotel wants a number
+per meal per day four days before anybody lands, and that number is not heads ×
+days.
+
+Teams arrive across a day and a half and leave across another. A squad landing
+at 22:40 does not eat dinner that night; one leaving for a 06:00 flight does not
+eat breakfast. So every service has an opening and a closing time and somebody
+is only at the table if they are settled before it closes and have not left for
+the airport before it opens — using the same allowances the transport plan
+already works to, the airport run in and the three-times-that a departure needs.
+Counting the two ends in is how a meet pays for four hundred uneaten covers.
+Counting them out by guesswork is how twenty people find nothing laid out.
+
+Everybody is fed for their own stay, from their flights where the portal has
+them and the meet's dates where it does not. A flight eight months outside the
+meet, though, is not a stay: believing one would have the kitchen ordering two
+hundred and sixty days of breakfast. Anything outside the meet's dates plus a
+week either side, or a departure before its own arrival, falls back to the
+meet's own dates and that person is named on the sheet with what is on file —
+the answer to a date nobody can believe is to go and ask, not to guess quietly.
+
+The other half is what the kitchen cooks. Free text is right where it is
+collected: a team manager should be able to write "severe peanut allergy,
+carries an EpiPen" without hunting for a checkbox. It is wrong where somebody
+has to cook to it. So the text is read into the requirements a kitchen works in,
+two in one line are both read — "halal, no seafood" is the normal case, and
+reading only the first half is worse than reading neither because the person
+looks handled — and a requirement another already covers is not counted twice,
+since 40 halal plus 40 no-pork for the same 40 people gets 80 special meals
+made. "None", "N/A" and "nil" are answers rather than requirements and stay off
+the list, because a real allergy gets lost among forty people who are fine.
+
+And anything the portal cannot place is listed by name with the words as the
+team wrote them, never folded into "other: 4". A caterer can work with "Somchai
+Pattanakit — severe peanut allergy". Nobody can work with "4 other". The
+verbatim text sits beside every requirement on the page and on the printed
+sheet, so the count is a guide and the sentence is the instruction.
+
+The sheet was nearly unusable on the first pass, and the fix is worth recording
+because it was a presentation bug rather than an arithmetic one: the special
+meals were rendered as a paragraph per day — "Breakfast: 4 halal · Breakfast: 1
+gluten free · Breakfast: 1 no beef · Lunch: 4 halal · …" — which is every
+figure a caterer needs and none of them findable. It is one row per service now,
+with a column per requirement, which is a column somebody can run a finger down.
 
 ### Get everybody into the country — 1,034 checks
 The 12th Asian Age Group regulation names a document the portal did not have:

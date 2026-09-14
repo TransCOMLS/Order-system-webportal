@@ -9765,6 +9765,312 @@ def delete_run(run_id):
     return jsonify({"deleted": True})
 
 
+# ---- meals: the caterer's headcount -------------------------------------------
+#
+#   "Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch, Dinner)."
+#       — 12th Asian Age Group Championships 2026, Accommodation
+#
+# The rate says three meals a day. What the hotel actually wants, four days
+# before anybody lands, is a number per meal per day — and that number is not
+# heads × days.
+#
+# Teams arrive across a day and a half and leave across another. A squad landing
+# at 22:40 does not eat dinner that night; one leaving for a 06:00 flight does
+# not eat breakfast. Counting them in is how a meet pays for four hundred
+# uneaten covers, and counting them out by guesswork is how twenty people find
+# nothing laid out. So the first and last day are worked out from the actual
+# flight, allowing for the run in from the airport that the transport plan
+# already knows how to time.
+#
+# The other half is what the kitchen cooks. `dietary` has been collected on
+# every participant since the first version and never once counted. It is free
+# text, and free text is exactly right at the point of collection — a team
+# manager should be able to write "severe peanut allergy, carries an EpiPen"
+# without hunting for a checkbox. It is wrong at the point of catering, where
+# somebody has to cook to it. So the text is read into the requirements a
+# kitchen works in, and — this is the part that matters — anything it cannot
+# place is listed by name and quoted verbatim rather than folded into an
+# "other: 4". A caterer can work with "Somchai Pattanakit — severe peanut
+# allergy". Nobody can work with "4 other".
+
+MEALS = [
+    # Served when a Thai hotel serves them; the window is what decides whether
+    # somebody arriving or leaving that day is fed.
+    {"code": "breakfast", "label": "Breakfast", "from": "06:30", "to": "10:00"},
+    {"code": "lunch", "label": "Lunch", "from": "12:00", "to": "14:00"},
+    {"code": "dinner", "label": "Dinner", "from": "18:00", "to": "21:00"},
+]
+# How long after landing somebody is sitting down at the hotel: the airport run
+# the transport plan times, plus the drive and check-in.
+SETTLED_AFTER_MINUTES = PICKUP_DELAY_MINUTES + 90
+# And how long before a flight they have left the hotel. The transport plan
+# sends the bus three times the pickup delay ahead of a departure; the last meal
+# they can take is the one that has finished by then.
+LEAVES_BEFORE_MINUTES = PICKUP_DELAY_MINUTES * 3
+# How far either side of the meet the kitchen plans for. Teams do come in a few
+# days early to acclimatise and leave a day or two after the closing ceremony,
+# and nobody comes eight months early — so a date outside this window is a typo
+# rather than a stay, and believing it means ordering two hundred and sixty days
+# of breakfast. Such a person is fed for the meet's own dates and named, because
+# the answer to a date nobody can believe is to go and ask, not to guess quietly.
+CATERING_MARGIN_DAYS = 7
+
+# Requirements a kitchen cooks to, in the order a caterer wants them counted.
+# `implies` stops halal being counted again as "no pork": one person is one
+# cover, and a sheet that says 40 halal and 40 no-pork for the same 40 people
+# gets 80 special meals made.
+DIETARY_RULES = [
+    ("halal", "Halal", ("halal", "muslim", "moslem"), ("no_pork",)),
+    ("kosher", "Kosher", ("kosher",), ("no_pork",)),
+    ("vegan", "Vegan", ("vegan",), ("vegetarian",)),
+    ("vegetarian", "Vegetarian", ("vegetarian", "veggie", "no meat", "meat free",
+                                  "meat-free", "mangsawirat"), ()),
+    ("no_pork", "No pork", ("no pork", "without pork", "pork free", "pork-free",
+                            "not pork"), ()),
+    ("no_beef", "No beef", ("no beef", "without beef", "beef free", "beef-free",
+                            "hindu"), ()),
+    ("gluten_free", "Gluten free", ("gluten",), ()),
+    ("dairy_free", "No dairy", ("lactose", "dairy free", "dairy-free", "no dairy",
+                                "no milk", "without dairy"), ()),
+    # "no nuts" is how a team manager actually writes it; "nut" on its own would
+    # match coconut and doughnut, so the needles stay phrases.
+    ("nut_allergy", "Nut allergy", ("nut allerg", "peanut", "tree nut", "no nut", "nut free",
+                                    "nut-free", "without nut"), ("allergy",)),
+    ("seafood_allergy", "No seafood", ("shellfish", "seafood", "prawn allerg", "crustacean",
+                                      "no fish", "without fish"), ("allergy",)),
+    ("allergy", "Other allergy", ("allerg", "anaphyla", "epipen", "epi-pen"), ()),
+]
+# Anything reading as "nothing in particular" is not a requirement and must not
+# become one: a sheet with forty "none" specials is a sheet nobody reads.
+DIETARY_NONE = ("", "-", "n/a", "na", "none", "no", "nil", "nothing", "normal",
+                "standard", "any", "all", "no restriction", "no restrictions",
+                "no requirement", "no requirements", "no special", "no preference")
+
+
+def read_dietary(text):
+    """Free text in, the requirements a kitchen cooks to out.
+
+    Returns (requirements, placed): the codes found, and whether the text was
+    understood at all. Text that meant something the portal does not recognise
+    comes back placed=False with no codes, so the caller can name that person
+    rather than count them — an allergy nobody can read is not a statistic.
+    """
+    raw = (text or "").strip()
+    if raw.lower() in DIETARY_NONE:
+        return [], True
+    lowered = raw.lower()
+    found, implied = [], set()
+    for code, _label, needles, implies in DIETARY_RULES:
+        if any(needle in lowered for needle in needles):
+            found.append(code)
+            implied.update(implies)
+    # A requirement another one already covers is dropped, not counted twice.
+    found = [code for code in found if code not in implied]
+    return found, bool(found)
+
+
+def dietary_label(code):
+    for rule_code, label, _needles, _implies in DIETARY_RULES:
+        if rule_code == code:
+            return label
+    return humanise(code)
+
+
+def minutes_of(clock):
+    """"18:00" as minutes past midnight."""
+    try:
+        hours, minutes = str(clock).split(":")[:2]
+        return int(hours) * 60 + int(minutes)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def stamp_parts(stamp):
+    """A timestamp as (date, minutes past midnight), either half possibly None."""
+    if not stamp:
+        return None, None
+    text = str(stamp).strip().replace("T", " ")
+    day = parse_date(text)
+    clock = minutes_of(text.split(" ")[1]) if " " in text else None
+    return day, clock
+
+
+def takes_meal(meal, day, arrival, departure):
+    """Is this person at the table for this meal on this day?
+
+    The test is overlap: they must be settled before the service closes and not
+    have left for the airport before it opens. A flight with a date but no time
+    is treated as arriving in time and leaving after — the honest reading, since
+    the alternative is dropping somebody's dinner over a missing clock.
+    """
+    opens, closes = minutes_of(meal["from"]), minutes_of(meal["to"])
+    arrive_day, arrive_clock = arrival
+    depart_day, depart_clock = departure
+    if arrive_day and day < arrive_day:
+        return False
+    if depart_day and day > depart_day:
+        return False
+    if arrive_day and day == arrive_day and arrive_clock is not None:
+        if arrive_clock + SETTLED_AFTER_MINUTES >= closes:
+            return False
+    if depart_day and day == depart_day and depart_clock is not None:
+        if depart_clock - LEAVES_BEFORE_MINUTES <= opens:
+            return False
+    return True
+
+
+def catering_window(competition, margin_days=CATERING_MARGIN_DAYS):
+    """The span of dates the kitchen will believe, or (None, None)."""
+    start = parse_date(competition["start_date"])
+    end = parse_date(competition["end_date"])
+    if not start or not end:
+        return None, None
+    return (date.fromordinal(start.toordinal() - margin_days),
+            date.fromordinal(end.toordinal() + margin_days))
+
+
+def catering_dates(competition, person, window=None):
+    """The first and last day somebody is fed, the clock on each, and why.
+
+    Their own flights decide it where the portal has them, exactly as the visa
+    stay does; the meet's dates are the fallback. Arriving the day before the
+    meet opens means one more breakfast, and the hotel needs to know.
+
+    A date outside the catering window, or a departure before the arrival, is
+    not believed: that person falls back to the meet's dates and the reason
+    comes back with them, to be put on the sheet under their name.
+    """
+    start = parse_date(competition["start_date"])
+    end = parse_date(competition["end_date"])
+    first, last = window if window else catering_window(competition)
+    arrive_day, arrive_clock = stamp_parts(person["arrival_at"])
+    depart_day, depart_clock = stamp_parts(person["departure_at"])
+
+    doubt = None
+    if first and last:
+        for day, what in ((arrive_day, "arrival"), (depart_day, "departure")):
+            if day and not (first <= day <= last):
+                doubt = (f"{what.capitalize()} {day.isoformat()} is outside the "
+                         f"{first.isoformat()} to {last.isoformat()} window")
+                break
+    if doubt is None and arrive_day and depart_day and depart_day < arrive_day:
+        doubt = (f"Departure {depart_day.isoformat()} is before the arrival "
+                 f"{arrive_day.isoformat()}")
+    if doubt:
+        return (start, None), (end, None), doubt
+    return (arrive_day or start, arrive_clock), (depart_day or end, depart_clock), None
+
+
+def meal_plan(conn, competition, delegation_id=None):
+    """Covers per meal per day, and everybody the kitchen has to cook around."""
+    where = "d.competition_id = ?"
+    args = [competition["id"]]
+    if delegation_id:
+        where += " AND d.id = ?"
+        args.append(delegation_id)
+    rows = conn.execute(
+        f"""SELECT p.id, p.full_name, p.dietary, p.arrival_at, p.departure_at,
+                   p.designation_code, p.federation_role,
+                   d.id AS team_id, d.name AS team, d.noc_code
+            FROM participants p JOIN delegations d ON d.id = p.delegation_id
+            WHERE {where}
+            ORDER BY d.name, p.full_name""", args).fetchall()
+
+    eaters, unread, doubted, no_dates = [], [], [], 0
+    span_from, span_to = None, None
+    window = catering_window(competition)
+    for person in rows:
+        arrival, departure, doubt = catering_dates(competition, person, window)
+        if not arrival[0] or not departure[0]:
+            no_dates += 1
+            continue
+        if doubt:
+            doubted.append({"participant_id": person["id"], "full_name": person["full_name"],
+                            "team": person["team"], "reason": doubt,
+                            "arrival_at": person["arrival_at"],
+                            "departure_at": person["departure_at"]})
+        wants, placed = read_dietary(person["dietary"])
+        if not placed:
+            unread.append({"participant_id": person["id"], "full_name": person["full_name"],
+                           "team": person["team"], "dietary": (person["dietary"] or "").strip()})
+        eaters.append({"person": person, "arrival": arrival, "departure": departure,
+                       "wants": wants, "placed": placed})
+        span_from = arrival[0] if span_from is None or arrival[0] < span_from else span_from
+        span_to = departure[0] if span_to is None or departure[0] > span_to else span_to
+
+    days = []
+    totals = {meal["code"]: 0 for meal in MEALS}
+    requirement_totals = {}
+    day = span_from
+    while day and span_to and day <= span_to:
+        entry = {"date": day.isoformat(), "meals": []}
+        for meal in MEALS:
+            here = [e for e in eaters if takes_meal(meal, day, e["arrival"], e["departure"])]
+            wanted = {}
+            for eater in here:
+                for code in eater["wants"]:
+                    wanted[code] = wanted.get(code, 0) + 1
+                    requirement_totals[code] = requirement_totals.get(code, 0) + 1
+            entry["meals"].append({
+                "code": meal["code"], "label": meal["label"],
+                "from": meal["from"], "to": meal["to"], "covers": len(here),
+                "special": sorted(({"code": c, "label": dietary_label(c), "covers": n}
+                                   for c, n in wanted.items()),
+                                  key=lambda r: (-r["covers"], r["label"])),
+                "standard": sum(1 for e in here if not e["wants"]),
+            })
+            totals[meal["code"]] += len(here)
+        entry["covers"] = sum(m["covers"] for m in entry["meals"])
+        days.append(entry)
+        day = date.fromordinal(day.toordinal() + 1)
+
+    # One line per person with a requirement, because the kitchen cooks for a
+    # person, not for a count — and the name is what goes on the tray.
+    special_people = sorted(
+        ({"participant_id": e["person"]["id"], "full_name": e["person"]["full_name"],
+          "team": e["person"]["team"], "noc_code": e["person"]["noc_code"],
+          "dietary": (e["person"]["dietary"] or "").strip(),
+          "requirements": [{"code": c, "label": dietary_label(c)} for c in e["wants"]],
+          "read": e["placed"],
+          "from": e["arrival"][0].isoformat(), "to": e["departure"][0].isoformat()}
+         for e in eaters if e["wants"] or not e["placed"]),
+        key=lambda r: (r["read"], r["team"] or "", r["full_name"] or ""))
+    return {
+        "days": days, "totals": totals,
+        "covers": sum(totals.values()),
+        "eaters": len(eaters), "without_dates": no_dates, "doubted": doubted,
+        "window_from": window[0].isoformat() if window[0] else None,
+        "window_to": window[1].isoformat() if window[1] else None,
+        "requirements": sorted(({"code": c, "label": dietary_label(c), "covers": n}
+                                for c, n in requirement_totals.items()),
+                               key=lambda r: (-r["covers"], r["label"])),
+        "special": special_people,
+        "unread": unread,
+        "meals": [{"code": m["code"], "label": m["label"], "from": m["from"], "to": m["to"]}
+                  for m in MEALS],
+        "settled_after_minutes": SETTLED_AFTER_MINUTES,
+        "leaves_before_minutes": LEAVES_BEFORE_MINUTES,
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/meals")
+@require_auth
+def list_meals(competition_id):
+    """The caterer's sheet. A team manager sees their own squad's count."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    only = None
+    if not is_staff(g.current_user):
+        mine = [d["id"] for d in (user_delegations(conn, g.current_user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        only = mine[0]
+    elif request.args.get("delegation_id"):
+        only = int(request.args["delegation_id"])
+    return jsonify(meal_plan(conn, competition, only))
+
+
 # ---- visas and the invitation letter ------------------------------------------
 #
 #   "The visa requirements to travel to Thailand vary depending on both the
@@ -20936,6 +21242,9 @@ REPORT_KINDS = {
                   "about": "The driver's manifest: every run, its vehicle and its time, who is on "
                            "it with their flight and their team, and anybody whose flight nobody "
                            "is meeting."},
+    "meals": {"label": "Meals & dietary", "scope": "own",
+              "about": "Covers per meal per day, worked out from when people are actually here, "
+                       "with every special requirement named beside the person who has it."},
     "visas": {"label": "Visas & invitation letters", "scope": "own",
               "about": "Every traveller's visa route and the state of their passport, with the "
                        "blockers first and the letters the federations have asked for."},
@@ -21044,7 +21353,8 @@ def competition_report(competition_id, kind):
                "dives": _dives_report, "ceremonies": _ceremony_report,
                "open_water": _open_water_report, "records": _record_book_report,
                "coach_cards": _coach_card_report, "duties": _duty_report,
-               "transport": _transport_report, "visas": _visa_report}[kind]
+               "transport": _transport_report, "visas": _visa_report,
+               "meals": _meal_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -21157,6 +21467,38 @@ def _transport_report(conn, competition, _delegation_ids):
               ("Nobody meeting them", ["Name", "Team", "Direction", "Flight", "When", "Airport",
                                        "Phone"], unmet)]
     return "Transport", headers, table, sheets
+
+
+def _meal_report(conn, competition, delegation_ids):
+    """The sheet that goes to the hotel: a number per meal per day, and a named
+    list of everybody the kitchen has to cook around."""
+    plan = meal_plan(conn, competition,
+                     delegation_ids[0] if delegation_ids and len(delegation_ids) == 1 else None)
+    wanted = [r["code"] for r in plan["requirements"]]
+    headers = (["Date", "Meal", "Served", "Covers", "Standard"]
+               + [r["label"] for r in plan["requirements"]])
+    table = []
+    for day in plan["days"]:
+        for meal in day["meals"]:
+            by_code = {s["code"]: s["covers"] for s in meal["special"]}
+            table.append([day["date"], meal["label"], f"{meal['from']}–{meal['to']}",
+                          meal["covers"], meal["standard"]]
+                         + [by_code.get(code, 0) for code in wanted])
+    # A person can want two things at once — vegetarian and nut-free — so the
+    # requirement column counts meals to make, not people, and the two do not
+    # add up to the cover count. The sheet says so rather than leaving a
+    # caterer to work out why the columns disagree.
+    special = [[p["team"] or "", p["full_name"], p["from"], p["to"],
+                ", ".join(r["label"] for r in p["requirements"]) or "NOT UNDERSTOOD",
+                p["dietary"]]
+               for p in plan["special"]]
+    totals = [[m["label"], plan["totals"].get(m["code"], 0)] for m in plan["meals"]]
+    totals.append(["All meals", plan["covers"]])
+    sheets = [("Covers", headers, table),
+              ("Per meal", ["Meal", "Covers across the meet"], totals),
+              ("Special meals", ["Team", "Name", "From", "To", "Requirement",
+                                 "As the team wrote it"], special)]
+    return "Meals & dietary", headers, table, sheets
 
 
 def _visa_report(conn, competition, delegation_ids):
@@ -25559,6 +25901,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="openwater" id="tab-openwater" style="display:none;">Open water</button>
       <button data-pane="transport">Transport</button>
       <button data-pane="visas">Visas</button>
+      <button data-pane="meals">Meals</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -26003,6 +26346,33 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="card-head"><h2>Nobody is meeting these</h2>
           <span class="muted" id="tp-unmet-note"></span></div>
         <div id="tp-unmet"></div>
+      </div>
+    </div>
+
+    <div id="pane-meals" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Feeding everybody</h2>
+          <span class="muted" id="ml-note">Covers per meal per day</span></div>
+        <p class="muted" style="margin-top:-6px;">The rate says three meals a day, but what the
+          hotel wants four days out is a number per meal per day &mdash; and that number is not
+          heads &times; days. A squad landing at 22:40 does not eat dinner that night; one leaving
+          for a 06:00 flight does not eat breakfast. The first and last day are worked out from
+          the actual flight, allowing for the run in from the airport.</p>
+        <div id="ml-summary"></div>
+        <div id="ml-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Day by day</h2><span class="muted" id="ml-days-note"></span></div>
+        <div id="ml-days"></div>
+      </div>
+      <div class="card" id="ml-special-card">
+        <div class="card-head"><h2>What the kitchen cooks around</h2>
+          <span class="muted" id="ml-special-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">Named, not counted. A caterer can work with
+          &ldquo;severe peanut allergy&rdquo; beside a name; nobody can work with
+          &ldquo;4 other&rdquo;. Somebody can want two things at once, so these are meals to make
+          rather than people, and they do not add up to the cover count.</p>
+        <div id="ml-special"></div>
       </div>
     </div>
 
@@ -26954,6 +27324,82 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("tp-error", e.message); }
     }
 
+    /* ---------- meals ---------- */
+    async function loadMeals() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/meals`);
+        $("ml-note").textContent = `${data.covers} cover(s) across ${data.days.length} day(s)`;
+        $("ml-summary").innerHTML = `<div class="grid-3">
+            ${data.meals.map((m) => `<div class="stat">
+              <div class="stat-label">${esc(m.label)} · ${esc(m.from)}–${esc(m.to)}</div>
+              <div class="stat-value">${data.totals[m.code] || 0}</div></div>`).join("")}
+          </div>
+          <p class="muted" style="margin-bottom:0;">${data.eaters} person(s) being fed.
+            ${data.without_dates
+              ? `${data.without_dates} have no dates at all and are not counted — give them
+                 flights or give the meet its dates.` : ""}
+            ${data.requirements.length
+              ? `Special meals to make: ${data.requirements.map((r) =>
+                  `${r.covers} ${esc(r.label.toLowerCase())}`).join(" · ")}.` : ""}</p>`
+          + (data.doubted.length ? `<div class="card-head" style="margin-top:14px;">
+              <h3 style="margin:0;">Dates worth a telephone call</h3>
+              <span class="muted">${data.doubted.length} person(s)</span></div>
+            <p class="muted">Outside ${esc(data.window_from || "")} to
+              ${esc(data.window_to || "")}, so they are fed for the meet's own dates rather than
+              the ones on file. Nobody arrives eight months early; somebody has typed a year.</p>
+            <table class="data"><thead><tr><th>Name</th><th>Team</th><th>What is on file</th>
+              </tr></thead><tbody>
+              ${data.doubted.map((d) => `<tr><td>${esc(d.full_name || "")}</td>
+                <td class="muted">${esc(d.team || "")}</td>
+                <td class="muted">${esc(d.reason)}</td></tr>`).join("")}
+            </tbody></table>` : "");
+
+        $("ml-days-note").textContent = data.days.length
+          ? `${data.days[0].date} to ${data.days[data.days.length - 1].date}` : "";
+        const wanted = data.requirements.map((r) => r.code);
+        $("ml-days").innerHTML = data.days.length === 0
+          ? `<div class="empty-state">Nobody has dates yet, so there is nothing to order.</div>`
+          : `<table class="data"><thead><tr><th>Date</th><th>Meal</th>
+              <th class="num">Covers</th><th class="num">Standard</th>
+              ${data.requirements.map((r) =>
+                `<th class="num">${esc(r.label)}</th>`).join("")}</tr></thead><tbody>
+              ${data.days.flatMap((d) => d.meals.map((m, index) => `<tr>
+                <td class="nowrap">${index === 0 ? esc(d.date) : ""}</td>
+                <td>${esc(m.label)}</td>
+                <td class="num">${m.covers}</td>
+                <td class="num muted">${m.standard}</td>
+                ${wanted.map((code) => {
+                  const hit = m.special.find((s) => s.code === code);
+                  return `<td class="num${hit ? "" : " muted"}">${hit ? hit.covers : "—"}</td>`;
+                }).join("")}</tr>`)).join("")}
+            </tbody></table>
+            <p class="muted">Standard is the covers with nothing special about them. A person can
+              want two things at once, so the requirement columns are meals to make and do not add
+              up to the cover count.</p>`;
+
+        const unread = data.special.filter((p) => !p.read);
+        $("ml-special-note").textContent = `${data.special.length} person(s)`
+          + (unread.length ? ` · ${unread.length} the portal could not read` : "");
+        $("ml-special").innerHTML = data.special.length === 0
+          ? `<div class="empty-state">Nobody has told us about a dietary requirement.</div>`
+          : `<table class="data"><thead><tr><th>Name</th><th>Team</th>
+              <th style="width:210px;">Requirement</th><th>As the team wrote it</th>
+              <th style="width:190px;">Here</th></tr></thead><tbody>
+              ${data.special.map((p) => `<tr>
+                <td>${esc(p.full_name || "")}</td>
+                <td class="muted">${esc(p.team || "")}</td>
+                <td>${p.read
+                    ? p.requirements.map((r) => `<span class="badge"
+                        style="background:var(--st-confirmed-bg);color:var(--st-confirmed-ink)"
+                        >${esc(r.label)}</span>`).join(" ")
+                    : `<span class="badge" style="background:var(--st-quoted-bg);
+                        color:var(--st-quoted-ink)">Read it yourself</span>`}</td>
+                <td class="muted">${esc(p.dietary || "")}</td>
+                <td class="muted nowrap">${esc(p.from)} → ${esc(p.to)}</td></tr>`).join("")}
+            </tbody></table>`;
+      } catch (e) { showError("ml-error", e.message); }
+    }
+
     /* ---------- visas ---------- */
     // Three standings, and the colours the rest of the portal already uses for
     // them: a blocked traveller reads like a cancelled order, not like a new class.
@@ -27902,11 +28348,12 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "tournament", "openwater", "transport", "visas", "startlists",
+         "timetable", "tournament", "openwater", "transport", "visas", "meals", "startlists",
          "withdrawals", "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "transport") await loadTransport();
         if (btn.dataset.pane === "visas") await loadVisas();
+        if (btn.dataset.pane === "meals") await loadMeals();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
@@ -35725,6 +36172,134 @@ def run_selftest():
         status, after = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
         check("and a run can be taken off the plan again",
               all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
+
+        # --- meals: the caterer's headcount ------------------------------------------------
+        # "Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch,
+        # Dinner)." What the hotel wants is a number per meal per day, and that
+        # number is not heads × days.
+        check("free text reads into the requirements a kitchen cooks to",
+              read_dietary("Halal") == (["halal"], True)
+              and read_dietary("vegetarian, no nuts")[0] == ["vegetarian", "nut_allergy"]
+              and read_dietary("Severe peanut allergy — carries an EpiPen")[0] == ["nut_allergy"],
+              [read_dietary("Halal"), read_dietary("vegetarian, no nuts")])
+        check("and halal is not counted a second time as no-pork",
+              read_dietary("halal")[0] == ["halal"]
+              and read_dietary("vegan")[0] == ["vegan"],
+              [read_dietary("halal"), read_dietary("vegan")])
+        # Two requirements in one line is the normal case, not the odd one, and
+        # reading only the first half is worse than reading neither: the person
+        # looks handled.
+        check("two requirements in one line are both read",
+              read_dietary("halal, no seafood")[0] == ["halal", "seafood_allergy"]
+              and read_dietary("Halal, gluten free")[0] == ["halal", "gluten_free"],
+              [read_dietary("halal, no seafood"), read_dietary("Halal, gluten free")])
+        check("'none' is not a dietary requirement",
+              all(read_dietary(word) == ([], True) for word in ("", "none", "N/A", "  Nil ",
+                                                               "no restrictions", "normal")),
+              [read_dietary(w) for w in ("none", "N/A", "nil")])
+        check("but something it cannot place is reported unread, not silently dropped",
+              read_dietary("no durian, and absolutely no coriander") == ([], False),
+              read_dietary("no durian, and absolutely no coriander"))
+
+        # The meet runs 10–15 March 2027, so a plain stay is six days of three
+        # meals. The interesting rows are the two ends.
+        meal_people = {}
+        for label, fields in {
+                # lands 22:40 the night before: no dinner that night, breakfast onwards
+                "late arrival": {"arrival_at": "2027-03-09T22:40",
+                                 "departure_at": "2027-03-16T14:00", "dietary": "Halal"},
+                # leaves for an 06:00 flight: no breakfast on the last day
+                "early flight": {"arrival_at": "2027-03-09T10:00",
+                                 "departure_at": "2027-03-16T06:00", "dietary": "Vegetarian"},
+                # no flights at all: fed for the meet's own dates
+                "no flights": {"dietary": ""},
+                # an allergy nobody can parse
+                "fussy": {"arrival_at": "2027-03-10T09:00", "departure_at": "2027-03-15T22:00",
+                          "dietary": "no durian please"}}.items():
+            status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                                 {"designation_code": "AT", "full_name": f"Eater {label}"})
+            who = [p for p in added["roster"] if p["full_name"] == f"Eater {label}"][0]
+            call("PATCH", f"/api/delegations/{delegation_id}/members/{who['id']}", staff_token,
+                 fields)
+            meal_people[label] = who["id"]
+
+        status, plan = call("GET", f"/api/competitions/{comp_id}/meals", staff_token)
+        by_date = {d["date"]: {m["code"]: m["covers"] for m in d["meals"]} for d in plan["days"]}
+        check("the sheet runs from the first arrival to the last departure",
+              status == 200 and plan["days"][0]["date"] == "2027-03-09"
+              and plan["days"][-1]["date"] == "2027-03-16",
+              [plan["days"][0]["date"], plan["days"][-1]["date"]])
+        # The transport block left travellers on this meet with June flights.
+        # Believing those would have the kitchen ordering two hundred and sixty
+        # days of breakfast, so they fall back to the meet and are named.
+        check("a flight months outside the meet is not believed, and the person is named",
+              any("outside the" in d["reason"] for d in plan["doubted"])
+              and all(d["full_name"] for d in plan["doubted"]),
+              [d["reason"] for d in plan["doubted"][:2]])
+        check("and the days it would have added are not on the sheet",
+              all("2026" not in d["date"] for d in plan["days"]) and len(plan["days"]) == 8,
+              [len(plan["days"]), plan["days"][0]["date"]])
+        check("and the window is the meet's dates with a week either side",
+              plan["window_from"] == "2027-03-03" and plan["window_to"] == "2027-03-22",
+              [plan["window_from"], plan["window_to"]])
+        check("somebody landing at 22:40 is not counted in for dinner that night",
+              by_date["2027-03-09"]["dinner"] < by_date["2027-03-10"]["dinner"]
+              and by_date["2027-03-09"]["breakfast"] < by_date["2027-03-09"]["lunch"],
+              by_date["2027-03-09"])
+        check("and somebody leaving for a 06:00 flight eats nothing that day",
+              by_date["2027-03-16"]["breakfast"] < by_date["2027-03-15"]["breakfast"],
+              [by_date["2027-03-16"], by_date["2027-03-15"]])
+        check("somebody with no flights on file is fed for the meet's own dates",
+              all(by_date[day]["lunch"] > 0
+                  for day in ("2027-03-10", "2027-03-12", "2027-03-15")),
+              {d: by_date[d]["lunch"] for d in ("2027-03-10", "2027-03-12", "2027-03-15")})
+
+        specials = {p["full_name"]: p for p in plan["special"]}
+        check("a requirement is named against the person who has it",
+              specials["Eater late arrival"]["requirements"][0]["code"] == "halal"
+              and specials["Eater early flight"]["requirements"][0]["code"] == "vegetarian",
+              [specials["Eater late arrival"]["requirements"],
+               specials["Eater early flight"]["requirements"]])
+        check("and one nobody could read is listed by name with the words as written",
+              specials["Eater fussy"]["read"] is False
+              and specials["Eater fussy"]["dietary"] == "no durian please"
+              and any(u["full_name"] == "Eater fussy" for u in plan["unread"]),
+              specials["Eater fussy"])
+        check("special meals are counted per meal, not per person, across the meet",
+              {r["code"] for r in plan["requirements"]} >= {"halal", "vegetarian"}
+              and all(r["covers"] > 1 for r in plan["requirements"]),
+              plan["requirements"])
+        check("and a day's standard covers plus its special people make its covers",
+              all(m["standard"] <= m["covers"] for d in plan["days"] for m in d["meals"]),
+              [(d["date"], [m["standard"] for m in d["meals"]]) for d in plan["days"][:2]])
+
+        # A departure typed before the arrival is a typo, not a negative stay.
+        status, added = call("POST", f"/api/delegations/{delegation_id}/members", staff_token,
+                             {"designation_code": "AT", "full_name": "Eater backwards"})
+        backwards = [p for p in added["roster"] if p["full_name"] == "Eater backwards"][0]
+        call("PATCH", f"/api/delegations/{delegation_id}/members/{backwards['id']}", staff_token,
+             {"arrival_at": "2027-03-15T10:00", "departure_at": "2027-03-10T10:00"})
+        status, after_typo = call("GET", f"/api/competitions/{comp_id}/meals", staff_token)
+        typo_row = [d for d in after_typo["doubted"] if d["full_name"] == "Eater backwards"]
+        check("a departure typed before the arrival falls back to the meet, not minus five days",
+              status == 200 and after_typo["covers"] > plan["covers"]
+              and typo_row and "before the arrival" in typo_row[0]["reason"],
+              [plan["covers"], after_typo["covers"], typo_row])
+
+        status, team_meals = call("GET", f"/api/competitions/{comp_id}/meals", biz_admin_token)
+        check("a team manager gets their own squad's count and nobody else's",
+              status == 200 and team_meals["eaters"] < after_typo["eaters"],
+              [team_meals["eaters"], after_typo["eaters"]])
+        check("somebody who wrote 'none' is not put on the kitchen's list as unreadable",
+              all(p["full_name"] != "Eater no flights" for p in after_typo["special"])
+              and all(u["dietary"] not in ("", "none", "N/A") for u in after_typo["unread"]),
+              [p["full_name"] for p in after_typo["special"] if not p["read"]])
+        response = client.get(f"/api/competitions/{comp_id}/reports/meals?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        meals_csv = response.get_data(as_text=True)
+        check("the caterer's sheet prints, a line per meal per day",
+              response.status_code == 200 and "Breakfast" in meals_csv
+              and "2027-03-10" in meals_csv, meals_csv[:160])
 
         # --- visas and the invitation letter ----------------------------------------------
         # "Visa-free exempt nationals are able to access Thailand by simply

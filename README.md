@@ -380,6 +380,65 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+### Meals and dietary requirements
+
+> *"Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch,
+> Dinner)."* — 12th Asian Age Group Championships 2026, Accommodation
+
+The rate says three meals a day. What the hotel actually wants, four days
+before anybody lands, is a number per meal per day — and that number is not
+heads × days.
+
+- **The first and last day are counted honestly.** A squad landing at 22:40
+  does not eat dinner that night; one leaving for a 06:00 flight does not eat
+  breakfast. Each service has an opening and closing time, and somebody is at
+  the table only if they are settled before it closes and have not left for the
+  airport before it opens. The settling allowance is the airport run the
+  transport plan already knows how to time, plus the drive and check-in;
+  the leaving allowance is the same figure the transport plan works back from
+  for a departure. Counting the two ends in is how a meet pays for four hundred
+  uneaten covers; counting them out by guesswork is how twenty people find
+  nothing laid out.
+- **Everybody is fed for their own stay**, from their flights where the portal
+  has them and the meet's dates where it does not — a team arriving two days
+  early to acclimatise is two more days of breakfast.
+- **A date nobody can believe is not believed.** A flight eight months outside
+  the meet is a typo, and acting on it means ordering two hundred and sixty
+  days of breakfast. Anything outside the meet's dates plus a week either side,
+  or a departure before its own arrival, falls back to the meet's own dates —
+  and that person is **named on the sheet with what is on file**, because the
+  answer to a date nobody can believe is to go and ask.
+
+**What the kitchen cooks** comes out of the `dietary` field, which has been
+collected on every participant since the first version and never once counted.
+It is free text, and free text is right at the point of collection: a team
+manager should be able to write *"severe peanut allergy, carries an EpiPen"*
+without hunting for a checkbox. It is wrong at the point of catering, where
+somebody has to cook to it. So:
+
+- **The text is read into the requirements a kitchen works in** — halal, kosher,
+  vegetarian, vegan, no pork, no beef, gluten free, no dairy, nut allergy, no
+  seafood — and two requirements in one line are both read, because *"halal, no
+  seafood"* is the normal case and reading only the first half is worse than
+  reading neither: the person looks handled.
+- **A requirement another already covers is not counted twice.** Halal is not
+  also counted as no pork; a sheet saying 40 halal and 40 no-pork for the same
+  40 people gets 80 special meals made.
+- **"None" is an answer, not a requirement.** Forty people who wrote *none*,
+  *N/A* or *nil* stay off the kitchen's list, because a real allergy gets lost
+  among them.
+- **Anything it cannot place is listed by name and quoted verbatim**, never
+  folded into an "other: 4". A caterer can work with *"Somchai Pattanakit —
+  severe peanut allergy"*. Nobody can work with *"4 other"*. The words as the
+  team wrote them sit beside every requirement on both the page and the printed
+  sheet, so the count is a guide and the sentence is the instruction.
+
+The sheet is one row per service — date, meal, covers, standard, then a column
+per requirement — which is a column a caterer can run a finger down. Somebody
+can want two things at once, so the requirement columns are meals to make and
+do not add up to the cover count; the sheet says so rather than leaving a
+kitchen to work out why its columns disagree.
+
 ### Visas, and the invitation letter
 
 > *"If and when needed, the federations may request the Organizing Committee for
@@ -1243,7 +1302,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,034 checks: signup for both account types (and that signup
+database and runs 1,054 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1269,8 +1328,8 @@ minus one rule leaves, open water from the course to the classification, the
 record book and what a meet does to it, the public scoreboard and what it must
 not leak, the duty roster and the clashes it refuses to write down, the
 transport plan and the runs it groups flights into, the visa checks and the
-invitation letters that follow them, and the certificates. It makes no network
-calls.
+invitation letters that follow them, the caterer's headcount and the dietary
+text it reads, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
