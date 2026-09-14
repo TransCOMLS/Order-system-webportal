@@ -380,6 +380,64 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+### Qualifying times
+
+> *"11.3 Qualifying time for every foreign swimmer."*
+> — Thailand Age Group Swimming Championships 2026, Awards
+
+An entry time has been stored since entries were built and nothing ever checked
+it against anything. A championship publishes a table of standards, and a
+swimmer who has not been under one does not get a lane.
+
+- **The standards are published the way the regulation publishes them** — per
+  event, or by distance, stroke, gender and age group with a blank field
+  matching anything, so a table given as "200 m, all strokes, Group 1" is
+  entered once rather than six times. A standard named against one event beats
+  a general one.
+- **A standard says who it binds:** everyone, foreign swimmers only, or host
+  swimmers only. "Qualifying time for every foreign swimmer" is a real and
+  common shape — the host's own age-groupers swim on selection, visitors swim
+  on a time. A swimmer with no country on file is bound rather than waved
+  through, because the committee would rather be asked.
+- **A time counts for a window** — twenty-four months unless the meet or the
+  standard says otherwise — and one swum outside it is reported as too old
+  however fast it was, with the meet and the date it came from on the record.
+
+**The pool is the interesting part.** A short-course time is faster than the
+same swimmer's long-course time, and the two regulation documents on file are
+exactly that: one meet in a 50 m pool and one in a 25 m pool, each with its own
+table. A time from the wrong pool is **not converted here**. Every conversion
+factor in circulation is an average over a population, and applying one to a
+named swimmer to decide whether they may race is a guess wearing a decimal
+point.
+
+But the bias runs one way, which makes half of each mismatched comparison
+rigorous:
+
+| Time swum in | Standard set in | What can be concluded |
+|---|---|---|
+| the same pool | the same pool | decisive either way |
+| a 50 m pool | a 25 m pool | **under** is proof — their slower time is already inside it |
+| a 50 m pool | a 25 m pool | over proves nothing; their short-course time may well be under |
+| a 25 m pool | a 50 m pool | **over** is proof — even their flattered time missed |
+| a 25 m pool | a 50 m pool | under proves nothing; the pool flattered them |
+
+So a mismatch decides one way and says *"cannot be decided from this time"* the
+other, which sends a team manager to find the right time rather than sending a
+swimmer home on a factor somebody made up. A verdict that does hold across two
+pools says which pool settles it, because "outside it" reads like a plain
+comparison somebody will argue with.
+
+**And the committee can always waive it, on the record.** Every championship
+does — a universality place, a federation with no ranked meet to swim at, a
+time lost to a timing failure. The waiver carries a name and a reason, it is
+refused without one, and the entry then reads *waived* rather than *qualified*,
+because what matters is that it was a decision somebody signed rather than a
+check that quietly did not run.
+
+The registrar's sheet prints in all three formats, the unsettled entries first,
+with the published standards and a tally behind them.
+
 ### Meals and dietary requirements
 
 > *"Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch,
@@ -1309,7 +1367,7 @@ current one.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,056 checks: signup for both account types (and that signup
+database and runs 1,086 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
@@ -1336,7 +1394,8 @@ record book and what a meet does to it, the public scoreboard and what it must
 not leak, the duty roster and the clashes it refuses to write down, the
 transport plan and the runs it groups flights into, the visa checks and the
 invitation letters that follow them, the caterer's headcount and the dietary
-text it reads, and the certificates. It makes no network calls.
+text it reads, the qualifying standards and what a time in the wrong pool can
+and cannot prove, and the certificates. It makes no network calls.
 Run it after any change in here.
 
 One of those checks reads this file's own source rather than calling it, and
@@ -1371,7 +1430,7 @@ entries, 118 events, the whole meet seeded into 96 start lists and then raced:
 | Changing the podium rule, which redoes every medal in the meet | 16 ms |
 | 60 dive sheets (360 dives) read back | 7 ms |
 | Scoring one dive — strike, multiply, re-place the event | 5 ms |
-| Any of the seventeen reports, in any of the three formats | 3–54 ms |
+| Any of the eighteen reports, in any of the three formats | 3–54 ms |
 | 750 flights grouped into 43 vehicle runs | 28 ms |
 | The whole transport plan read back (43 runs, 750 flights) | 16 ms |
 | 750 passports checked against the visa routes | 22 ms |

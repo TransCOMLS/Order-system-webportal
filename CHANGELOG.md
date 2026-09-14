@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **37,278**. The dependency list
+The file started at **1,230 lines** and is now **38,104**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,54 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Check the qualifying times — 1,086 checks
+An entry time has been stored since entries were built, and nothing has ever
+checked it against anything. The Thailand Age Group regulation is blunt about
+it: *"11.3 Qualifying time for every foreign swimmer."* A championship publishes
+a table of standards, and a swimmer who has not been under one does not get a
+lane.
+
+Standards go in the way the regulation publishes them — per event, or by
+distance, stroke, gender and age group, a blank field matching anything, so a
+line given as "200 m, all strokes, Group 1" is entered once rather than six
+times. Each says who it binds: everyone, foreign swimmers only, or host
+swimmers only, because the host's own age-groupers usually swim on selection
+while visitors swim on a time. A swimmer with no country on file is bound
+rather than waved through. A time counts for twenty-four months unless
+something says otherwise, and one swum outside that window is reported as too
+old however fast it was.
+
+The pool is the part worth the trouble. A short-course time is faster than the
+same swimmer's long-course time, and the two regulation documents on file are
+precisely that pair: one meet in a 50 m pool, one in a 25 m pool, each with its
+own table. A time from the wrong pool is not converted here. Every conversion
+factor in circulation is an average over a population, and applying one to a
+named swimmer to decide whether they may race is a guess wearing a decimal
+point.
+
+The bias runs one way, though, which makes half of each mismatched comparison
+rigorous. A 50 m time already inside a 25 m standard is in beyond argument —
+that is their slower time and it is under. A 25 m time outside a 50 m standard
+has missed beyond argument — even flattered, it did not get there. The other
+two halves conclude nothing and say so, which sends a team manager off to find
+the right time instead of sending a swimmer home on somebody's factor. A
+verdict that does hold across two pools names the pool that settles it, because
+"outside it" on its own reads like a plain comparison somebody will argue with.
+
+The committee can waive any of it, on the record — a universality place, a
+federation with no ranked meet to swim at, a time lost to a timing failure.
+The waiver carries a name and a reason, is refused without one, and the entry
+then reads *waived* rather than *qualified*: the point is that it was a
+decision somebody signed rather than a check that quietly did not run.
+
+One bug, and a quiet one worth naming. The roll joins an entry to its event, so
+`a.*` claims the bare `id` and the event's is aliased away to `event_id`.
+Handing that row to the standard lookup as though it were the event compared a
+standard's event against an *entry* id — so every standard published against a
+particular event matched nothing, and the page said "no standard for this
+event" with complete confidence. A check now asserts that a standard bound to
+an event is found by the event, and that the two ids differ.
 
 ### Re-test the lot at championship scale — 1,056 checks
 Eight increments have gone in since the system was last measured against a real

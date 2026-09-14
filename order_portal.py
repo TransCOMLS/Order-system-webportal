@@ -247,6 +247,8 @@ CREATE TABLE IF NOT EXISTS competitions (
     visa_contact      TEXT,
     letter_signatory  TEXT,
     letter_signatory_title TEXT,
+    qualifying_window_months INTEGER,
+    qualifying_enforced INTEGER NOT NULL DEFAULT 0,
     withdrawal_notice_hours REAL NOT NULL DEFAULT 1,
     withdrawal_free_until TEXT,
     withdrawal_fee    REAL NOT NULL DEFAULT 0,
@@ -426,6 +428,23 @@ CREATE TABLE IF NOT EXISTS run_passengers (
     direction      TEXT NOT NULL DEFAULT 'arrival',
     note           TEXT,
     UNIQUE (run_id, participant_id, direction)
+);
+
+CREATE TABLE IF NOT EXISTS qualifying_standards (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    competition_id       INTEGER NOT NULL REFERENCES competitions(id),
+    competition_event_id INTEGER REFERENCES competition_events(id),
+    gender               TEXT NOT NULL DEFAULT 'X' CHECK (gender IN ('M','F','X')),
+    distance             INTEGER,
+    stroke               TEXT,
+    age_group            TEXT,
+    course               TEXT NOT NULL DEFAULT 'LCM',
+    standard_time        TEXT NOT NULL,
+    applies_to           TEXT NOT NULL DEFAULT 'everyone'
+                         CHECK (applies_to IN ('everyone','foreign','host')),
+    window_months        INTEGER,
+    note                 TEXT,
+    created_at           TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS visa_rules (
@@ -610,6 +629,10 @@ CREATE TABLE IF NOT EXISTS athlete_entries (
     entry_time           TEXT,
     entry_course         TEXT,
     entry_note           TEXT,
+    time_meet            TEXT,
+    time_achieved_on     TEXT,
+    time_waived_by       INTEGER REFERENCES users(id),
+    time_waiver_note     TEXT,
     relay_leg            INTEGER,
     is_reserve           INTEGER NOT NULL DEFAULT 0,
     status               TEXT NOT NULL DEFAULT 'entered'
@@ -1339,6 +1362,7 @@ CREATE INDEX IF NOT EXISTS idx_duties_session ON session_duties(session_id);
 CREATE INDEX IF NOT EXISTS idx_runs_competition ON transport_runs(competition_id);
 CREATE INDEX IF NOT EXISTS idx_visa_letters_competition ON visa_letters(competition_id);
 CREATE INDEX IF NOT EXISTS idx_visa_rules_country ON visa_rules(country);
+CREATE INDEX IF NOT EXISTS idx_standards_competition ON qualifying_standards(competition_id);
 CREATE INDEX IF NOT EXISTS idx_run_passengers ON run_passengers(run_id);
 CREATE INDEX IF NOT EXISTS idx_duties_official ON session_duties(official_id);
 CREATE INDEX IF NOT EXISTS idx_panel_competition ON session_panel(competition_id);
@@ -1479,6 +1503,8 @@ COLUMN_ADDITIONS = {
         ("visa_contact", "TEXT"),
         ("letter_signatory", "TEXT"),
         ("letter_signatory_title", "TEXT"),
+        ("qualifying_window_months", "INTEGER"),
+        ("qualifying_enforced", "INTEGER NOT NULL DEFAULT 0"),
         ("withdrawal_notice_hours", "REAL NOT NULL DEFAULT 1"),
         ("withdrawal_free_until", "TEXT"),
         ("withdrawal_fee", "REAL NOT NULL DEFAULT 0"),
@@ -1544,6 +1570,10 @@ COLUMN_ADDITIONS = {
         ("about", "TEXT"),
     ],
     "athlete_entries": [
+        ("time_meet", "TEXT"),
+        ("time_achieved_on", "TEXT"),
+        ("time_waived_by", "INTEGER REFERENCES users(id)"),
+        ("time_waiver_note", "TEXT"),
         ("relay_leg", "INTEGER"),
         ("is_reserve", "INTEGER NOT NULL DEFAULT 0"),
     ],
@@ -9799,6 +9829,393 @@ def delete_run(run_id):
     audit(conn, "transport.delete", "competition", row["competition_id"], f"run {run_id}")
     conn.commit()
     return jsonify({"deleted": True})
+
+
+# ---- qualifying times ---------------------------------------------------------
+#
+#   "11.3 Qualifying time for every foreign swimmer."
+#       — Thailand Age Group Swimming Championships 2026, Awards
+#
+# An entry time has been stored since entries were built, and nothing has ever
+# checked it against anything. A championship publishes a table of standards and
+# a swimmer who has not been under one does not get a lane.
+#
+# The arithmetic is a comparison, which would be dull if it were not for the
+# pool. A short-course time is faster than the same swimmer's long-course time —
+# more walls, more push-offs — and the two regulation documents on file are
+# exactly that: one meet in a 50 m pool and one in a 25 m pool, each with its own
+# table. So a time swum in the wrong pool cannot simply be compared, and it must
+# not be quietly converted either: every conversion factor in circulation is an
+# average over a population, and applying one to a named swimmer to decide
+# whether they may race is a guess wearing a decimal point.
+#
+# But it is not nothing, and this is the part worth getting right. The bias runs
+# one way, which makes half of each mismatched comparison rigorous:
+#
+#   * Same pool — decisive both ways. The obvious case.
+#   * A long-course time against a short-course standard — the time is the
+#     swimmer's slower one. If their slower time is already under the standard,
+#     they are in, beyond argument. If it is not, nothing follows: their
+#     short-course time might well be.
+#   * A short-course time against a long-course standard — the time is their
+#     flattered one. If even that misses the standard, they have missed it
+#     beyond argument. If it beats it, nothing follows.
+#
+# So a mismatch decides one way and says "cannot be decided from this time" the
+# other, which sends the team manager to find the right time rather than sending
+# a swimmer home on a factor somebody made up. The organising committee can
+# always waive it, on the record, with a reason — that is what a wildcard is.
+
+COURSE_SPEED = {"SCM": 0, "SCY": 0, "LCM": 1}      # 0 = faster pool, 1 = slower
+QUALIFYING_VERDICTS = {
+    "met": "Under the standard",
+    "missed": "Over the standard",
+    "undecided": "Cannot be decided from this time",
+    "no_time": "No time submitted",
+    "stale": "Time is older than the window allows",
+    "waived": "Waived by the organising committee",
+    "none": "No standard for this event",
+}
+# How old a qualifying time may be when nobody has said. Two seasons is the
+# usual reading of "the current period" and is what most federations publish.
+QUALIFYING_WINDOW_MONTHS = 24
+
+
+def standard_applies_to(standard, swimmer_country, host_country):
+    """Whether this standard binds this swimmer.
+
+    "Qualifying time for every foreign swimmer" is a real and common shape: the
+    host's own age-groupers swim on selection, visitors swim on a time.
+    """
+    scope = standard["applies_to"]
+    if scope == "everyone":
+        return True
+    home = (swimmer_country or "").strip().upper()
+    host = (host_country or "").strip().upper()
+    if not home or not host:
+        # Nobody has said where they are from, so "foreign" cannot be decided.
+        # Binding them is the safe way round: the committee would rather be
+        # asked than let an unchecked entry through.
+        return True
+    return (home != host) if scope == "foreign" else (home == host)
+
+
+def compare_across_courses(entry_seconds, entry_course, standard_seconds, standard_course):
+    """"met", "missed" or "undecided", never a converted time.
+
+    The mismatched cases are one-sided on purpose; see the note above the
+    module. Returning "undecided" is the whole point of the function.
+    """
+    if entry_seconds is None or standard_seconds is None:
+        return "undecided"
+    entry_rank = COURSE_SPEED.get((entry_course or "").upper())
+    standard_rank = COURSE_SPEED.get((standard_course or "").upper())
+    under = entry_seconds <= standard_seconds
+    if entry_rank is None or standard_rank is None or entry_rank == standard_rank:
+        return "met" if under else "missed"
+    if entry_rank > standard_rank:
+        # The entry is from the slower pool: a pass is proof, a fail is not.
+        return "met" if under else "undecided"
+    # The entry is from the faster pool: a fail is proof, a pass is not.
+    return "undecided" if under else "missed"
+
+
+def months_between_dates(earlier, later):
+    """Whole months from one date to another, or None."""
+    if not earlier or not later:
+        return None
+    months = (later.year - earlier.year) * 12 + (later.month - earlier.month)
+    if later.day < earlier.day:
+        months -= 1
+    return months
+
+
+def standard_for(standards, event):
+    """The standard that governs an event.
+
+    One named against the event itself wins; otherwise the first whose
+    distance, stroke, gender and age group all match. A standard with a blank
+    field matches anything in that field, which is how a table published as
+    "all strokes, 200 m, Group 1" is entered once rather than six times.
+    """
+    for standard in standards:
+        if standard["competition_event_id"] == event["id"]:
+            return standard
+    for standard in standards:
+        if standard["competition_event_id"]:
+            continue
+        if standard["distance"] and standard["distance"] != event["distance"]:
+            continue
+        if standard["stroke"] and (standard["stroke"] or "").upper() != (event["stroke"] or "").upper():
+            continue
+        if standard["gender"] != "X" and event["gender"] != "X" \
+                and standard["gender"] != event["gender"]:
+            continue
+        if standard["age_group"] and (standard["age_group"] or "").strip().lower() \
+                != (event["age_group"] or "").strip().lower():
+            continue
+        return standard
+    return None
+
+
+def qualifying_verdict(entry, event, standards, competition, swimmer_country, today=None):
+    """One entry against the standards: what it is, and why."""
+    today = today or date.today()
+    host = (competition["country"] or "").strip()
+    standard = standard_for(standards, event)
+    result = {"standard_id": None, "standard_time": None, "standard_course": None,
+              "short_standard": None, "applies_to": None, "verdict": "none", "why": "",
+              "window_months": None}
+    if not standard:
+        result["why"] = "The committee has published no standard for this event"
+        return result
+    result.update({"standard_id": standard["id"], "standard_time": standard["standard_time"],
+                   "short_standard": short_time(standard["standard_time"]),
+                   "standard_course": standard["course"], "applies_to": standard["applies_to"]})
+    if not standard_applies_to(standard, swimmer_country, host):
+        result["verdict"] = "none"
+        result["why"] = f"The standard binds {standard['applies_to']} swimmers only"
+        return result
+    if entry["time_waived_by"]:
+        result["verdict"] = "waived"
+        result["why"] = entry["time_waiver_note"] or "Waived by the organising committee"
+        return result
+    if not entry["entry_time"]:
+        result["verdict"] = "no_time"
+        result["why"] = "No entry time submitted"
+        return result
+
+    window = standard["window_months"] or competition["qualifying_window_months"] \
+        or QUALIFYING_WINDOW_MONTHS
+    result["window_months"] = window
+    achieved = parse_date(entry["time_achieved_on"])
+    if achieved:
+        age = months_between_dates(achieved, today)
+        if age is not None and age > window:
+            result["verdict"] = "stale"
+            result["why"] = (f"Swum {entry['time_achieved_on']}, which is {age} months ago; "
+                             f"the window is {window}")
+            return result
+
+    entry_seconds = swim_time_to_seconds(entry["entry_time"])
+    standard_seconds = swim_time_to_seconds(normalise_swim_time(standard["standard_time"]))
+    course = entry["entry_course"] or competition["course"]
+    verdict = compare_across_courses(entry_seconds, course, standard_seconds, standard["course"])
+    result["verdict"] = verdict
+    swum = short_time(entry["entry_time"])
+    against = short_time(normalise_swim_time(standard["standard_time"]))
+    same_pool = (course or "").upper() == (standard["course"] or "").upper()
+    if verdict == "undecided":
+        result["why"] = (f"{swum} is a {course} time and the standard is {against} "
+                         f"{standard['course']} — the two cannot settle it either way")
+    elif verdict == "met":
+        result["why"] = (f"{swum} is inside {against}" if same_pool else
+                         f"{swum} is a {course} time and already inside the {against} "
+                         f"{standard['course']} standard — the slower pool settles it")
+    else:
+        result["why"] = (f"{swum} is outside {against}" if same_pool else
+                         f"{swum} is a {course} time and still outside the {against} "
+                         f"{standard['course']} standard — the faster pool settles it")
+    return result
+
+
+def load_standards(conn, competition_id):
+    return conn.execute(
+        """SELECT * FROM qualifying_standards WHERE competition_id = ?
+           ORDER BY competition_event_id IS NULL, distance, stroke, age_group""",
+        (competition_id,)).fetchall()
+
+
+def standard_to_json(row, event_name=None):
+    return {
+        "id": row["id"], "competition_event_id": row["competition_event_id"],
+        "event": event_name, "gender": row["gender"], "distance": row["distance"],
+        "stroke": row["stroke"], "age_group": row["age_group"], "course": row["course"],
+        "standard_time": row["standard_time"], "short_time": short_time(row["standard_time"]),
+        "applies_to": row["applies_to"], "window_months": row["window_months"],
+        "note": row["note"],
+    }
+
+
+def qualifying_roll(conn, competition, delegation_id=None):
+    """Every entry against the published standards."""
+    standards = load_standards(conn, competition["id"])
+    where = "d.competition_id = ?"
+    args = [competition["id"]]
+    if delegation_id:
+        where += " AND d.id = ?"
+        args.append(delegation_id)
+    rows = conn.execute(
+        f"""SELECT a.*, p.full_name, p.nationality, p.passport_country, p.date_of_birth,
+                   d.id AS team_id, d.name AS team, d.country AS team_country, d.noc_code,
+                   e.id AS event_id, e.name AS event_name, e.event_no, e.distance, e.stroke,
+                   e.gender, e.age_group, e.course AS event_course, e.relay_count
+            FROM athlete_entries a
+            JOIN participants p ON p.id = a.participant_id
+            JOIN delegations d ON d.id = a.delegation_id
+            JOIN competition_events e ON e.id = a.competition_event_id
+            WHERE {where} AND a.status != 'withdrawn'
+            ORDER BY d.name, e.event_no, p.full_name""", args).fetchall()
+
+    event_names = {r["id"]: r["name"] for r in conn.execute(
+        "SELECT id, name FROM competition_events WHERE competition_id = ?", (competition["id"],))}
+    entries, counts = [], {}
+    for row in rows:
+        if row["relay_count"] and row["relay_count"] > 1:
+            continue                 # a relay is entered by the team, not against a standard
+        country = (row["passport_country"] or row["nationality"]
+                   or row["team_country"] or "")
+        event = {"id": row["event_id"], "distance": row["distance"], "stroke": row["stroke"],
+                 "gender": row["gender"], "age_group": row["age_group"]}
+        verdict = qualifying_verdict(row, event, standards, competition, country)
+        counts[verdict["verdict"]] = counts.get(verdict["verdict"], 0) + 1
+        entries.append({
+            "entry_id": row["id"], "participant_id": row["participant_id"],
+            "full_name": row["full_name"], "team": row["team"], "team_id": row["team_id"],
+            "noc_code": row["noc_code"], "country": country,
+            "event_id": row["event_id"], "event": row["event_name"],
+            "event_no": row["event_no"],
+            "entry_time": row["entry_time"], "short_entry": short_time(row["entry_time"]),
+            "entry_course": row["entry_course"] or competition["course"],
+            "time_meet": row["time_meet"], "time_achieved_on": row["time_achieved_on"],
+            "waived": bool(row["time_waived_by"]),
+            "verdict_label": QUALIFYING_VERDICTS.get(verdict["verdict"], verdict["verdict"]),
+            **verdict})
+    blocking = [e for e in entries if e["verdict"] in ("missed", "stale", "no_time")]
+    return {
+        "entries": entries,
+        "counts": counts,
+        "blocking": blocking,
+        "standards": [standard_to_json(s, event_names.get(s["competition_event_id"]))
+                      for s in standards],
+        "verdicts": [{"code": c, "label": l} for c, l in QUALIFYING_VERDICTS.items()],
+        "enforced": bool(competition["qualifying_enforced"]),
+        "window_months": competition["qualifying_window_months"] or QUALIFYING_WINDOW_MONTHS,
+        "course": competition["course"],
+    }
+
+
+@app.get("/api/competitions/<int:competition_id>/qualifying")
+@require_auth
+def list_qualifying(competition_id):
+    """The standards, and every entry against them. A team sees its own."""
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    only = None
+    if not is_staff(g.current_user):
+        mine = [d["id"] for d in (user_delegations(conn, g.current_user) or {}).values()
+                if d["competition_id"] == competition_id]
+        if not mine:
+            raise Forbidden("You have no team at this competition")
+        only = mine[0]
+    elif request.args.get("delegation_id"):
+        only = int(request.args["delegation_id"])
+    return jsonify(qualifying_roll(conn, competition, only))
+
+
+@app.post("/api/competitions/<int:competition_id>/qualifying-standards")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_qualifying_standard(competition_id):
+    """Publish a standard, the way the regulation's table publishes one."""
+    conn = db()
+    load_competition(conn, competition_id)
+    data = request.get_json(silent=True) or {}
+    standard_time = normalise_swim_time(data.get("standard_time"))
+    if not standard_time:
+        raise ApiError("A standard needs a time")
+    event_id = data.get("competition_event_id")
+    if event_id:
+        event = conn.execute(
+            "SELECT * FROM competition_events WHERE id = ? AND competition_id = ?",
+            (int(event_id), competition_id)).fetchone()
+        if not event:
+            raise NotFound("That event isn't in this competition")
+    gender = (data.get("gender") or "X").upper()
+    if gender not in ("M", "F", "X"):
+        raise ApiError("Gender must be M, F or X")
+    applies = (data.get("applies_to") or "everyone").strip()
+    if applies not in ("everyone", "foreign", "host"):
+        raise ApiError("A standard applies to everyone, foreign or host swimmers")
+    course = (data.get("course") or "LCM").upper()
+    if course not in COURSE_SPEED:
+        raise ApiError(f"Course must be one of: {', '.join(COURSE_SPEED)}")
+    distance = data.get("distance")
+    conn.execute(
+        """INSERT INTO qualifying_standards (competition_id, competition_event_id, gender,
+               distance, stroke, age_group, course, standard_time, applies_to, window_months, note)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        (competition_id, int(event_id) if event_id else None, gender,
+         int(distance) if distance else None,
+         clean_text(data.get("stroke"), max_length=30) or None,
+         clean_text(data.get("age_group"), max_length=40) or None,
+         course, standard_time, applies,
+         int(data["window_months"]) if data.get("window_months") else None,
+         clean_text(data.get("note"), max_length=200) or None))
+    new_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "qualifying.standard", "competition", competition_id,
+          f"{distance or ''} {data.get('stroke') or ''} {standard_time} {course}".strip())
+    conn.commit()
+    row = conn.execute("SELECT * FROM qualifying_standards WHERE id = ?", (new_id,)).fetchone()
+    return jsonify(standard_to_json(row)), 201
+
+
+@app.delete("/api/qualifying-standards/<int:standard_id>")
+@require_auth
+@require_role(*STAFF_ROLES)
+def delete_qualifying_standard(standard_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM qualifying_standards WHERE id = ?",
+                       (standard_id,)).fetchone()
+    if not row:
+        raise NotFound("That standard isn't on file")
+    conn.execute("DELETE FROM qualifying_standards WHERE id = ?", (standard_id,))
+    audit(conn, "qualifying.standard.delete", "competition", row["competition_id"],
+          row["standard_time"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.patch("/api/entries/<int:entry_id>/qualifying")
+@require_auth
+@require_role(*STAFF_ROLES)
+def waive_qualifying(entry_id):
+    """Let a swimmer in without the time, on the record.
+
+    Every championship does this — a universality place, a federation with no
+    ranked meet to swim at, a time lost to a timing failure. What matters is
+    that it is a decision somebody made and signed rather than a check that
+    quietly did not run, so the waiver carries a name and a reason and the
+    entry reads "waived" rather than "qualified".
+    """
+    conn = db()
+    entry = conn.execute("SELECT * FROM athlete_entries WHERE id = ?", (entry_id,)).fetchone()
+    if not entry:
+        raise NotFound("That entry isn't on file")
+    data = request.get_json(silent=True) or {}
+    if data.get("waive"):
+        note = clean_text(data.get("note"), max_length=300)
+        if not note:
+            raise ApiError("A waiver needs a reason — it goes on the record")
+        conn.execute("UPDATE athlete_entries SET time_waived_by = ?, time_waiver_note = ? "
+                     "WHERE id = ?", (g.current_user["sub"], note, entry_id))
+        audit(conn, "qualifying.waive", "entry", entry_id, note)
+    else:
+        conn.execute("UPDATE athlete_entries SET time_waived_by = NULL, time_waiver_note = NULL "
+                     "WHERE id = ?", (entry_id,))
+        audit(conn, "qualifying.unwaive", "entry", entry_id, "")
+    if "time_meet" in data or "time_achieved_on" in data:
+        achieved = clean_text(data.get("time_achieved_on"), max_length=20) or None
+        if achieved and not parse_date(achieved):
+            raise ApiError("The date a time was swum must be a date")
+        conn.execute("UPDATE athlete_entries SET time_meet = ?, time_achieved_on = ? WHERE id = ?",
+                     (clean_text(data.get("time_meet"), max_length=120) or None, achieved,
+                      entry_id))
+    conn.commit()
+    row = conn.execute("SELECT * FROM athlete_entries WHERE id = ?", (entry_id,)).fetchone()
+    return jsonify({"entry_id": row["id"], "waived": bool(row["time_waived_by"]),
+                    "note": row["time_waiver_note"], "time_meet": row["time_meet"],
+                    "time_achieved_on": row["time_achieved_on"]})
 
 
 # ---- meals: the caterer's headcount -------------------------------------------
@@ -21278,6 +21695,10 @@ REPORT_KINDS = {
                   "about": "The driver's manifest: every run, its vehicle and its time, who is on "
                            "it with their flight and their team, and anybody whose flight nobody "
                            "is meeting."},
+    "qualifying": {"label": "Qualifying times", "scope": "own",
+                   "about": "Every entry against the published standard, with the ones that miss "
+                            "it first and the ones a time in the wrong pool cannot settle marked "
+                            "as needing a look."},
     "meals": {"label": "Meals & dietary", "scope": "own",
               "about": "Covers per meal per day, worked out from when people are actually here, "
                        "with every special requirement named beside the person who has it."},
@@ -21390,7 +21811,7 @@ def competition_report(competition_id, kind):
                "open_water": _open_water_report, "records": _record_book_report,
                "coach_cards": _coach_card_report, "duties": _duty_report,
                "transport": _transport_report, "visas": _visa_report,
-               "meals": _meal_report}[kind]
+               "meals": _meal_report, "qualifying": _qualifying_report}[kind]
     title, headers, rows, sheets = builder(conn, competition, ids)
     return report_response(fmt, slug, title, subtitle, headers, rows, sheets=sheets,
                            footer=f"{competition['name']} — {scope_label}. Generated {stamp}.")
@@ -21503,6 +21924,44 @@ def _transport_report(conn, competition, _delegation_ids):
               ("Nobody meeting them", ["Name", "Team", "Direction", "Flight", "When", "Airport",
                                        "Phone"], unmet)]
     return "Transport", headers, table, sheets
+
+
+def _qualifying_report(conn, competition, delegation_ids):
+    """Who has not made the standard, and what nobody can tell either way."""
+    roll = qualifying_roll(conn, competition,
+                           delegation_ids[0] if delegation_ids and len(delegation_ids) == 1
+                           else None)
+    entries = roll["entries"]
+    if delegation_ids:
+        allowed = set(delegation_ids)
+        entries = [e for e in entries if e["team_id"] in allowed]
+    # Blocking first, then the ones nobody can settle, then the rest: that is
+    # the order a registrar works through them in.
+    rank = {"no_time": 0, "missed": 1, "stale": 2, "undecided": 3, "waived": 4,
+            "met": 5, "none": 6}
+    entries = sorted(entries, key=lambda e: (rank.get(e["verdict"], 9), e["team"] or "",
+                                             e["event_no"] or 0, e["full_name"] or ""))
+    headers = ["Standing", "Name", "Team", "Nationality", "Event", "Entry time", "Pool",
+               "Standard", "Standard pool", "Swum at", "On", "Why"]
+    table = [[e["verdict_label"], e["full_name"] or "", e["team"] or "", e["country"] or "",
+              e["event"] or "", e["short_entry"] or "", e["entry_course"] or "",
+              short_time(normalise_swim_time(e["standard_time"])) if e["standard_time"] else "",
+              e["standard_course"] or "", e["time_meet"] or "", e["time_achieved_on"] or "",
+              e["why"]]
+             for e in entries]
+    standards = [[s["event"] or "", s["distance"] or "", s["stroke"] or "", s["gender"],
+                  s["age_group"] or "", s["short_time"], s["course"],
+                  humanise(s["applies_to"]), s["window_months"] or roll["window_months"],
+                  s["note"] or ""]
+                 for s in roll["standards"]]
+    tally = [[QUALIFYING_VERDICTS.get(code, code), count]
+             for code, count in sorted(roll["counts"].items(), key=lambda kv: -kv[1])]
+    sheets = [("Entries", headers, table),
+              ("The standards", ["Event", "Distance", "Stroke", "Gender", "Age group",
+                                 "Standard", "Pool", "Applies to", "Window (months)", "Note"],
+               standards),
+              ("Tally", ["Standing", "Entries"], tally)]
+    return "Qualifying times", headers, table, sheets
 
 
 def _meal_report(conn, competition, delegation_ids):
@@ -25938,6 +26397,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="transport">Transport</button>
       <button data-pane="visas">Visas</button>
       <button data-pane="meals">Meals</button>
+      <button data-pane="qualifying">Qualifying</button>
       <button data-pane="startlists">Start lists</button>
       <button data-pane="withdrawals">Withdrawals &amp; protests</button>
       <button data-pane="reports">Reports</button>
@@ -26382,6 +26842,64 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="card-head"><h2>Nobody is meeting these</h2>
           <span class="muted" id="tp-unmet-note"></span></div>
         <div id="tp-unmet"></div>
+      </div>
+    </div>
+
+    <div id="pane-qualifying" style="display:none;">
+      <div class="card">
+        <div class="card-head"><h2>Qualifying times</h2>
+          <span class="muted" id="ql-note">Every entry against the published standard</span></div>
+        <p class="muted" style="margin-top:-6px;">&ldquo;Qualifying time for every foreign
+          swimmer.&rdquo; The comparison would be dull if it were not for the pool. A short-course
+          time is faster than the same swimmer&rsquo;s long-course time, so a time from the wrong
+          pool is not converted here &mdash; every conversion factor in circulation is an average
+          over a population, and applying one to a named swimmer to decide whether they may race
+          is a guess wearing a decimal point. The bias runs one way, though, so half of each
+          mismatched comparison is still rigorous: a 50&nbsp;m time already inside a 25&nbsp;m
+          standard is in beyond argument, and a 25&nbsp;m time outside a 50&nbsp;m standard has
+          missed it beyond argument. The other halves say so and wait for the right time.</p>
+        <div id="ql-summary"></div>
+        <div id="ql-error" class="field-error" style="display:none"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>Entries</h2><span class="muted" id="ql-count"></span></div>
+        <div class="toolbar">
+          <label class="check"><input type="checkbox" id="ql-only-problems" checked />
+            Only the ones that are not settled</label>
+        </div>
+        <div id="ql-entries"></div>
+      </div>
+      <div class="card" id="ql-standards-card">
+        <div class="card-head"><h2>The standards</h2>
+          <span class="muted" id="ql-standards-note"></span></div>
+        <p class="muted" style="margin-top:-6px;">A blank field matches anything, which is how a
+          table published as &ldquo;200&nbsp;m, all strokes, Group&nbsp;1&rdquo; is entered once
+          rather than six times. A standard named against one event beats a general one.</p>
+        <div class="grid-3">
+          <div><label for="ql-event">Event</label><select id="ql-event">
+            <option value="">Any event that matches below</option></select></div>
+          <div><label for="ql-distance">Distance</label>
+            <input id="ql-distance" type="number" min="25" max="25000" placeholder="200" /></div>
+          <div><label for="ql-stroke">Stroke</label>
+            <input id="ql-stroke" type="text" placeholder="FREE, BACK, BREAST, FLY, MEDLEY" /></div>
+          <div><label for="ql-gender">Gender</label><select id="ql-gender">
+            <option value="X">Either</option><option value="M">Men</option>
+            <option value="F">Women</option></select></div>
+          <div><label for="ql-age">Age group</label>
+            <input id="ql-age" type="text" placeholder="Group 1" /></div>
+          <div><label for="ql-time">The standard</label>
+            <input id="ql-time" type="text" placeholder="2:18.50" /></div>
+          <div><label for="ql-course">Swum in</label><select id="ql-course">
+            <option value="LCM">50 m pool (LCM)</option>
+            <option value="SCM">25 m pool (SCM)</option></select></div>
+          <div><label for="ql-applies">Binds</label><select id="ql-applies">
+            <option value="everyone">Everyone</option>
+            <option value="foreign">Foreign swimmers only</option>
+            <option value="host">Host swimmers only</option></select></div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="small primary" id="ql-standard-btn">Publish the standard</button></div>
+        </div>
+        <div id="ql-standards"></div>
       </div>
     </div>
 
@@ -27358,6 +27876,127 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             await loadTransport();
           })));
       } catch (e) { showError("tp-error", e.message); }
+    }
+
+    /* ---------- qualifying times ---------- */
+    // Six standings and the colours the rest of the portal already uses. An
+    // undecided one is amber rather than red: nobody has failed, the portal
+    // simply cannot tell from the time it was given.
+    const QL_BADGE = { missed: ["cancelled", "Over"], no_time: ["cancelled", "No time"],
+                       stale: ["cancelled", "Too old"], undecided: ["quoted", "Cannot tell"],
+                       waived: ["in_progress", "Waived"], met: ["completed", "Under"],
+                       none: ["requested", "No standard"] };
+    function qlBadge(verdict) {
+      const [tone, label] = QL_BADGE[verdict] || ["requested", verdict];
+      return `<span class="badge" style="background:var(--st-${tone}-bg);`
+        + `color:var(--st-${tone}-ink)">${label}</span>`;
+    }
+
+    async function loadQualifying() {
+      try {
+        const data = await api(`/api/competitions/${competitionId}/qualifying`);
+        const c = data.counts || {};
+        $("ql-note").textContent = data.standards.length
+          ? `${data.standards.length} standard(s) · ${data.entries.length} entries checked`
+          : "No standards published yet";
+        $("ql-summary").innerHTML = `<div class="grid-3">
+            <div class="stat"><div class="stat-label">Under the standard</div>
+              <div class="stat-value">${c.met || 0}</div></div>
+            <div class="stat"><div class="stat-label">Not there yet</div>
+              <div class="stat-value">${(c.missed || 0) + (c.no_time || 0)
+                + (c.stale || 0)}</div></div>
+            <div class="stat"><div class="stat-label">Nobody can tell</div>
+              <div class="stat-value">${c.undecided || 0}</div></div></div>
+          <p class="muted" style="margin-bottom:0;">A time counts for
+            ${data.window_months} months unless a standard says otherwise.
+            ${c.waived ? `${c.waived} entr${c.waived === 1 ? "y has" : "ies have"} been waived on
+              the record.` : ""}
+            ${c.none ? `${c.none} entr${c.none === 1 ? "y is" : "ies are"} in events with no
+              standard published.` : ""}</p>`;
+
+        const only = $("ql-only-problems").checked;
+        const shown = only
+          ? data.entries.filter((e) => !["met", "waived", "none"].includes(e.verdict))
+          : data.entries;
+        $("ql-count").textContent = `${shown.length} of ${data.entries.length}`;
+        $("ql-entries").innerHTML = shown.length === 0
+          ? `<div class="empty-state">${only
+              ? (data.standards.length ? "Every entry is settled."
+                 : "Publish a standard below and every entry is checked against it.")
+              : "No entries yet."}</div>`
+          : `<table class="data"><thead><tr><th style="width:110px;">Standing</th><th>Name</th>
+              <th>Team</th><th>Event</th><th style="width:110px;">Entry</th>
+              <th style="width:110px;">Standard</th><th>Why</th>
+              ${isStaff ? `<th style="width:110px;"></th>` : ""}</tr></thead><tbody>
+              ${shown.map((e) => `<tr>
+                <td>${qlBadge(e.verdict)}</td>
+                <td>${esc(e.full_name || "")}</td>
+                <td class="muted">${esc(e.team || "")}<div class="muted">${esc(e.country || "")}</div></td>
+                <td class="muted">${esc(e.event || "")}</td>
+                <td class="nowrap">${esc(e.short_entry || "—")}
+                  <span class="muted">${esc(e.entry_course || "")}</span></td>
+                <td class="nowrap muted">${e.short_standard
+                    ? `${esc(e.short_standard)} <span class="muted">${esc(e.standard_course
+                        || "")}</span>` : "—"}</td>
+                <td class="muted">${esc(e.why || "")}</td>
+                ${isStaff ? `<td>${e.waived
+                    ? `<button class="small" data-unwaive="${e.entry_id}">Undo waiver</button>`
+                    : `<button class="small" data-waive="${e.entry_id}">Waive…</button>`}</td>`
+                  : ""}</tr>`).join("")}
+            </tbody></table>`;
+
+        if (isStaff) {
+          $("ql-entries").querySelectorAll("[data-waive]").forEach((b) =>
+            b.addEventListener("click", () => guard("ql-error", async () => {
+              const why = prompt("Why is this swimmer being let in without the time?\n"
+                + "It goes on the record with your name.");
+              if (!why) return;
+              await api(`/api/entries/${b.dataset.waive}/qualifying`,
+                { method: "PATCH", body: JSON.stringify({ waive: true, note: why }) });
+              await loadQualifying();
+            })));
+          $("ql-entries").querySelectorAll("[data-unwaive]").forEach((b) =>
+            b.addEventListener("click", () => guard("ql-error", async () => {
+              await api(`/api/entries/${b.dataset.unwaive}/qualifying`,
+                { method: "PATCH", body: JSON.stringify({ waive: false }) });
+              await loadQualifying();
+            })));
+        }
+
+        $("ql-standards-note").textContent = `${data.standards.length} published`;
+        $("ql-standards").innerHTML = data.standards.length === 0
+          ? `<div class="empty-state">Nothing published yet, so every entry reads
+              &ldquo;no standard&rdquo;.</div>`
+          : `<table class="data" style="margin-top:10px;"><thead><tr><th>Applies to</th>
+              <th>Event</th><th>Distance</th><th>Stroke</th><th>Gender</th><th>Age group</th>
+              <th class="num">Standard</th><th>Pool</th>
+              ${isStaff ? `<th style="width:90px;"></th>` : ""}</tr></thead><tbody>
+              ${data.standards.map((s) => `<tr>
+                <td>${esc(fieldLabel(s.applies_to))}</td>
+                <td class="muted">${esc(s.event || "—")}</td>
+                <td class="muted">${s.distance || "any"}</td>
+                <td class="muted">${esc(s.stroke || "any")}</td>
+                <td class="muted">${s.gender === "X" ? "either" : esc(s.gender)}</td>
+                <td class="muted">${esc(s.age_group || "any")}</td>
+                <td class="num nowrap">${esc(s.short_time)}</td>
+                <td class="muted">${esc(s.course)}</td>
+                ${isStaff ? `<td><button class="small danger"
+                    data-std-del="${s.id}">Remove</button></td>` : ""}</tr>`).join("")}
+            </tbody></table>`;
+        if (isStaff) {
+          $("ql-standards").querySelectorAll("[data-std-del]").forEach((b) =>
+            b.addEventListener("click", () => guard("ql-error", async () => {
+              await api(`/api/qualifying-standards/${b.dataset.stdDel}`, { method: "DELETE" });
+              await loadQualifying();
+            })));
+          if ($("ql-event").options.length <= 1) {
+            const events = await api(`/api/competitions/${competitionId}/events`);
+            events.items.filter((e) => e.relay_count <= 1).forEach((e) =>
+              $("ql-event").add(new Option(
+                `${e.event_no ? "#" + e.event_no + " " : ""}${e.name}`, e.id)));
+          }
+        }
+      } catch (e) { showError("ql-error", e.message); }
     }
 
     /* ---------- meals ---------- */
@@ -28384,12 +29023,14 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
-         "timetable", "tournament", "openwater", "transport", "visas", "meals", "startlists",
-         "withdrawals", "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
+         "timetable", "tournament", "openwater", "transport", "visas", "meals", "qualifying",
+         "startlists", "withdrawals",
+         "reports"].forEach((pane) => show(`pane-${pane}`, pane === btn.dataset.pane));
         if (btn.dataset.pane === "openwater") await loadOpenWater();
         if (btn.dataset.pane === "transport") await loadTransport();
         if (btn.dataset.pane === "visas") await loadVisas();
         if (btn.dataset.pane === "meals") await loadMeals();
+        if (btn.dataset.pane === "qualifying") await loadQualifying();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
           await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
@@ -28521,6 +29162,23 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     }));
 
     $("vs-only-problems").addEventListener("change", () => loadVisas());
+
+    $("ql-only-problems").addEventListener("change", () => loadQualifying());
+
+    $("ql-standard-btn").addEventListener("click", () => guard("ql-error", async () => {
+      const distance = $("ql-distance").value.trim();
+      await api(`/api/competitions/${competitionId}/qualifying-standards`, {
+        method: "POST", body: JSON.stringify({
+          competition_event_id: $("ql-event").value || null,
+          distance: distance === "" ? null : Number(distance),
+          stroke: $("ql-stroke").value.trim() || null,
+          gender: $("ql-gender").value, age_group: $("ql-age").value.trim() || null,
+          standard_time: $("ql-time").value.trim(), course: $("ql-course").value,
+          applies_to: $("ql-applies").value })});
+      $("ql-time").value = ""; $("ql-distance").value = ""; $("ql-stroke").value = "";
+      $("ql-age").value = ""; $("ql-event").value = "";
+      await loadQualifying();
+    }));
 
     $("vs-rule-btn").addEventListener("click", () => guard("vs-error", async () => {
       const days = $("vs-days").value.trim();
@@ -36208,6 +36866,174 @@ def run_selftest():
         status, after = call("GET", f"/api/competitions/{comp_id}/transport", staff_token)
         check("and a run can be taken off the plan again",
               all(r["id"] != run_id for r in after["runs"]), len(after["runs"]))
+
+        # --- qualifying times --------------------------------------------------------------
+        # "11.3 Qualifying time for every foreign swimmer."
+        #
+        # The comparison across pools is the whole point, so it is tested on its
+        # own before anything goes near the database. A short-course time is the
+        # swimmer's faster one, so the inference runs one way in each direction.
+        check("in the same pool a comparison is decisive both ways",
+              compare_across_courses(130.0, "LCM", 131.0, "LCM") == "met"
+              and compare_across_courses(132.0, "LCM", 131.0, "LCM") == "missed"
+              and compare_across_courses(130.0, "SCM", 131.0, "SCM") == "met",
+              [compare_across_courses(130.0, "LCM", 131.0, "LCM"),
+               compare_across_courses(132.0, "LCM", 131.0, "LCM")])
+        check("a long-course time already inside a short-course standard is in, beyond argument",
+              compare_across_courses(130.0, "LCM", 131.0, "SCM") == "met",
+              compare_across_courses(130.0, "LCM", 131.0, "SCM"))
+        check("but one outside it settles nothing — their short-course time might be under",
+              compare_across_courses(132.0, "LCM", 131.0, "SCM") == "undecided",
+              compare_across_courses(132.0, "LCM", 131.0, "SCM"))
+        check("a short-course time outside a long-course standard has missed it, beyond argument",
+              compare_across_courses(132.0, "SCM", 131.0, "LCM") == "missed",
+              compare_across_courses(132.0, "SCM", 131.0, "LCM"))
+        check("and one inside it settles nothing — the pool flattered them",
+              compare_across_courses(130.0, "SCM", 131.0, "LCM") == "undecided",
+              compare_across_courses(130.0, "SCM", 131.0, "LCM"))
+        check("dead level counts as under, the way a standard is written",
+              compare_across_courses(131.0, "LCM", 131.0, "LCM") == "met",
+              compare_across_courses(131.0, "LCM", 131.0, "LCM"))
+        check("and nothing is ever converted: a missing time decides nothing",
+              compare_across_courses(None, "LCM", 131.0, "LCM") == "undecided"
+              and compare_across_courses(130.0, "LCM", None, "LCM") == "undecided",
+              [compare_across_courses(None, "LCM", 131.0, "LCM")])
+
+        # "Foreign swimmer" has to mean something, and it is worked out against
+        # the host country rather than assumed.
+        check("a standard binding foreign swimmers leaves the hosts alone",
+              standard_applies_to({"applies_to": "foreign"}, "Japan", "Thailand")
+              and not standard_applies_to({"applies_to": "foreign"}, "Thailand", "Thailand")
+              and standard_applies_to({"applies_to": "everyone"}, "Thailand", "Thailand"),
+              [standard_applies_to({"applies_to": "foreign"}, "Japan", "Thailand"),
+               standard_applies_to({"applies_to": "foreign"}, "Thailand", "Thailand")])
+        check("and a swimmer with no country on file is bound rather than waved through",
+              standard_applies_to({"applies_to": "foreign"}, "", "Thailand"),
+              standard_applies_to({"applies_to": "foreign"}, "", "Thailand"))
+        check("whole months are counted the way a window is read",
+              months_between_dates(date(2025, 3, 15), date(2027, 3, 14)) == 23
+              and months_between_dates(date(2025, 3, 15), date(2027, 3, 15)) == 24,
+              [months_between_dates(date(2025, 3, 15), date(2027, 3, 14)),
+               months_between_dates(date(2025, 3, 15), date(2027, 3, 15))])
+
+        status, empty_roll = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        check("with nothing published every entry reads 'no standard' rather than failing",
+              status == 200 and empty_roll["entries"]
+              and all(e["verdict"] == "none" for e in empty_roll["entries"]),
+              {e["verdict"] for e in empty_roll["entries"]})
+
+        qual_event = empty_roll["entries"][0]["event_id"]
+        status, published = call("POST", f"/api/competitions/{comp_id}/qualifying-standards",
+                                 staff_token,
+                                 {"competition_event_id": qual_event, "standard_time": "2:18.50",
+                                  "course": "LCM", "applies_to": "everyone"})
+        check("staff publish a standard against one event",
+              status == 201 and published["standard_time"] == "00:02:18.50"
+              and published["course"] == "LCM", published)
+        status, listed = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        published_row = [s for s in listed["standards"] if s["id"] == published["id"]][0]
+        check("and a standard bound to one event says which event, on the page and in the sheet",
+              published_row["event"] and published_row["short_time"] == "2:18.50",
+              published_row)
+        status, bad_time = call("POST", f"/api/competitions/{comp_id}/qualifying-standards",
+                                staff_token, {"standard_time": "half past two"})
+        check("and a standard that is not a time is refused", status == 400, [status, bad_time])
+        status, bad_scope = call("POST", f"/api/competitions/{comp_id}/qualifying-standards",
+                                 staff_token, {"standard_time": "2:18.50",
+                                               "applies_to": "the fast ones"})
+        check("as is a standard that binds nobody in particular", status == 400, status)
+
+        status, roll = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        on_event = [e for e in roll["entries"] if e["event_id"] == qual_event]
+        check("the standard reaches every entry in that event and no other",
+              on_event and all(e["verdict"] != "none" for e in on_event)
+              and all(e["verdict"] == "none" for e in roll["entries"]
+                      if e["event_id"] != qual_event),
+              [(e["full_name"], e["verdict"]) for e in on_event[:3]])
+        # The roll joins an entry to its event, so the bare `id` on the row is
+        # the entry's and the event's is aliased. Handing the row to the lookup
+        # as though it were the event compared a standard's event against an
+        # entry id, and every per-event standard silently matched nothing —
+        # which looks exactly like "no standard published".
+        check("a standard named against an event is found by the event, not by the entry",
+              all(e["standard_id"] == published["id"] for e in on_event)
+              and on_event[0]["entry_id"] != qual_event,
+              [(e["entry_id"], e["event_id"], e["standard_id"]) for e in on_event[:3]])
+        check("an entry with no time submitted says so rather than passing quietly",
+              any(e["verdict"] == "no_time" for e in on_event)
+              or all(e["entry_time"] for e in on_event),
+              [(e["short_entry"], e["verdict"]) for e in on_event[:3]])
+
+        # One swimmer, walked through every verdict the rule can reach.
+        subject = on_event[0]
+        for label, payload, want in [
+                ("a time inside the standard", {"entry_time": "2:10.00", "entry_course": "LCM"},
+                 "met"),
+                ("a time outside it", {"entry_time": "2:25.00", "entry_course": "LCM"}, "missed"),
+                ("a 25 m time inside a 50 m standard",
+                 {"entry_time": "2:10.00", "entry_course": "SCM"}, "undecided"),
+                ("a 25 m time outside it",
+                 {"entry_time": "2:25.00", "entry_course": "SCM"}, "missed")]:
+            call("PATCH", f"/api/entries/{subject['entry_id']}", staff_token, payload)
+            status, again = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+            got = [e for e in again["entries"] if e["entry_id"] == subject["entry_id"]][0]
+            check(f"{label} reads as '{want}'", got["verdict"] == want,
+                  [payload, got["verdict"], got["why"]])
+
+        # A verdict that holds across two pools has to say why it holds, or it
+        # reads as a plain comparison somebody will argue with.
+        call("PATCH", f"/api/entries/{subject['entry_id']}", staff_token,
+             {"entry_time": "2:25.00", "entry_course": "SCM"})
+        status, argued = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        argued_row = [e for e in argued["entries"] if e["entry_id"] == subject["entry_id"]][0]
+        check("a verdict that holds across two pools says which pool settles it",
+              "faster pool settles it" in argued_row["why"]
+              and "SCM" in argued_row["why"] and "LCM" in argued_row["why"],
+              argued_row["why"])
+
+        # A time too old to count, and the committee's waiver.
+        call("PATCH", f"/api/entries/{subject['entry_id']}", staff_token,
+             {"entry_time": "2:10.00", "entry_course": "LCM"})
+        status, dated = call("PATCH", f"/api/entries/{subject['entry_id']}/qualifying",
+                             staff_token, {"time_meet": "Bangkok Open 2019",
+                                           "time_achieved_on": "2019-05-01"})
+        status, stale_roll = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        stale = [e for e in stale_roll["entries"] if e["entry_id"] == subject["entry_id"]][0]
+        check("a time older than the window does not count, however fast it was",
+              stale["verdict"] == "stale" and "months ago" in stale["why"], stale["why"])
+        status, no_reason = call("PATCH", f"/api/entries/{subject['entry_id']}/qualifying",
+                                 staff_token, {"waive": True})
+        check("a waiver without a reason is refused — it goes on the record",
+              status == 400, [status, no_reason])
+        status, waived = call("PATCH", f"/api/entries/{subject['entry_id']}/qualifying",
+                              staff_token,
+                              {"waive": True, "note": "Universality place agreed at the TDM"})
+        status, waived_roll = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        after = [e for e in waived_roll["entries"] if e["entry_id"] == subject["entry_id"]][0]
+        check("and a waived entry reads 'waived', never 'qualified'",
+              status == 200 and after["verdict"] == "waived"
+              and "Universality" in after["why"], after)
+        status, team_view = call("GET", f"/api/competitions/{comp_id}/qualifying", biz_admin_token)
+        check("a team sees its own entries against the standards",
+              status == 200 and team_view["entries"]
+              and len({e["team"] for e in team_view["entries"]}) == 1,
+              sorted({e["team"] for e in team_view["entries"]}))
+        status, team_publish = call("POST", f"/api/competitions/{comp_id}/qualifying-standards",
+                                    biz_admin_token, {"standard_time": "1:00.00"})
+        check("but a team does not publish the standards it has to meet",
+              status == 403, status)
+        response = client.get(f"/api/competitions/{comp_id}/reports/qualifying?format=csv",
+                              headers={"Authorization": f"Bearer {staff_token}"})
+        qual_csv = response.get_data(as_text=True)
+        check("the registrar's sheet prints, with the standards on it",
+              response.status_code == 200 and "The standards" in qual_csv
+              and "2:18.50" in qual_csv and "Universality" in qual_csv,
+              qual_csv[-400:])
+        call("DELETE", f"/api/qualifying-standards/{published['id']}", staff_token)
+        status, gone = call("GET", f"/api/competitions/{comp_id}/qualifying", staff_token)
+        check("and withdrawing a standard puts its entries back to 'no standard'",
+              all(e["verdict"] == "none" for e in gone["entries"]),
+              {e["verdict"] for e in gone["entries"]})
 
         # --- meals: the caterer's headcount ------------------------------------------------
         # "Room Rates are inclusive of 3 Meals package/day (Breakfast, Lunch,
