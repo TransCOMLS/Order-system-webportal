@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **43,186**. The dependency list
+The file started at **1,230 lines** and is now **44,148**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,66 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Which sports a meet runs, and a front page somebody owns — 1,230 checks
+Three things found by using the system rather than testing it, which is the
+distinction that matters in all three.
+
+**Every upload was broken in the browser.** Not the public page's — every one.
+The shared `api()` helper set `Content-Type: application/json` on every request,
+and a `FormData` body must not carry a content type of ours: only the browser
+knows the multipart boundary it is about to generate. A request that says JSON
+while carrying multipart reaches Flask as a body it cannot parse, `request.files`
+is empty, and the answer is "No file was uploaded". Four features were failing
+that way — the meet's banner, a picture onto a block, the certificate artwork,
+and reading a boarding pass or a regulation page — and two of those had been
+broken since long before this week.
+
+The tests passed the whole time, because they post multipart straight at the
+server and never go through the page's own fetch helper. That is the gap worth
+naming: a server-side test of an upload proves the endpoint, not the button. The
+browser sweep now presses the buttons, and the fix is one line in the helper, so
+every call site was mended at once.
+
+**The front page belonged to nobody.** It was hard-coded, so an administrator
+could arrange a championship's page in detail and not change a word of the page
+everybody lands on. It now has one of its own at `/site.html`, administrators
+only, separate from any meet — because the front door outlives every
+championship on it and is not the business of whoever is running a session on a
+Tuesday. Same blocks as a meet's page, minus the ones that only mean something
+inside a meet, plus two that only mean something on a front page: the grid of
+championships, and the panel that sends federations to sign in.
+
+Its own tables rather than a nullable `competition_id` on the meet's. A null
+foreign key standing for "the site" reads fine on the day it is written and
+traps somebody later. Until a block is added the page shows the arrangement it
+shipped with, so an administrator who never opens the editor is not punished
+with a blank page, and the two structural blocks arrive with their headings
+already filled in — the first thing somebody does should not make the page worse
+than before they touched it.
+
+**And a meet now says which sports it runs.** This was the one that reads as
+carelessness from the outside: a swimming championship was being offered a water
+polo draw and an open water course to lay out. The reason was that nothing ever
+asked. `disciplines` was inferred from whatever events happened to exist, and
+the create form had no such field at all — so the answer was always "all of
+them, just in case".
+
+The form asks now, ticked for swimming, and the overview lets it change later.
+The tabs follow: Tournament wants water polo, Open water wants open water,
+Qualifying wants a timed sport. A meet that has declared nothing keeps
+everything, so a half-built competition does not hide the pane somebody is on
+their way to fill in, and a meet created before the question existed still knows
+what it runs from the events it has — upgrading does not take an existing meet's
+own programme out of its own tabs. A sport with events on the programme cannot
+be unticked: dropping it would take the squad quotas and the judge counts with
+it, so the refusal names the sport instead.
+
+That last change broke one check, and the break was the useful part: applying a
+programme template skipped any discipline that already had a row, meaning "do
+not overwrite somebody's numbers". A declared-but-unset row is not somebody's
+numbers, so the template now fills in a blank row and still leaves a filled one
+alone.
 
 ### The review sheet as a workbook — 1,191 checks
 The CSV the review flow wrote would not open. That is the whole failure: a file

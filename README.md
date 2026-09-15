@@ -292,6 +292,27 @@ rather than showing an empty table. The timetable and the start lists, though,
 go public with the page — those are what a family reads the week before, when no
 result exists yet.
 
+### The front page is the administrator's
+
+A meet's page is arranged by the staff running that meet. The **landing page**
+is not any meet's — it is the front door of the company, it outlives every
+championship on it, and the person who should be changing it is not the person
+running a session on a Tuesday. So it has a page of its own at `/site.html`,
+open to administrators only, and it is a separate thing from
+**Competition → Public page**.
+
+It takes most of the same blocks — a hero banner, words, a photograph, a
+gallery, a video, sponsors — plus two that only mean something on a front page:
+**Championships**, the grid of meets whose own pages are up, and **Taking part**,
+the panel that sends federations and customers to sign in. It does not take a
+medal tally or a timetable, because those belong to a meet.
+
+Until an administrator adds a block, the page shows the arrangement it shipped
+with: the championships, then the panel. Adding one block makes the page theirs
+from then on. The banner's headline, the line under it and the accent colour are
+set on the same screen; leave the headline blank and it uses the name of the
+system, leave the tagline blank and it says what is racing today.
+
 ### What is safe about it
 
 This is the part of the system a stranger can reach without any credential at
@@ -343,6 +364,17 @@ are marked as data, and three checks in the suite keep them that way.
 
 Training camps are ordinary orders. A sanctioned competition is switched on
 separately and carries what a sanctioned event needs:
+
+- **A meet says which sports it runs, and the screens follow.** Swimming, open
+  water, diving, artistic, water polo, masters — ticked when the meet is
+  created and changeable afterwards on its overview. The tabs a meet shows are
+  decided by that, so a swimming championship is not offered a water polo draw
+  or an open water course to lay out. It used to be inferred from whatever
+  events happened to exist, which is why every meet was offered everything:
+  nothing had ever been asked, so nothing could be answered. A meet created
+  before the question existed still knows what it runs, from the events it has.
+  A sport with events on the programme cannot be unticked until those events go
+  — dropping it would take the squad quotas and judge counts with it.
 
 - **The meet says which rules it ran under.** Each competition records a rules
   edition — it defaults to *World Aquatics Competition Regulations, in force
@@ -1592,8 +1624,8 @@ existed are brought into the hash chain. Upgrading never means `--reset` — the
 database from the first version of this file opens in the current one with its
 orders, users and payments intact.
 
-Pages: `/` (the public landing page), `/live.html` (one championship's public
-page), `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
+Pages: `/` (the public landing page), `/site.html` (where an administrator
+edits it), `/live.html` (one championship's public page), `/login.html`, `/orders.html` (customer), `/staff.html` (queue),
 `/order.html` (detail), `/dashboard.html`, `/invoices.html`, `/vendors.html`,
 `/catalogue.html` (price list), `/team.html` (accounts), `/account.html`,
 `/verify.html` (public receipt check), `/sheet.html` (printable operations

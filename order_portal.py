@@ -451,6 +451,40 @@ CREATE TABLE IF NOT EXISTS public_blocks (
     created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- The landing page. Its own tables rather than a competition_id that is
+-- allowed to be null on the meet's: the front page belongs to the company, not
+-- to any championship, and a null foreign key that means "the site" is the kind
+-- of cleverness that reads fine today and traps somebody later.
+CREATE TABLE IF NOT EXISTS site_settings (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    headline       TEXT,
+    tagline        TEXT,
+    accent_colour  TEXT,
+    hero_media_id  INTEGER REFERENCES attachments(id),
+    updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS site_blocks (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind           TEXT NOT NULL,
+    heading        TEXT,
+    body           TEXT,
+    media_id       INTEGER REFERENCES attachments(id),
+    link_url       TEXT,
+    settings       TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0,
+    is_visible     INTEGER NOT NULL DEFAULT 1,
+    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS site_media (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    block_id       INTEGER NOT NULL REFERENCES site_blocks(id) ON DELETE CASCADE,
+    attachment_id  INTEGER NOT NULL REFERENCES attachments(id),
+    caption        TEXT,
+    sort_order     INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS public_media (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     block_id       INTEGER NOT NULL REFERENCES public_blocks(id) ON DELETE CASCADE,
@@ -1455,6 +1489,8 @@ CREATE INDEX IF NOT EXISTS idx_visa_rules_country ON visa_rules(country);
 CREATE INDEX IF NOT EXISTS idx_standards_competition ON qualifying_standards(competition_id);
 CREATE INDEX IF NOT EXISTS idx_training_venues ON training_venues(competition_id);
 CREATE INDEX IF NOT EXISTS idx_public_blocks ON public_blocks(competition_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_site_blocks ON site_blocks(sort_order);
+CREATE INDEX IF NOT EXISTS idx_site_media ON site_media(block_id);
 CREATE INDEX IF NOT EXISTS idx_public_media ON public_media(block_id);
 CREATE INDEX IF NOT EXISTS idx_news_competition ON news_items(competition_id);
 CREATE INDEX IF NOT EXISTS idx_training_slots ON training_slots(competition_id, slot_date);
@@ -7596,9 +7632,7 @@ def competition_to_json(conn, row, detail=False):
                   (SELECT COUNT(*) FROM attachments WHERE competition_id = c.id AND kind = 'regulation') AS regulations
            FROM competitions c WHERE c.id = ?""", (row["id"],)).fetchone()
     data["counts"] = dict(counts)
-    data["disciplines"] = [r["discipline"] for r in conn.execute(
-        "SELECT DISTINCT discipline FROM competition_events WHERE competition_id = ? ORDER BY discipline",
-        (row["id"],))]
+    data["disciplines"] = disciplines_of(conn, row["id"])
     if detail:
         data["regulations"] = [attachment_to_json(a) for a in conn.execute(
             "SELECT * FROM attachments WHERE competition_id = ? AND kind = 'regulation' ORDER BY id DESC",
@@ -7679,6 +7713,70 @@ def list_competitions():
                     "disciplines": DISCIPLINES, "can_create": is_staff(user)})
 
 
+def disciplines_of(conn, competition_id):
+    """Which sports this meet actually runs.
+
+    Declared when the meet is created and kept in competition_disciplines. It
+    used to be inferred from whatever events happened to exist, which is why a
+    swimming championship was being offered a water polo draw: nothing had ever
+    been asked, so nothing could be answered.
+
+    A meet made before the question was asked has no declaration, so what it has
+    events in still counts — otherwise upgrading would take every existing
+    meet's own programme out of its own tabs.
+    """
+    declared = {row["discipline"] for row in conn.execute(
+        "SELECT discipline FROM competition_disciplines WHERE competition_id = ?",
+        (competition_id,))}
+    from_events = {row["discipline"] for row in conn.execute(
+        "SELECT DISTINCT discipline FROM competition_events WHERE competition_id = ?",
+        (competition_id,))}
+    return sorted((declared | from_events) & set(DISCIPLINES))
+
+
+def set_disciplines(conn, competition_id, wanted):
+    """Declare the sports a meet runs. Refuses an empty list."""
+    if not isinstance(wanted, list) or not wanted:
+        raise ApiError("A competition runs at least one discipline")
+    unknown = [d for d in wanted if d not in DISCIPLINES]
+    if unknown:
+        raise ApiError(f"Not a discipline: {', '.join(unknown)}")
+    keep = set(wanted)
+    # Dropping a discipline throws away the quotas and judge counts set against
+    # it, so a discipline with events in it is not dropped silently.
+    has_events = {row["discipline"] for row in conn.execute(
+        "SELECT DISTINCT discipline FROM competition_events WHERE competition_id = ?",
+        (competition_id,))}
+    orphaned = sorted(has_events - keep)
+    if orphaned:
+        raise ApiError("Take the events out first — there are still "
+                       + ", ".join(DISCIPLINES[d]["label"] for d in orphaned)
+                       + " events on the programme")
+    conn.execute("DELETE FROM competition_disciplines WHERE competition_id = ? "
+                 f"AND discipline NOT IN ({','.join('?' * len(keep))})",
+                 [competition_id] + sorted(keep))
+    for discipline in sorted(keep):
+        conn.execute(
+            "INSERT INTO competition_disciplines (competition_id, discipline) "
+            "SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM competition_disciplines "
+            "WHERE competition_id = ? AND discipline = ?)",
+            (competition_id, discipline, competition_id, discipline))
+
+
+@app.put("/api/competitions/<int:competition_id>/disciplines")
+@require_auth
+@require_role(*STAFF_ROLES)
+def replace_competition_disciplines(competition_id):
+    """Change which sports a meet runs, after it has been created."""
+    conn = db()
+    load_competition(conn, competition_id)
+    set_disciplines(conn, competition_id, body().get("disciplines"))
+    audit(conn, "competition.disciplines", "competition", competition_id,
+          ", ".join(disciplines_of(conn, competition_id)))
+    conn.commit()
+    return jsonify({"disciplines": disciplines_of(conn, competition_id)})
+
+
 @app.post("/api/competitions")
 @require_auth
 @require_role(*STAFF_ROLES)
@@ -7708,6 +7806,11 @@ def create_competition():
          clean_text(data.get("rules_edition"), max_length=200) or DEFAULT_RULES_EDITION,
          g.current_user["sub"]))
     competition_id = cur.lastrowid
+    # Which sports this meet runs, said once and at the start. A caller that
+    # does not say is taken to mean swimming, because that is what nearly every
+    # meet is and a competition with no discipline at all cannot hold a
+    # programme, a start list or a result.
+    set_disciplines(conn, competition_id, data.get("disciplines") or ["swimming"])
     # Accreditation categories are the same across aquatics events; seed them
     # so nobody starts from an empty page, and let staff edit after.
     seed_designations(conn, competition_id)
@@ -12669,6 +12772,32 @@ PUBLIC_BLOCKS = {
     "sponsors": {"label": "Sponsors", "about": "A row of logos.",
                  "media": "many", "body": True},
 }
+# The landing page takes most of the same blocks, minus the ones that only mean
+# something inside a meet (a medal tally, a timetable), plus two that only mean
+# something on the front page: the grid of championships, and the panel that
+# tells somebody taking part where to sign in.
+SITE_BLOCKS = {
+    "hero": {"label": "Hero", "about": "The banner across the top, with the name over it.",
+             "media": "one", "body": True},
+    "text": {"label": "Words", "about": "A heading and a few paragraphs.",
+             "media": "none", "body": True},
+    # The two that carry a heading of their own: added without one they would
+    # take the page's headings away, and the first thing an administrator does
+    # should not make the page worse than before they touched it.
+    "meets": {"label": "Championships", "about": "The grid of meets whose pages are up.",
+              "media": "none", "body": True, "heading": "Championships"},
+    "signin": {"label": "Taking part", "about": "The panel for federations and customers.",
+               "media": "none", "body": True, "heading": "Taking part?"},
+    "photo": {"label": "Photograph", "about": "One picture with a caption.",
+              "media": "one", "body": True},
+    "gallery": {"label": "Gallery", "about": "Several pictures in a grid.",
+                "media": "many", "body": False},
+    "video": {"label": "Video", "about": "A clip from YouTube or Vimeo.",
+              "media": "none", "body": True, "link": True},
+    "sponsors": {"label": "Sponsors", "about": "A row of logos.",
+                 "media": "many", "body": True},
+}
+
 # A block that shows results shows nothing until results are published, whatever
 # the page itself is doing — the page can be up months early with a countdown
 # and a photograph while the racing has not happened.
@@ -12719,9 +12848,14 @@ def public_media_url(attachment_id):
     return f"/public/media/{attachment_id}" if attachment_id else None
 
 
-def block_to_json(conn, row, published):
-    """One block, as the public page needs it."""
-    spec = PUBLIC_BLOCKS.get(row["kind"], {})
+def block_to_json(conn, row, published, media_table="public_media", kinds=None):
+    """One block, as the page it is on needs it.
+
+    Shared by a meet's page and the landing page. They differ in two ways and
+    only two: which kinds of block they allow, and which table their galleries
+    live in — so those are arguments rather than a second copy of this.
+    """
+    spec = (kinds or PUBLIC_BLOCKS).get(row["kind"], {})
     settings = {}
     if row["settings"]:
         try:
@@ -12745,7 +12879,7 @@ def block_to_json(conn, row, published):
         out["gallery"] = [
             {"id": m["id"], "url": public_media_url(m["attachment_id"]), "caption": m["caption"]}
             for m in conn.execute(
-                "SELECT * FROM public_media WHERE block_id = ? ORDER BY sort_order, id",
+                f"SELECT * FROM {media_table} WHERE block_id = ? ORDER BY sort_order, id",
                 (row["id"],))]
     if row["kind"] == "video":
         host, embed = video_embed(row["link_url"])
@@ -12763,6 +12897,17 @@ def public_media_is_public(conn, attachment_id):
     without a login only if a visible block, a gallery entry, a news item or a
     competition's own hero points at it, and the meet's page is published.
     """
+    # The landing page is always up, so a picture placed on a visible block of
+    # it — or set as its banner — is public for that reason alone.
+    if conn.execute(
+            """SELECT 1 FROM site_blocks b WHERE b.is_visible = 1 AND b.media_id = :a
+               UNION ALL
+               SELECT 1 FROM site_blocks b JOIN site_media m ON m.block_id = b.id
+               WHERE b.is_visible = 1 AND m.attachment_id = :a
+               UNION ALL
+               SELECT 1 FROM site_settings s WHERE s.hero_media_id = :a
+               LIMIT 1""", {"a": attachment_id}).fetchone():
+        return True
     return bool(conn.execute(
         """SELECT 1 FROM competitions c WHERE c.public_page = 1 AND (
                 c.hero_media_id = :a
@@ -12799,6 +12944,273 @@ def public_competition_card(row):
         "results_published": bool(row["results_published"]),
         "status": row["status"],
     }
+
+
+def site_settings(conn):
+    """The landing page's own settings, made on first use.
+
+    A single row rather than a key/value table: there are five of them, they are
+    all set at once on one screen, and a row with named columns is the thing a
+    person reading this file can see the shape of.
+    """
+    row = conn.execute("SELECT * FROM site_settings WHERE id = 1").fetchone()
+    if not row:
+        conn.execute("INSERT INTO site_settings (id) VALUES (1)")
+        conn.commit()
+        row = conn.execute("SELECT * FROM site_settings WHERE id = 1").fetchone()
+    return row
+
+
+def site_page_json(conn, include_hidden=False):
+    where = "" if include_hidden else "WHERE is_visible = 1"
+    settings = site_settings(conn)
+    blocks = [block_to_json(conn, row, True, media_table="site_media", kinds=SITE_BLOCKS)
+              for row in conn.execute(
+                  f"SELECT * FROM site_blocks {where} ORDER BY sort_order, id")]
+    return {
+        "headline": settings["headline"], "tagline": settings["tagline"],
+        "accent_colour": settings["accent_colour"],
+        "hero": public_media_url(settings["hero_media_id"]),
+        "blocks": blocks,
+    }
+
+
+@app.get("/api/public/home")
+def public_home():
+    """The front page: what the administrator arranged, and the meets.
+
+    The meets come along because the championships grid is a block on this page
+    rather than a page of its own, and a block that has to go and fetch its own
+    contents is a second round trip for the one thing everybody came for.
+    """
+    conn = db()
+    rows = conn.execute(
+        """SELECT * FROM competitions WHERE public_page = 1
+           ORDER BY start_date IS NULL, start_date DESC, id DESC""").fetchall()
+    today = date.today().isoformat()
+    cards = [public_competition_card(row) for row in rows]
+    for card in cards:
+        if card["start_date"] and card["end_date"]:
+            card["when"] = ("now" if card["start_date"] <= today <= card["end_date"]
+                            else "past" if card["end_date"] < today else "soon")
+        else:
+            card["when"] = "soon"
+    return jsonify({
+        "site": site_page_json(conn),
+        "items": cards,
+        "on_now": [c for c in cards if c["when"] == "now"],
+        "company": {"name": COMPANY["name"], "email": COMPANY["email"]},
+        "system": {"name": SYSTEM["name"], "short": SYSTEM["short"]},
+    })
+
+
+# ---- the landing page, as the administrator edits it --------------------------
+#
+# Admin rather than staff, and on a page of its own rather than inside a
+# competition, because it is not any competition's: it is the front door of the
+# company, it outlives every meet on it, and the person who should be changing
+# it is not the person running a session on a Tuesday.
+
+
+@app.get("/api/site/page")
+@require_auth
+@require_role("admin")
+def get_site_page():
+    conn = db()
+    page = site_page_json(conn, include_hidden=True)
+    page["kinds"] = [{"code": code, **spec} for code, spec in SITE_BLOCKS.items()]
+    page["url"] = "/"
+    return jsonify(page)
+
+
+@app.patch("/api/site/page")
+@require_auth
+@require_role("admin")
+def update_site_page():
+    conn = db()
+    site_settings(conn)
+    data = body()
+    fields, args = [], []
+    if "headline" in data:
+        fields.append("headline = ?")
+        args.append(clean_text(data.get("headline"), max_length=160) or None)
+    if "tagline" in data:
+        fields.append("tagline = ?")
+        args.append(clean_text(data.get("tagline"), max_length=300) or None)
+    if "accent_colour" in data:
+        colour = (clean_text(data.get("accent_colour"), max_length=9) or "").strip()
+        if colour and not re.fullmatch(r"#[0-9A-Fa-f]{6}", colour):
+            raise ApiError("A colour is a hex value like #0C5C61")
+        fields.append("accent_colour = ?")
+        args.append(colour or None)
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE site_settings SET {', '.join(fields)}, "
+                 f"updated_at = datetime('now') WHERE id = 1", args)
+    audit(conn, "site.settings", "site", 1, "")
+    conn.commit()
+    return get_site_page()
+
+
+@app.post("/api/site/page/blocks")
+@require_auth
+@require_role("admin")
+def add_site_block():
+    conn = db()
+    data = body()
+    kind = (data.get("kind") or "").strip()
+    if kind not in SITE_BLOCKS:
+        raise ApiError(f"A block on the front page is one of: {', '.join(SITE_BLOCKS)}")
+    link = clean_text(data.get("link_url"), max_length=500) or None
+    if kind == "video" and link and not video_embed(link)[0]:
+        raise ApiError("A video has to be a YouTube or Vimeo link")
+    last = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), 0) AS n FROM site_blocks").fetchone()["n"]
+    conn.execute(
+        """INSERT INTO site_blocks (kind, heading, body, link_url, settings, sort_order)
+           VALUES (?,?,?,?,?,?)""",
+        (kind, clean_text(data.get("heading"), max_length=160)
+         or SITE_BLOCKS[kind].get("heading"),
+         clean_text(data.get("body"), max_length=6000) or None, link,
+         json.dumps(data.get("settings") or {}), last + 10))
+    block_id = conn.execute("SELECT last_insert_rowid() AS id").fetchone()["id"]
+    audit(conn, "site.block.add", "site", 1, kind)
+    conn.commit()
+    row = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, row, True, media_table="site_media",
+                                 kinds=SITE_BLOCKS)), 201
+
+
+@app.patch("/api/site-blocks/<int:block_id>")
+@require_auth
+@require_role("admin")
+def update_site_block(block_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the front page")
+    data = body()
+    fields, args = [], []
+    if "heading" in data:
+        fields.append("heading = ?")
+        args.append(clean_text(data.get("heading"), max_length=160) or None)
+    if "body" in data:
+        fields.append("body = ?")
+        args.append(clean_text(data.get("body"), max_length=6000) or None)
+    if "link_url" in data:
+        link = clean_text(data.get("link_url"), max_length=500) or None
+        if row["kind"] == "video" and link and not video_embed(link)[0]:
+            raise ApiError("A video has to be a YouTube or Vimeo link")
+        fields.append("link_url = ?")
+        args.append(link)
+    if "is_visible" in data:
+        fields.append("is_visible = ?")
+        args.append(1 if data["is_visible"] else 0)
+    if not fields:
+        raise ApiError("Nothing to change")
+    conn.execute(f"UPDATE site_blocks SET {', '.join(fields)} WHERE id = ?",
+                 args + [block_id])
+    audit(conn, "site.block", "site", 1, f"block {block_id}")
+    conn.commit()
+    after = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, after, True, media_table="site_media",
+                                 kinds=SITE_BLOCKS))
+
+
+@app.delete("/api/site-blocks/<int:block_id>")
+@require_auth
+@require_role("admin")
+def delete_site_block(block_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the front page")
+    conn.execute("DELETE FROM site_media WHERE block_id = ?", (block_id,))
+    conn.execute("DELETE FROM site_blocks WHERE id = ?", (block_id,))
+    audit(conn, "site.block.delete", "site", 1, row["kind"])
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.put("/api/site/page/order")
+@require_auth
+@require_role("admin")
+def reorder_site_page():
+    """The whole running order at once, for the same reason a meet's page is."""
+    conn = db()
+    wanted = body().get("blocks") or []
+    mine = {row["id"] for row in conn.execute("SELECT id FROM site_blocks")}
+    if set(wanted) != mine:
+        raise ApiError("Send every block of the front page exactly once, "
+                       "in the order you want it")
+    for position, block_id in enumerate(wanted, start=1):
+        conn.execute("UPDATE site_blocks SET sort_order = ? WHERE id = ?",
+                     (position * 10, block_id))
+    audit(conn, "site.order", "site", 1, f"{len(wanted)} block(s)")
+    conn.commit()
+    return get_site_page()
+
+
+@app.post("/api/site-blocks/<int:block_id>/media")
+@require_auth
+@require_role("admin")
+def add_site_block_media(block_id):
+    conn = db()
+    row = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    if not row:
+        raise NotFound("That block isn't on the front page")
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("A page takes a picture — JPEG, PNG, WebP, GIF or SVG")
+    spec = SITE_BLOCKS.get(row["kind"], {})
+    if spec.get("media") == "many":
+        last = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) AS n FROM site_media WHERE block_id = ?",
+            (block_id,)).fetchone()["n"]
+        conn.execute(
+            "INSERT INTO site_media (block_id, attachment_id, caption, sort_order) "
+            "VALUES (?,?,?,?)",
+            (block_id, stored["id"], clean_text(request.form.get("caption"), max_length=200)
+             or None, last + 10))
+    else:
+        conn.execute("UPDATE site_blocks SET media_id = ? WHERE id = ?",
+                     (stored["id"], block_id))
+    audit(conn, "site.media", "site", 1, stored["filename"])
+    conn.commit()
+    after = conn.execute("SELECT * FROM site_blocks WHERE id = ?", (block_id,)).fetchone()
+    return jsonify(block_to_json(conn, after, True, media_table="site_media",
+                                 kinds=SITE_BLOCKS)), 201
+
+
+@app.delete("/api/site-media/<int:media_id>")
+@require_auth
+@require_role("admin")
+def delete_site_media(media_id):
+    conn = db()
+    if not conn.execute("SELECT 1 FROM site_media WHERE id = ?", (media_id,)).fetchone():
+        raise NotFound("That picture isn't on the front page")
+    conn.execute("DELETE FROM site_media WHERE id = ?", (media_id,))
+    conn.commit()
+    return jsonify({"deleted": True})
+
+
+@app.post("/api/site/page/hero")
+@require_auth
+@require_role("admin")
+def set_site_hero():
+    conn = db()
+    site_settings(conn)
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("A banner takes a picture — JPEG, PNG, WebP, GIF or SVG")
+    conn.execute("UPDATE site_settings SET hero_media_id = ? WHERE id = 1", (stored["id"],))
+    audit(conn, "site.hero", "site", 1, stored["filename"])
+    conn.commit()
+    return jsonify({"hero": public_media_url(stored["id"])}), 201
 
 
 @app.get("/api/public/meets")
@@ -16307,13 +16719,28 @@ def apply_template(competition_id):
              template["as_of_date"], order)).lastrowid
 
     for discipline, (total, athletes, officials, shared) in template["limits"].items():
-        if conn.execute("SELECT 1 FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
-                        (competition_id, discipline)).fetchone():
+        existing = conn.execute(
+            "SELECT * FROM competition_disciplines WHERE competition_id = ? AND discipline = ?",
+            (competition_id, discipline)).fetchone()
+        # A row that already carries numbers is somebody's decision and the
+        # template does not overwrite it. A row with nothing in it is only the
+        # meet saying it runs this sport, which is exactly what the template is
+        # here to fill in.
+        if existing and any(existing[field] is not None
+                            for field in ("max_total", "max_athletes", "max_officials")):
             continue
-        conn.execute(
-            """INSERT INTO competition_disciplines (competition_id, discipline, max_total, max_athletes,
-                   max_officials, officials_count_in_total) VALUES (?,?,?,?,?,?)""",
-            (competition_id, discipline, total, athletes, officials, 1 if shared else 0))
+        if existing:
+            conn.execute(
+                """UPDATE competition_disciplines SET max_total = ?, max_athletes = ?,
+                       max_officials = ?, officials_count_in_total = ?
+                   WHERE id = ?""",
+                (total, athletes, officials, 1 if shared else 0, existing["id"]))
+        else:
+            conn.execute(
+                """INSERT INTO competition_disciplines (competition_id, discipline, max_total,
+                       max_athletes, max_officials, officials_count_in_total)
+                   VALUES (?,?,?,?,?,?)""",
+                (competition_id, discipline, total, athletes, officials, 1 if shared else 0))
 
     added, sort_order = 0, conn.execute(
         "SELECT COALESCE(MAX(sort_order), 0) AS n FROM competition_events WHERE competition_id = ?",
@@ -25717,6 +26144,18 @@ TRANSLATIONS = {
         "Course: SCM · Currency: USD": "ประเภทสระ: SCM · สกุลเงิน: USD",
         "Course: LCM · Currency: THB": "ประเภทสระ: LCM · สกุลเงิน: THB",
         "Course: SCM · Currency: THB": "ประเภทสระ: SCM · สกุลเงิน: THB",
+        "The front page": "หน้าแรกของระบบ",
+        "The banner": "แบนเนอร์",
+        "Choose the banner photograph": "เลือกภาพแบนเนอร์หน้าแรก",
+        "One line under it": "ข้อความหนึ่งบรรทัดใต้แบนเนอร์",
+        "Which sports": "ชนิดกีฬาที่จัด",
+        "Which sports is it?": "การแข่งขันนี้มีกีฬาชนิดใด",
+        "The rest": "รายการอื่น",
+        "What somebody sees at the address of this system before they sign in.":
+            "สิ่งที่ผู้เข้าชมเห็นเมื่อเปิดระบบนี้ก่อนเข้าสู่ระบบ",
+        "What this meet runs, and what it is offered":
+            "กีฬาที่การแข่งขันนี้จัด และเมนูที่จะแสดง",
+        "Across the top of the page": "ด้านบนสุดของหน้า",
         "Switch to English": "Switch to English",
         "Switch to ไทย": "เปลี่ยนเป็นภาษาไทย",
     },
@@ -25897,6 +26336,10 @@ body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-
 .pub-news .pub-news-body { padding: 16px 18px; }
 .pub-news h3 { margin: 0 0 6px; font-size: 19px; color: var(--ink); font-weight: 600; }
 .pub-news time { font-size: 13px; color: var(--muted); }
+.pick-row { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 4px; }
+.pick-row label { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-weight: 400; }
+.pub-subhead { font-size: 15px; color: var(--muted); font-weight: 600; margin: 18px 0 10px;
+  text-transform: uppercase; letter-spacing: .06em; }
 .pub-meets { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
   gap: 18px; }
 .pub-meet { display: block; color: inherit; text-decoration: none; border-radius: 10px;
@@ -26325,7 +26768,15 @@ function setToken(token) { localStorage.setItem(TOKEN_KEY, token); }
 function clearToken() { localStorage.removeItem(TOKEN_KEY); }
 
 async function api(path, options = {}) {
-  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  // A FormData body must NOT carry a Content-Type of ours: only the browser
+  // knows the multipart boundary it is about to generate, and a request that
+  // says application/json while carrying multipart arrives at Flask as a body
+  // it cannot parse — so request.files is empty and the upload is refused with
+  // "No file was uploaded". Every upload routed through here was failing that
+  // way while the server-side tests, which post multipart directly, passed.
+  const sendingForm = typeof FormData !== "undefined" && options.body instanceof FormData;
+  const headers = { ...(sendingForm ? {} : { "Content-Type": "application/json" }),
+                    ...(options.headers || {}) };
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
   // So a refusal comes back in the language the screen is already in.
@@ -26545,7 +26996,10 @@ function navLinksFor(user) {
     const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
                    ["/results.html", "Results"], ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"],
                    ["/finance.html", "Finance"], ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
-    if (user.role === "admin") links.push(["/accounts.html", "Accounts"]);
+    if (user.role === "admin") {
+      links.push(["/site.html", "Front page"]);
+      links.push(["/accounts.html", "Accounts"]);
+    }
     return links;
   }
   // A customer sees the part of the portal they came for. Money and history
@@ -29451,6 +29905,11 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
         <div><label for="c-organiser">Organiser</label><input id="c-organiser" type="text" value="Thailand Aquatics Sports Association" /></div>
         <div><label for="c-contact">Contact email</label><input id="c-contact" type="email" /></div>
       </div>
+      <label style="margin-top:14px;">Which sports is it?</label>
+      <div class="muted" style="font-size:12.5px;margin-bottom:6px;">Tick one for a single-sport
+        meet, or several for a multi-sport championship. The tabs a meet shows follow this, so a
+        swimming championship is not offered a water polo draw.</div>
+      <div id="c-disciplines" class="pick-row"></div>
       <div class="actions"><button class="primary small" id="save-btn">Create</button>
         <button class="small" id="cancel-btn">Cancel</button></div>
       <div id="form-error" class="field-error" style="display:none"></div>
@@ -29491,6 +29950,11 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
     async function load() {
       data = await api("/api/competitions");
       if (!data) return;
+      if (isStaff(user) && !$("c-disciplines").children.length) {
+        $("c-disciplines").innerHTML = Object.entries(data.disciplines || {})
+          .map(([code, spec]) => `<label><input type="checkbox" value="${esc(code)}"
+            ${code === "swimming" ? "checked" : ""} /> ${esc(spec.label)}</label>`).join("");
+      }
       render();
     }
 
@@ -29503,19 +29967,27 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
 
     $("add-btn").addEventListener("click", () => show("form-card", true));
     $("cancel-btn").addEventListener("click", () => show("form-card", false));
+    function pickedDisciplines() {
+      return [...document.querySelectorAll("#c-disciplines input:checked")].map((i) => i.value);
+    }
+
     $("save-btn").addEventListener("click", () => guard("form-error", async () => {
+      const disciplines = pickedDisciplines();
+      if (!disciplines.length) throw new Error("Tick at least one sport");
       const comp = await api("/api/competitions", { method: "POST", body: JSON.stringify({
         name: $("c-name").value, short_name: $("c-short").value, venue: $("c-venue").value,
         city: $("c-city").value, course: $("c-course").value, currency: $("c-currency").value,
         start_date: $("c-start").value, end_date: $("c-end").value, entry_deadline: $("c-deadline").value,
         sanctioning_body: $("c-body").value, organiser: $("c-organiser").value,
-        contact_email: $("c-contact").value }) });
+        contact_email: $("c-contact").value, disciplines }) });
       window.location.href = `/competition.html?id=${comp.id}`;
     }));
 
     (async () => {
       user = await requireAuth(); if (!user) return;
       renderTopbar(user, "/competitions.html");
+      // The list call already carries the disciplines, so the picker is built
+      // from what the page has rather than fetched a second time.
       show("add-btn", isStaff(user));
       if (isStaff(user)) $("add-btn").style.display = "inline-block";
       show("code-card", !isStaff(user));
@@ -29594,7 +30066,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <button data-pane="teams">Teams</button>
       <button data-pane="timetable">Timetable</button>
       <button data-pane="tournament">Tournament</button>
-      <button data-pane="openwater" id="tab-openwater" style="display:none;">Open water</button>
+      <button data-pane="openwater" id="tab-openwater">Open water</button>
       <button data-pane="transport">Transport</button>
       <button data-pane="visas">Visas</button>
       <button data-pane="meals">Meals</button>
@@ -29608,6 +30080,17 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
     <div id="pane-overview">
       <div class="card"><h2>Ready to invite teams?</h2><div id="readiness"></div></div>
+      <div class="card section-title">
+        <div class="card-head"><h2>Which sports</h2>
+          <span class="muted">What this meet runs, and what it is offered</span></div>
+        <p class="muted" style="margin-top:-6px;">Tick the sports this championship actually runs.
+          The tabs follow it, so nobody running a swimming meet is asked to make a water polo draw.
+          A sport with events already on the programme cannot be unticked until those events go.</p>
+        <div id="disc-pick" class="pick-row"></div>
+        <div class="actions"><button class="small primary" id="disc-save">Save</button>
+          <span class="muted" id="disc-said"></span></div>
+        <div id="disc-error" class="field-error" style="display:none"></div>
+      </div>
       <div class="card section-title">
         <div class="card-head"><h2>Rules &amp; regulations</h2><span class="muted">The document everything else follows</span></div>
         <div id="regulations"></div>
@@ -30536,6 +31019,11 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div style="margin-top:10px;">${r.ready
           ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ready to invite teams</span>`
           : `<span class="muted">Codes can be issued once the regulation is on file and the programme, prices and accreditation categories are set.</span>`}</div>`;
+
+      const running = new Set(competition.disciplines || []);
+      $("disc-pick").innerHTML = Object.entries(meta.disciplines || {})
+        .map(([code, spec]) => `<label><input type="checkbox" value="${esc(code)}"
+          ${running.has(code) ? "checked" : ""} /> ${esc(spec.label)}</label>`).join("");
 
       $("rules-edition").value = competition.rules_edition || "";
       $("regulations").innerHTML = (competition.regulations || []).length === 0
@@ -31619,7 +32107,6 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     async function loadOpenWater() {
       try {
         const data = await api(`/api/competitions/${competitionId}/open-water`);
-        $("tab-openwater").style.display = data.items.length ? "" : "none";
         $("ow-note").textContent = data.items.length
           ? `${data.items.length} race(s) · ${data.ready} ready to start`
           : "The course, the water and the cover";
@@ -33042,6 +33529,15 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         + (result.until ? `, entries reopened for them until ${result.until}.` : "."));
     }));
 
+    $("disc-save").addEventListener("click", () => guard("disc-error", async () => {
+      const wanted = [...document.querySelectorAll("#disc-pick input:checked")].map((i) => i.value);
+      if (!wanted.length) throw new Error("A competition runs at least one sport");
+      await api(`/api/competitions/${competitionId}/disciplines`,
+                { method: "PUT", body: JSON.stringify({ disciplines: wanted }) });
+      $("disc-said").textContent = "Saved.";
+      await loadCompetition();
+    }));
+
     $("save-rules-btn").addEventListener("click", () => guard("reg-error", async () => {
       await api(`/api/competitions/${competitionId}`, { method: "PATCH",
         body: JSON.stringify({ rules_edition: $("rules-edition").value }) });
@@ -33172,7 +33668,33 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                       `competition-${competitionId}-start-lists.csv`);
       $("cards-link").href = `/cards.html?competition=${competitionId}`;
       $("results-link").href = `/results.html?id=${competitionId}`;
+      showTabsForDisciplines();
       renderOverview();
+    }
+
+    /* A swimming championship has no draw to make and no course to lay out, and
+       being offered both is how a system tells somebody it was not built for
+       the meet they are running. A tab here needs a sport the meet actually
+       runs; everything not listed belongs to every meet. */
+    const TAB_NEEDS = {
+      tournament: ["water_polo"],
+      openwater: ["open_water"],
+      qualifying: ["swimming", "open_water", "masters"],
+    };
+
+    function showTabsForDisciplines() {
+      const running = new Set(competition.disciplines || []);
+      Object.entries(TAB_NEEDS).forEach(([pane, needed]) => {
+        const tab = document.querySelector(`#tabs button[data-pane="${pane}"]`);
+        if (!tab) return;
+        // A meet that has declared nothing yet keeps everything, so a part-built
+        // competition does not hide the pane somebody is on their way to fill in.
+        const wanted = !running.size || needed.some((d) => running.has(d));
+        tab.style.display = wanted ? "" : "none";
+        if (!wanted && tab.classList.contains("active")) {
+          document.querySelector('#tabs button[data-pane="overview"]').click();
+        }
+      });
     }
 
     (async () => {
@@ -33211,9 +33733,12 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       $("matrix-discipline").value = defaultDiscipline();
       labelDisciplines();
       await loadMatrix();
-      // Open water gets a tab only when the programme has some; the load is
-      // what decides, so it runs once here rather than on the first click.
-      await loadOpenWater();
+      // Which tabs a meet shows is decided by the sports it declares, in
+      // loadCompetition above. The open water pane still loads once here so it
+      // is filled in before somebody clicks it.
+      if (document.querySelector('#tabs button[data-pane="openwater"]').style.display !== "none") {
+        await loadOpenWater();
+      }
     })();
   </script>
 </body></html>'''
@@ -35903,25 +36428,7 @@ HOME_TEMPLATE = r'''<!doctype html>
 
   <div class="pub-wrap">
     <div id="error" class="error-banner" style="display:none"></div>
-
-    <div class="pub-block" id="on-now-block" style="display:none;">
-      <h2>On now</h2>
-      <div id="on-now" class="pub-meets"></div>
-    </div>
-
-    <div class="pub-block">
-      <h2>Championships</h2>
-      <p class="muted" style="margin-top:-6px;">Results, medal tallies and what is on each day. No sign-in needed &mdash; these pages are for everyone.</p>
-      <div id="meets" class="pub-meets">Loading&hellip;</div>
-    </div>
-
-    <div class="pub-block">
-      <h2>Taking part?</h2>
-      <p class="muted">Federations and customers sign in to register a team, enter athletes, book rooms and travel, and see their invoices.</p>
-      <p><a class="btn primary" href="/login.html">Sign in</a>
-         <a class="btn small" href="/join.html">I have a registration code</a></p>
-    </div>
-
+    <div id="page">Loading&hellip;</div>
     <div class="pub-foot" id="foot"></div>
   </div>
 
@@ -35951,30 +36458,100 @@ HOME_TEMPLATE = r'''<!doctype html>
       </span></a>`;
   }
 
+  function meetsBlock(data, block) {
+    const live = data.on_now || [];
+    const rest = data.items.filter((m) => !live.some((l) => l.id === m.id));
+    const words = block && block.paragraphs && block.paragraphs.length
+      ? block.paragraphs.map((p) => `<p class="muted" data-no-i18n>${p}</p>`).join("")
+      : `<p class="muted" style="margin-top:-6px;">Results, medal tallies and what is on each day. No sign-in needed &mdash; these pages are for everyone.</p>`;
+    if (!live.length && !rest.length) {
+      return words + `<div class="empty-state">No championship pages are up yet.</div>`;
+    }
+    return words
+      + (live.length ? `<h3 class="pub-subhead">On now</h3>
+           <div class="pub-meets">${live.map(meetCard).join("")}</div>` : "")
+      + (rest.length ? `${live.length ? `<h3 class="pub-subhead">The rest</h3>` : ""}
+           <div class="pub-meets">${rest.map(meetCard).join("")}</div>` : "");
+  }
+
+  function signinBlock(block) {
+    const words = block && block.paragraphs && block.paragraphs.length
+      ? block.paragraphs.map((p) => `<p class="muted" data-no-i18n>${p}</p>`).join("")
+      : `<p class="muted">Federations and customers sign in to register a team, enter athletes, book rooms and travel, and see their invoices.</p>`;
+    return words + `<p><a class="btn primary" href="/login.html">Sign in</a>
+      <a class="btn small" href="/join.html">I have a registration code</a></p>`;
+  }
+
+  function siteBlockBody(data, block) {
+    switch (block.kind) {
+      case "meets": return meetsBlock(data, block);
+      case "signin": return signinBlock(block);
+      case "photo":
+        return `<figure class="pub-figure">${block.media
+            ? `<img src="${esc(block.media)}" alt="" />` : ""}
+          ${block.body ? `<figcaption data-no-i18n>${esc(block.body)}</figcaption>` : ""}</figure>`;
+      case "gallery":
+        return (block.gallery || []).length
+          ? `<div class="pub-gallery">${block.gallery.map((m) => `<img src="${esc(m.url)}"
+              alt="${esc(m.caption || "")}" title="${esc(m.caption || "")}" />`).join("")}</div>`
+          : `<div class="empty-state">No photographs yet.</div>`;
+      case "video":
+        return block.video_embed
+          ? `<div class="pub-embed"><iframe src="${esc(block.video_embed)}"
+              title="${esc(block.heading || "Video")}"
+              allow="accelerometer; encrypted-media; picture-in-picture"
+              allowfullscreen loading="lazy"></iframe></div>`
+          : `<div class="empty-state">That video link is not one we can show.</div>`;
+      case "sponsors":
+        return (block.gallery || []).length
+          ? `<div class="pub-sponsors">${block.gallery.map((m) => `<img src="${esc(m.url)}"
+              alt="${esc(m.caption || "")}" />`).join("")}</div>` : "";
+      default:
+        return (block.paragraphs || []).map((p) => `<p data-no-i18n>${p}</p>`).join("");
+    }
+  }
+
+  /* An administrator who has never opened the editor should still get a front
+     page that reads properly, so an empty block list means the arrangement the
+     system shipped with rather than an empty screen. */
+  const DEFAULT_BLOCKS = [{ id: "d1", kind: "meets", heading: "Championships" },
+                          { id: "d2", kind: "signin", heading: "Taking part?" }];
+
   async function load() {
+    let data;
     try {
-      const data = await publicGet("/api/public/meets");
-      const live = data.on_now || [];
-      show("on-now-block", live.length > 0);
-      $("on-now").innerHTML = live.map(meetCard).join("");
-      const rest = data.items.filter((m) => !live.some((l) => l.id === m.id));
-      $("meets").innerHTML = rest.length
-        ? rest.map(meetCard).join("")
-        : (live.length ? "" : `<div class="empty-state">No championship pages are up yet.</div>`);
-      const hero = live[0] || data.items[0];
-      $("banner").innerHTML = `<div class="pub-hero" ${hero && hero.hero
-        ? `style="background-image:url('${esc(hero.hero)}')"` : ""}>
-        <div class="pub-hero-inner">
-          ${live.length ? `<span class="pub-live">Racing today</span>` : ""}
-          <h1 data-no-i18n>${esc(data.system.name)}</h1>
-          <p class="pub-tagline">${live.length
+      data = await publicGet("/api/public/home");
+    } catch (e) { showError("error", e.message); $("page").innerHTML = ""; return; }
+
+    const site = data.site || {};
+    const live = data.on_now || [];
+    if (site.accent_colour) document.body.style.setProperty("--pub-accent", site.accent_colour);
+
+    const arranged = (site.blocks || []).filter((b) => b.kind !== "hero");
+    const blocks = arranged.length ? arranged : DEFAULT_BLOCKS;
+    const hero = (site.blocks || []).find((b) => b.kind === "hero");
+    const heroImage = site.hero || (hero && hero.media)
+      || ((live[0] || data.items[0] || {}).hero);
+
+    $("banner").innerHTML = `<div class="pub-hero" ${heroImage
+      ? `style="background-image:url('${esc(heroImage)}')"` : ""}>
+      <div class="pub-hero-inner">
+        ${live.length ? `<span class="pub-live">Racing today</span>` : ""}
+        <h1 data-no-i18n>${esc(site.headline || (hero && hero.heading) || data.system.name)}</h1>
+        <p class="pub-tagline">${site.tagline
+          ? `<span data-no-i18n>${esc(site.tagline)}</span>`
+          : (live.length
             ? `<span data-no-i18n>${esc(live[0].name)}</span> is on now — results as they are filed.`
-            : "Championship results, medal tallies and news."}</p>
-        </div></div>`;
-      $("foot").innerHTML = `${esc(data.company.name)} ·
-        <a href="mailto:${esc(data.company.email)}">${esc(data.company.email)}</a>`;
-      document.title = data.system.short;
-    } catch (e) { showError("error", e.message); }
+            : "Championship results, medal tallies and news.")}</p>
+      </div></div>`;
+
+    $("page").innerHTML = blocks.map((block) => `<section class="pub-block">
+      ${block.heading ? `<h2 data-no-i18n>${esc(block.heading)}</h2>` : ""}
+      ${siteBlockBody(data, block)}</section>`).join("");
+
+    $("foot").innerHTML = `${esc(data.company.name)} ·
+      <a href="mailto:${esc(data.company.email)}">${esc(data.company.email)}</a>`;
+    document.title = data.system.short;
   }
   load();
 </script>
@@ -36202,6 +36779,219 @@ LIVE_TEMPLATE = r'''<!doctype html>
 </body></html>
 '''
 
+
+SITE_TEMPLATE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Front page — /*SYSTEM_SHORT*/</title><style>/*STYLE_PLACEHOLDER*/</style></head>
+<body>
+  <div class="topbar"><div class="brand">/*SYSTEM_SHORT*/</div><div class="nav" id="topbar-nav"></div></div>
+  <div class="page">
+    <div class="page-head"><div><h1>The front page</h1>
+      <div class="muted">What somebody sees at the address of this system before they sign in.
+        It belongs to the company rather than to any one championship, so it is edited here.</div></div>
+      <div><a class="btn small" id="sp-view" href="/" target="_blank">Open it</a></div></div>
+    <div id="error" class="error-banner" style="display:none"></div>
+
+    <div class="card">
+      <div class="card-head"><h2>The banner</h2><span class="muted">Across the top of the page</span></div>
+      <div class="grid-2">
+        <div><label for="sp-headline">Headline</label>
+          <input id="sp-headline" type="text" maxlength="160"
+                 placeholder="Leave blank to use the name of the system" /></div>
+        <div><label for="sp-accent">Colour</label>
+          <input id="sp-accent" type="text" placeholder="#0C5C61" /></div>
+      </div>
+      <label for="sp-tagline">One line under it</label>
+      <input id="sp-tagline" type="text" maxlength="300"
+             placeholder="Leave blank and it says what is racing today" />
+      <div class="actions"><button class="small primary" id="sp-save">Save</button>
+        <span class="muted" id="sp-saved"></span></div>
+      <div class="toolbar" style="margin-top:10px;">
+        <input type="file" id="sp-hero-file" accept="image/*" />
+        <button class="small" id="sp-hero-btn">Choose the banner photograph</button>
+      </div>
+      <div id="sp-hero"></div>
+    </div>
+
+    <div class="card section-title">
+      <div class="card-head"><h2>Blocks</h2><span class="muted">Top to bottom, as the page reads</span></div>
+      <p class="muted" style="margin-top:-6px;">Until a block is added here the page uses the
+        arrangement it shipped with — the championships, then the panel for people taking part.
+        Add one and the page is yours from then on.</p>
+      <div class="toolbar">
+        <select id="sp-kind" class="grow"></select>
+        <button class="small primary" id="sp-add">Add block</button>
+      </div>
+      <div class="muted" id="sp-kind-about" style="font-size:12.5px;margin:-6px 0 10px;"></div>
+      <div id="sp-blocks"></div>
+    </div>
+  </div>
+  <script>/*API_JS_PLACEHOLDER*/</script>
+  <script>
+    let page = null;
+
+    async function loadSite() {
+      page = await api("/api/site/page");
+      if (!page) return;
+      $("sp-headline").value = page.headline || "";
+      $("sp-tagline").value = page.tagline || "";
+      $("sp-accent").value = page.accent_colour || "";
+      $("sp-hero").innerHTML = page.hero
+        ? `<img src="${esc(page.hero)}" alt="" style="max-width:520px;width:100%;border-radius:6px;margin-top:10px;" />`
+        : `<div class="muted" style="margin-top:8px;">No banner photograph yet. Without one the
+            page uses the colour, or the photograph of whatever is racing today.</div>`;
+      if (!$("sp-kind").options.length) {
+        $("sp-kind").innerHTML = page.kinds.map((k) =>
+          `<option value="${esc(k.code)}">${esc(k.label)}</option>`).join("");
+        describeKind();
+      }
+      renderBlocks();
+    }
+
+    function describeKind() {
+      const picked = (page.kinds || []).find((k) => k.code === $("sp-kind").value);
+      $("sp-kind-about").textContent = picked ? picked.about : "";
+    }
+
+    function blockCard(block, index, total) {
+      const spec = (page.kinds || []).find((k) => k.code === block.kind) || {};
+      const gallery = (block.gallery || []).map((m) => `
+        <span class="pp-thumb"><img src="${esc(m.url)}" alt="" />
+          <button class="small" data-media="${m.id}">Remove</button></span>`).join("");
+      return `<div class="card section-title" data-block="${block.id}">
+        <div class="card-head">
+          <h3>${esc(spec.label || block.kind)}${block.is_visible ? "" : " — hidden"}</h3>
+          <span class="nowrap">
+            <button class="small" data-move="up" ${index === 0 ? "disabled" : ""}>&uarr;</button>
+            <button class="small" data-move="down" ${index === total - 1 ? "disabled" : ""}>&darr;</button>
+            <button class="small" data-hide="1">${block.is_visible ? "Hide" : "Show"}</button>
+            <button class="small danger" data-remove="1">Delete</button>
+          </span></div>
+        <label>Heading</label>
+        <input type="text" data-field="heading" maxlength="160" value="${esc(block.heading || "")}" />
+        ${spec.body ? `<label>Words</label>
+          <textarea rows="3" data-field="body">${esc(block.body || "")}</textarea>` : ""}
+        ${spec.link ? `<label>Video link</label>
+          <input type="text" data-field="link_url" placeholder="https://www.youtube.com/watch?v=..."
+                 value="${esc(block.link_url || "")}" />` : ""}
+        ${block.kind === "meets" ? `<div class="muted" style="margin-top:8px;">The championships
+          fill themselves in. A meet appears here once its own page is turned on.</div>` : ""}
+        ${block.kind === "signin" ? `<div class="muted" style="margin-top:8px;">The two buttons —
+          sign in, and the registration code — are added under whatever you write.</div>` : ""}
+        ${spec.media && spec.media !== "none" ? `
+          <div class="toolbar" style="margin-top:10px;">
+            <input type="file" accept="image/*" data-file="1" />
+            <button class="small" data-upload="1">Add picture</button>
+          </div>
+          ${block.media ? `<img src="${esc(block.media)}" alt=""
+            style="max-width:320px;width:100%;border-radius:6px;" />` : ""}
+          ${gallery ? `<div class="pp-thumbs">${gallery}</div>` : ""}` : ""}
+        <div class="actions"><button class="small primary" data-save="1">Save this block</button>
+          <span class="muted" data-said="1"></span></div>
+      </div>`;
+    }
+
+    function renderBlocks() {
+      const blocks = page.blocks || [];
+      $("sp-blocks").innerHTML = blocks.length
+        ? blocks.map((b, i) => blockCard(b, i, blocks.length)).join("")
+        : `<div class="empty-state">Nothing added yet — the page is showing the arrangement it
+            shipped with.</div>`;
+      $("sp-blocks").querySelectorAll("[data-block]").forEach((card) => {
+        const id = Number(card.dataset.block);
+        const field = (name) => card.querySelector(`[data-field="${name}"]`);
+        const said = card.querySelector("[data-said]");
+        card.querySelector("[data-save]").addEventListener("click", () => guard("error", async () => {
+          const payload = {};
+          ["heading", "body", "link_url"].forEach((name) => {
+            if (field(name)) payload[name] = field(name).value;
+          });
+          await api(`/api/site-blocks/${id}`, { method: "PATCH", body: JSON.stringify(payload) });
+          said.textContent = "Saved.";
+          await loadSite();
+        }));
+        card.querySelector("[data-hide]").addEventListener("click", () => guard("error", async () => {
+          const block = page.blocks.find((b) => b.id === id);
+          await api(`/api/site-blocks/${id}`,
+                    { method: "PATCH", body: JSON.stringify({ is_visible: !block.is_visible }) });
+          await loadSite();
+        }));
+        card.querySelector("[data-remove]").addEventListener("click", () => guard("error", async () => {
+          if (!window.confirm("Take this block off the front page?")) return;
+          await api(`/api/site-blocks/${id}`, { method: "DELETE" });
+          await loadSite();
+        }));
+        card.querySelectorAll("[data-move]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("error", async () => {
+            const order = page.blocks.map((b) => b.id);
+            const at = order.indexOf(id);
+            const to = btn.dataset.move === "up" ? at - 1 : at + 1;
+            if (to < 0 || to >= order.length) return;
+            order.splice(to, 0, order.splice(at, 1)[0]);
+            await api("/api/site/page/order",
+                      { method: "PUT", body: JSON.stringify({ blocks: order }) });
+            await loadSite();
+          }));
+        });
+        const upload = card.querySelector("[data-upload]");
+        if (upload) {
+          upload.addEventListener("click", () => guard("error", async () => {
+            const file = card.querySelector("[data-file]").files[0];
+            if (!file) throw new Error("Pick a picture first");
+            const form = new FormData();
+            form.append("file", file);
+            await api(`/api/site-blocks/${id}/media`, { method: "POST", body: form });
+            await loadSite();
+          }));
+        }
+        card.querySelectorAll("[data-media]").forEach((btn) => {
+          btn.addEventListener("click", () => guard("error", async () => {
+            await api(`/api/site-media/${btn.dataset.media}`, { method: "DELETE" });
+            await loadSite();
+          }));
+        });
+      });
+    }
+
+    $("sp-kind").addEventListener("change", describeKind);
+
+    $("sp-save").addEventListener("click", () => guard("error", async () => {
+      await api("/api/site/page", { method: "PATCH", body: JSON.stringify({
+        headline: $("sp-headline").value, tagline: $("sp-tagline").value,
+        accent_colour: $("sp-accent").value }) });
+      $("sp-saved").textContent = "Saved.";
+      await loadSite();
+    }));
+
+    $("sp-add").addEventListener("click", () => guard("error", async () => {
+      await api("/api/site/page/blocks",
+                { method: "POST", body: JSON.stringify({ kind: $("sp-kind").value }) });
+      await loadSite();
+    }));
+
+    $("sp-hero-btn").addEventListener("click", () => guard("error", async () => {
+      const file = $("sp-hero-file").files[0];
+      if (!file) throw new Error("Pick a picture first");
+      const form = new FormData();
+      form.append("file", file);
+      await api("/api/site/page/hero", { method: "POST", body: form });
+      $("sp-hero-file").value = "";
+      await loadSite();
+    }));
+
+    (async () => {
+      const user = await api("/api/auth/me");
+      if (!user) return;
+      renderTopbar(user);
+      if (user.role !== "admin") {
+        showError("error", "The front page is an administrator's to change.");
+        return;
+      }
+      await loadSite();
+    })();
+  </script>
+</body></html>'''
+
 FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
     '<rect width="32" height="32" rx="7" fill="#2F5D50"/>'
@@ -36261,6 +37051,7 @@ PAGES = {
     "/finance.html": render_page(FINANCE_TEMPLATE),
     "/home.html": render_page(HOME_TEMPLATE),
     "/live.html": render_page(LIVE_TEMPLATE),
+    "/site.html": render_page(SITE_TEMPLATE),
 }
 
 
@@ -42327,6 +43118,177 @@ def run_selftest():
         status, _ = call("GET", f"/api/public/competitions/{comp_id}/start-lists")
         check("and so are the start lists — that is what a family reads beforehand",
               status == 200, status)
+
+        # --- which sports a meet runs, said once and at the start -------------
+        # It used to be inferred from whatever events happened to exist, which
+        # is why a swimming championship was being offered a water polo draw:
+        # nothing had ever been asked, so nothing could be answered.
+        status, swim_only = call("POST", "/api/competitions", staff_token,
+                                 {"name": "Bangkok Sprint 2027", "disciplines": ["swimming"]})
+        check("a meet can be created for one sport",
+              status == 201 and swim_only["disciplines"] == ["swimming"], swim_only)
+        status, several = call("POST", "/api/competitions", staff_token,
+                               {"name": "SEA Aquatics 2027",
+                                "disciplines": ["swimming", "diving", "water_polo"]})
+        check("or for several",
+              status == 201
+              and set(several["disciplines"]) == {"swimming", "diving", "water_polo"},
+              several.get("disciplines"))
+        status, refused = call("POST", "/api/competitions", staff_token,
+                               {"name": "Nothing At All", "disciplines": []})
+        check("a meet with no sport at all is taken to be swimming, not nothing",
+              status == 201 and refused["disciplines"] == ["swimming"],
+              refused.get("disciplines"))
+        status, bad = call("POST", "/api/competitions", staff_token,
+                           {"name": "Quidditch 2027", "disciplines": ["quidditch"]})
+        check("and a sport this portal does not run is refused", status == 400, bad)
+
+        status, changed = call("PUT", f"/api/competitions/{swim_only['id']}/disciplines",
+                               staff_token, {"disciplines": ["swimming", "open_water"]})
+        check("the sports can be changed afterwards",
+              status == 200 and set(changed["disciplines"]) == {"swimming", "open_water"},
+              changed)
+        status, emptied = call("PUT", f"/api/competitions/{swim_only['id']}/disciplines",
+                               staff_token, {"disciplines": []})
+        check("but never emptied — a competition runs something", status == 400, emptied)
+        status, _ = call("PUT", f"/api/competitions/{swim_only['id']}/disciplines",
+                         biz_admin_token, {"disciplines": ["diving"]})
+        check("and a team does not choose what the meet runs", status == 403, status)
+
+        # Dropping a sport that has events would take the quotas and the judge
+        # counts with it and leave the events orphaned, so it is refused with
+        # the reason rather than done quietly.
+        status, _ = call("POST", f"/api/competitions/{several['id']}/events", staff_token,
+                         {"discipline": "water_polo", "name": "Men's tournament",
+                          "code": "WP-TOURN-M", "gender": "M"})
+        status, orphaning = call("PUT", f"/api/competitions/{several['id']}/disciplines",
+                                 staff_token, {"disciplines": ["swimming"]})
+        check("a sport with events on the programme cannot be dropped",
+              status == 400 and "events" in (orphaning.get("error") or ""), orphaning)
+        check("and the refusal names the sport, so it can be acted on",
+              "Water polo" in (orphaning.get("error") or ""), orphaning)
+
+        # A meet from before the question existed still knows what it runs.
+        probe = connect_db(DB_PATH)
+        probe.execute("DELETE FROM competition_disciplines WHERE competition_id = ?",
+                      (several["id"],))
+        probe.commit()
+        probe.close()
+        status, legacy = call("GET", f"/api/competitions/{several['id']}", staff_token)
+        check("a meet that never declared anything falls back to what it has events in",
+              legacy["disciplines"] == ["water_polo"], legacy["disciplines"])
+
+        # --- the front page, which belongs to nobody's championship -----------
+        # It is the company's front door, it outlives every meet on it, and the
+        # person who should be changing it is not the person running a session
+        # on a Tuesday — so it is an administrator's, and on its own page.
+        status, home = call("GET", "/api/public/home")
+        check("the front page reads without signing in", status == 200, status)
+        check("and carries the meets, the company and the system's name",
+              "items" in home and home["company"]["name"] == COMPANY["name"]
+              and home["system"]["short"] == SYSTEM["short"], list(home))
+        check("with an arrangement that starts empty, so the page uses its default",
+              home["site"]["blocks"] == [], home["site"])
+
+        status, _ = call("GET", "/api/site/page", staff_token)
+        check("staff do not edit the front page — that is an administrator's",
+              status == 403, status)
+        status, _ = call("GET", "/api/site/page", biz_admin_token)
+        check("and a federation certainly does not", status == 403, status)
+        status, site = call("GET", "/api/site/page", admin_token)
+        check("an administrator does", status == 200, status)
+        check("and is offered the kinds of block a front page takes",
+              {k["code"] for k in site["kinds"]} == set(SITE_BLOCKS), site.get("kinds"))
+        check("which are not a meet's kinds — no medal tally on the front page",
+              "medals" not in set(SITE_BLOCKS) and "timetable" not in set(SITE_BLOCKS))
+
+        status, site = call("PATCH", "/api/site/page", admin_token,
+                            {"headline": "TransCOM Championships",
+                             "tagline": "Every meet we run, in one place",
+                             "accent_colour": "#0C5C61"})
+        check("the banner's words and colour are the administrator's to set",
+              status == 200 and site["headline"] == "TransCOM Championships", site)
+        status, refused = call("PATCH", "/api/site/page", admin_token,
+                               {"accent_colour": "seafoam"})
+        check("a colour still has to be a colour", status == 400, refused)
+
+        status, words = call("POST", "/api/site/page/blocks", admin_token,
+                             {"kind": "text", "heading": "Who we are",
+                              "body": "TransCOM runs the meet.\n\nAnd the translation."})
+        check("a block goes on the front page", status == 201, words)
+        check("and its prose becomes paragraphs",
+              words["paragraphs"] == ["TransCOM runs the meet.", "And the translation."],
+              words["paragraphs"])
+        status, refused = call("POST", "/api/site/page/blocks", admin_token,
+                               {"kind": "medals"})
+        check("a meet's kind of block is refused on the front page",
+              status == 400, refused)
+        status, grid = call("POST", "/api/site/page/blocks", admin_token,
+                            {"kind": "meets", "heading": "Championships"})
+        check("the championships grid is itself a block", status == 201, grid)
+
+        status, home = call("GET", "/api/public/home")
+        check("and once there is an arrangement the public page carries it",
+              [b["id"] for b in home["site"]["blocks"]] == [words["id"], grid["id"]],
+              [b["kind"] for b in home["site"]["blocks"]])
+        check("with the banner the administrator wrote",
+              home["site"]["headline"] == "TransCOM Championships", home["site"])
+
+        status, reordered = call("PUT", "/api/site/page/order", admin_token,
+                                 {"blocks": [grid["id"], words["id"]]})
+        check("the order is the administrator's too",
+              status == 200 and [b["id"] for b in reordered["blocks"]]
+              == [grid["id"], words["id"]], status)
+        status, partial = call("PUT", "/api/site/page/order", admin_token,
+                               {"blocks": [grid["id"]]})
+        check("and a partial running order is refused here as well", status == 400, partial)
+
+        call("PATCH", f"/api/site-blocks/{words['id']}", admin_token, {"is_visible": False})
+        status, home = call("GET", "/api/public/home")
+        check("a hidden block is off the front page",
+              not any(b["id"] == words["id"] for b in home["site"]["blocks"]),
+              [b["id"] for b in home["site"]["blocks"]])
+        status, still = call("GET", "/api/site/page", admin_token)
+        check("though the administrator still sees it",
+              any(b["id"] == words["id"] for b in still["blocks"]))
+
+        # A picture on the front page is public because the front page is.
+        response = client.post("/api/site/page/hero",
+                               data={"file": (io.BytesIO(png), "banner.png")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("the banner photograph uploads", response.status_code == 201,
+              response.get_json())
+        banner = (response.get_json() or {})["hero"]
+        check("and a stranger can fetch it", client.get(banner).status_code == 200,
+              client.get(banner).status_code)
+        response = client.post("/api/site/page/hero",
+                               data={"file": (io.BytesIO(png), "banner.png")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("staff cannot change the banner", response.status_code == 403,
+              response.status_code)
+
+        status, gallery = call("POST", "/api/site/page/blocks", admin_token,
+                               {"kind": "gallery", "heading": "The pool"})
+        response = client.post(f"/api/site-blocks/{gallery['id']}/media",
+                               data={"file": (io.BytesIO(png), "pool.png")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("a picture goes onto a front-page block", response.status_code == 201,
+              response.get_json())
+        shot = (response.get_json() or {})["gallery"][0]["url"]
+        check("and is public", client.get(shot).status_code == 200,
+              client.get(shot).status_code)
+        call("PATCH", f"/api/site-blocks/{gallery['id']}", admin_token, {"is_visible": False})
+        check("hiding the block takes its picture with it, here too",
+              client.get(shot).status_code == 404, client.get(shot).status_code)
+        call("PATCH", f"/api/site-blocks/{gallery['id']}", admin_token, {"is_visible": True})
+
+        status, _ = call("DELETE", f"/api/site-blocks/{gallery['id']}", staff_token)
+        check("staff cannot delete a front-page block", status == 403, status)
+        status, _ = call("DELETE", f"/api/site-blocks/{gallery['id']}", admin_token)
+        check("the administrator can", status == 200, status)
 
         # --- the Thai, and getting it reviewed by somebody who reads Thai -----
         # The table is the one part of this system written in a language its
