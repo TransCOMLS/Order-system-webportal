@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **43,053**. The dependency list
+The file started at **1,230 lines** and is now **43,186**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,26 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The review sheet as a workbook — 1,191 checks
+The CSV the review flow wrote would not open. That is the whole failure: a file
+somebody cannot open is a favour that does not get done, and the byte-order mark
+had been the wrong amount of care for the problem — it fixes the encoding and
+leaves the double-click.
+
+So `--i18n-export thai-review.xlsx` writes a workbook now, using the XLSX writer
+already in here for the reports. Excel opens it with nothing to think about, and
+it carries its own instructions on a sheet in front of the words — in Thai,
+because asking somebody to correct a Thai translation in English is asking the
+wrong person to do the reading. A `.csv` name still writes a CSV.
+
+Reading one back is not the mirror of writing it, which is where the care went.
+What comes back is what *Excel* saved, not what we wrote: a shared-string table
+instead of inline strings, and a cell the reviewer left alone simply absent
+rather than empty. Counting the cells that happen to be present would shift
+every later column one place left the moment somebody cleared a suggestion — so
+the cell reference decides the column. A test builds a workbook with a gap in
+exactly that place and checks the last column is still where it should be.
 
 ### Thai that reads like a person wrote it — 1,185 checks
 The note on the Thai until now was that it had been written by somebody who

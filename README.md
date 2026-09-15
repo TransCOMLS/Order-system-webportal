@@ -189,12 +189,23 @@ speaker, and the fix for that is a Thai colleague reading it — which will only
 happen if it can be done in a spreadsheet rather than in a Python file:
 
 ```bash
-python3 order_portal.py --i18n-export thai-review.csv   # send this to them
-python3 order_portal.py --i18n-import thai-review.csv   # read it back
+python3 order_portal.py --i18n-export thai-review.xlsx   # send this to them
+python3 order_portal.py --i18n-import thai-review.xlsx   # read it back
 ```
 
-The export is written with a byte-order mark, because Excel opens a UTF-8 CSV
-as Windows-874 without one and every Thai string arrives as mojibake. Import
+Give it a `.xlsx` name and it writes a workbook: Excel opens it with no
+encoding to think about, and it carries its own instructions in Thai on a sheet
+in front of the words, so the task does not need a covering email. Give it a
+`.csv` name and it writes a CSV instead, with a byte-order mark — without one
+Excel reads a UTF-8 CSV as Windows-874 and every Thai string arrives as
+mojibake, which is exactly the sort of thing that makes somebody give up on the
+favour you asked them for.
+
+Either comes back the same way. Reading a workbook means reading what *Excel*
+saved rather than what we wrote — a shared-string table, and a cell the reviewer
+left alone simply missing rather than empty — so the cell reference decides the
+column; counting the cells that happen to be present would shift every later
+column one to the left. Import
 refuses more readily than it applies: a suggestion for a string that no longer
 exists is reported rather than guessed at, a suggestion that would leave one
 Thai word standing for two different English ones is refused outright, and the

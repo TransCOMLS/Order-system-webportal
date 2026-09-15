@@ -2834,6 +2834,91 @@ def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+# What the reviewer is being asked to do, on a sheet in front of the words.
+# In Thai, because the person reading it reads Thai — a Thai review sheet whose
+# instructions are in English is asking somebody to do a favour in a language
+# they are being asked to correct.
+I18N_REVIEW_NOTE = (
+    "ไฟล์นี้คือข้อความทั้งหมดที่ปรากฏในระบบ T-GMS",
+    "",
+    "คอลัมน์ A — ข้อความภาษาอังกฤษ",
+    "คอลัมน์ B — คำแปลภาษาไทยที่ระบบใช้อยู่ในปัจจุบัน",
+    "คอลัมน์ C — กรุณาแก้ไขที่นี่ เฉพาะบรรทัดที่เห็นว่าควรเปลี่ยน "
+    "บรรทัดที่ดีอยู่แล้วให้เว้นว่างไว้",
+    "คอลัมน์ D — หน้าที่ข้อความนั้นปรากฏ (every page คือแถบเมนูที่เห็นทุกหน้า)",
+    "",
+    "บรรทัดบนสุดคือข้อความที่เจ้าหน้าที่เห็นบ่อยที่สุด จึงควรเริ่มดูจากด้านบน",
+    "ไม่จำเป็นต้องแก้ทุกบรรทัด แก้เท่าที่เห็นว่าไม่เป็นธรรมชาติก็พอ",
+    "",
+    "ข้อควรระวังสองข้อ",
+    "1. คำไทยหนึ่งคำใช้แทนคำอังกฤษสองคำที่ต่างกันไม่ได้ "
+    "ระบบจะปฏิเสธไฟล์และแจ้งว่าคู่ใดซ้ำกัน",
+    "2. บรรทัดที่มีเครื่องหมาย # คือตำแหน่งที่ตัวเลขจะไปอยู่ "
+    "กรุณาคง # ไว้ให้ครบจำนวนเดิม",
+    "",
+    "เมื่อแก้เสร็จแล้ว กรุณาบันทึกไฟล์และส่งกลับมาตามเดิม",
+)
+
+
+def xlsx_rows(path, prefer=None):
+    """Read a workbook back into rows of strings.
+
+    The writer here emits inline strings, but a reviewer who opens the file and
+    presses save gets Excel's own layout back — a shared-string table, cells in
+    whatever order it likes, and blanks simply missing rather than empty. So the
+    cell reference is what decides which column a value is in; counting the
+    cells that happen to be present would silently shift every column left the
+    moment somebody cleared one.
+    """
+    main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    with zipfile.ZipFile(path) as book:
+        names = set(book.namelist())
+        shared = []
+        if "xl/sharedStrings.xml" in names:
+            for item in ElementTree.fromstring(
+                    book.read("xl/sharedStrings.xml")).findall(f"{main}si"):
+                shared.append("".join(node.text or ""
+                                      for node in item.iter(f"{main}t")))
+        targets, sheets = {}, []
+        if "xl/_rels/workbook.xml.rels" in names:
+            for node in ElementTree.fromstring(book.read("xl/_rels/workbook.xml.rels")):
+                targets[node.get("Id")] = node.get("Target")
+        for node in ElementTree.fromstring(book.read("xl/workbook.xml")).iter(f"{main}sheet"):
+            where = targets.get(node.get(f"{rel}id")) or ""
+            where = where[1:] if where.startswith("/") else f"xl/{where.lstrip('/')}"
+            sheets.append((node.get("name") or "", where))
+        chosen = next((w for name, w in sheets if prefer and name == prefer), None)
+        if not chosen:
+            chosen = next((w for _n, w in sheets if w in names), None)
+        if not chosen:
+            raise ApiError("That workbook has no sheet this can read")
+
+        rows = []
+        for row in ElementTree.fromstring(book.read(chosen)).iter(f"{main}row"):
+            cells = {}
+            for cell in row.findall(f"{main}c"):
+                reference = cell.get("r") or ""
+                letters = "".join(c for c in reference if c.isalpha())
+                index = 0
+                for letter in letters:
+                    index = index * 26 + (ord(letter.upper()) - 64)
+                kind = cell.get("t")
+                if kind == "inlineStr":
+                    text = "".join(n.text or "" for n in cell.iter(f"{main}t"))
+                else:
+                    value = cell.find(f"{main}v")
+                    text = "" if value is None else (value.text or "")
+                    if kind == "s":
+                        try:
+                            text = shared[int(text)]
+                        except (ValueError, IndexError):
+                            text = ""
+                cells[index - 1] = text
+            rows.append([cells.get(i, "") for i in range(max(cells) + 1)] if cells else [])
+        return rows
+
+
 def xlsx_bytes(sheets):
     """Build a workbook. `sheets` is [(name, headers, rows), ...].
 
@@ -42286,6 +42371,7 @@ def run_selftest():
                  if not re.search(r"[฀-๿]", t) and e != "Switch to English"]
         check("every entry actually has Thai in it", not latin, latin)
 
+        headers = ("English", "Thai", "Suggested Thai", "Where it appears")
         review_file = workdir / "thai-review.csv"
         i18n_export(str(review_file), quiet=True)
         with open(review_file, encoding="utf-8-sig", newline="") as handle:
@@ -42325,6 +42411,39 @@ def run_selftest():
               [line for line in after.splitlines() if '"Hotel"' in line])
         check("with the file as it was kept beside it",
               (workdir / "portal_copy.py.bak").exists())
+
+        # The same round trip as a workbook. Excel is what a reviewer will
+        # actually open, and what comes back is Excel's layout rather than
+        # ours: a shared-string table, and a cell they left alone simply
+        # missing rather than empty. Reading that by counting the cells that
+        # happen to be present shifts every later column one to the left.
+        book_path = workdir / "thai-review.xlsx"
+        i18n_export(str(book_path), quiet=True)
+        sheet = xlsx_rows(str(book_path), prefer="Strings")
+        check("the workbook has a row for every string",
+              len(sheet) == len(thai) + 1, len(sheet))
+        check("with the same columns as the CSV", sheet[0] == list(headers), sheet[0])
+        guidance = xlsx_rows(str(book_path), prefer="Instructions")
+        check("and instructions in front of it, written in Thai",
+              any(re.search(r"[\u0E00-\u0E7F]", row[0]) for row in guidance if row),
+              guidance[:2])
+
+        gappy = workdir / "excel-style.xlsx"
+        rows_out = [["English", "Thai", "Suggested Thai", "Where it appears"],
+                    ["Hotel", thai["Hotel"], "ที่พักนักกีฬา", "competition.html"],
+                    ["Driver", thai["Driver"], "", "competition.html"]]
+        gappy.write_bytes(xlsx_bytes([("Strings", rows_out[0], rows_out[1:])]))
+        read_back = xlsx_rows(str(gappy), prefer="Strings")
+        check("a row the reviewer left alone keeps its last column in place",
+              read_back[2][3] == "competition.html", read_back[2])
+        shutil.copy(Path(__file__), copy_path)
+        done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(gappy)],
+                              capture_output=True, text=True)
+        check("a reviewed workbook applies too", done.returncode == 0,
+              done.stdout + done.stderr)
+        check("changing only the line that was actually edited",
+              '"Hotel": "ที่พักนักกีฬา"' in copy_path.read_text(encoding="utf-8")
+              and f'"Driver": "{thai["Driver"]}"' in copy_path.read_text(encoding="utf-8"))
 
         # A suggestion that would collide is refused, and refused before writing.
         shutil.copy(Path(__file__), copy_path)
@@ -42471,8 +42590,8 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
   python3 order_portal.py --demo-meet     seed a worked championship to click through
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
-  python3 order_portal.py --i18n-export   write the Thai out as a spreadsheet for a reviewer
-  python3 order_portal.py --i18n-import FILE  read a reviewed spreadsheet back in
+  python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
+  python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
   python3 order_portal.py --port 8080     serve on another port
   python3 order_portal.py --host 0.0.0.0  listen on every interface
   python3 order_portal.py --no-debug      no reloader or debugger
@@ -42824,7 +42943,8 @@ def i18n_export(path="thai-review.csv", quiet=False):
     """
     table = TRANSLATIONS.get("th", {})
     where = i18n_where()
-    rows = [("English", "Thai", "Suggested Thai", "Where it appears")]
+    headers = ("English", "Thai", "Suggested Thai", "Where it appears")
+    rows = []
     for english in sorted(table, key=lambda s: (-len(where.get(s, ())), s.lower())):
         on = sorted(p.strip("/") for p in where.get(english, ()))
         # A string that is on twenty-seven pages is on every page, and printing
@@ -42832,8 +42952,17 @@ def i18n_export(path="thai-review.csv", quiet=False):
         pages = ("every page" if len(on) > len(PAGES) // 2
                  else ", ".join(on) if on else "built in JavaScript")
         rows.append((english, table[english], "", pages))
-    with open(path, "w", encoding="utf-8-sig", newline="") as handle:
-        csv.writer(handle).writerows(rows)
+    if str(path).lower().endswith(".xlsx"):
+        # A workbook rather than a CSV, because the person being asked to do
+        # this favour should not have to know about text encodings to open the
+        # file — and it carries its own instructions, in Thai, on a sheet in
+        # front of the words, so the task does not need a covering email.
+        Path(path).write_bytes(xlsx_bytes([
+            ("Instructions", ("คำแนะนำ",), [(line,) for line in I18N_REVIEW_NOTE]),
+            ("Strings", headers, rows)]))
+    else:
+        with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+            csv.writer(handle).writerows([headers] + rows)
     if not quiet:
         print(f"{len(table)} strings written to {path}")
         print("Leave 'Suggested Thai' blank to keep a line as it is. When it "
@@ -42852,11 +42981,15 @@ def i18n_import(path):
     file as .bak before anything is written.
     """
     try:
-        with open(path, encoding="utf-8-sig", newline="") as handle:
-            rows = list(csv.reader(handle))
-    except OSError as problem:
+        if str(path).lower().endswith(".xlsx"):
+            rows = xlsx_rows(path, prefer="Strings")
+        else:
+            with open(path, encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.reader(handle))
+    except (OSError, zipfile.BadZipFile, ElementTree.ParseError) as problem:
         print(f"! Cannot read {path}: {problem}")
         return 1
+    rows = [row for row in rows if any((cell or "").strip() for cell in row)]
     if not rows or [c.strip().lower() for c in rows[0][:2]] != ["english", "thai"]:
         print("! That does not look like a file --i18n-export wrote: the first "
               "row should read English, Thai, Suggested Thai, Where it appears.")
