@@ -143,11 +143,69 @@ written in English throughout. There is a switch in the top bar of every page �
   and it has no spaces between words, so the browser is told to break on
   syllables rather than anywhere.
 
+### The house style
+
+A translation reads as machine output when it is assembled a string at a time
+by somebody following the English word by word. The rules the table is written
+to, set out in full beside it in the source:
+
+- **A button is a verb and nothing else**; a label is a noun. `บันทึก`, never
+  `ทำการบันทึก`, never a sentence.
+- **No pronouns.** Thai interfaces do not say ฉัน or คุณ about the person using
+  them. `ของฉัน` for "my orders" is idiomatic and stays; a คุณ that the English
+  never had is the smell of word-by-word translation, and a check refuses it.
+- **No ครับ or ค่ะ.** They commit the system to a gender and a familiarity it
+  has no business having.
+- **Say the noun.** Thai tolerates far less ellipsis than English: `ล้างที่เลือก`
+  is a fragment where `ล้างรายการที่เลือก` is a phrase.
+- **Use the term the sport already uses.** ฮีท, ไม้ผลัด, ช่องว่าย,
+  รอบชิงชนะเลิศ are what is said on a Thai pool deck.
+- **Question marks are English punctuation.** A Thai question ends with หรือไม่.
+- **The careful ones are the words that decide what somebody does.** วีแกน and
+  เจ are not the same diet, and the kitchen cooks what the word says.
+
+### Numbers in the middle of a sentence
+
+A dictionary keyed on whole strings can never match "5 orders", "Lane 3" or
+"180 covers across 5 days", because the number is different every time — so a
+Thai page kept a scattering of English wherever a count appeared, which is most
+places. An entry may therefore be written with `#` standing for a number:
+
+```python
+"# orders": "# รายการงาน",
+"Men # m Free": "ฟรีสไตล์ # ม. ชาย",
+```
+
+The numbers are taken out of the text, the pattern is looked up, and they are
+put back in the order they were found. It has a second property worth having:
+it only ever fires on wording the portal itself generated, so a committee that
+renames an event to something of their own stops matching and their name is
+left exactly as they typed it.
+
+### Getting it reviewed by somebody who reads Thai
+
+The translation was written by somebody who reads Thai and is not a native
+speaker, and the fix for that is a Thai colleague reading it — which will only
+happen if it can be done in a spreadsheet rather than in a Python file:
+
+```bash
+python3 order_portal.py --i18n-export thai-review.csv   # send this to them
+python3 order_portal.py --i18n-import thai-review.csv   # read it back
+```
+
+The export is written with a byte-order mark, because Excel opens a UTF-8 CSV
+as Windows-874 without one and every Thai string arrives as mojibake. Import
+refuses more readily than it applies: a suggestion for a string that no longer
+exists is reported rather than guessed at, a suggestion that would leave one
+Thai word standing for two different English ones is refused outright, and the
+result has to parse as Python before anything is written. The file as it was is
+kept beside it as `.bak`.
+
 ### How much is translated, and what is not
 
 ```bash
 python3 order_portal.py --i18n-report
-# Thai coverage of the page chrome: 580 of 876 strings (66%), 702 in the table.
+# Thai coverage of the page chrome: 880 of 907 strings (97%), 1239 in the table.
 # Still English, most-used first: …
 ```
 
@@ -163,8 +221,17 @@ strings from the top of the list, and add them to `TRANSLATIONS`.
 
 **The translations were written by somebody who reads Thai but is not a native
 speaker.** Before this goes in front of customers a Thai colleague should read
-the table through. It is one dictionary in one file and correcting a line is a
-one-line change.
+the table through — `--i18n-export` above is there to make that a spreadsheet
+and a coffee rather than a job in a Python file.
+
+What the report counts is the chrome in the page markup. It cannot see strings
+that only exist in JavaScript or in the label tables on the Python side, and
+those were where the English was hiding: the report read 66% while a third of
+every Thai screen was still English, because most of this interface is built at
+render time rather than written into the HTML. The way that was found was to
+load every pane in Thai in a real browser and list the text nodes that still
+had Latin letters in them. That is worth doing again after any large pane is
+added; the report on its own will not tell you.
 
 ### PDFs stay in English
 

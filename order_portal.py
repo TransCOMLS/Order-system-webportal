@@ -24320,10 +24320,37 @@ def health():
 # table through; it is one dict in one file and correcting a line is a one-line
 # change. `python3 order_portal.py --i18n-report` lists what is still English.
 
+# House style for the Thai, so the table keeps one voice as it grows. A
+# translation reads as machine output when it is assembled a string at a time
+# by somebody following the English word by word; it reads as written when the
+# same person would have written it that way from scratch:
+#
+#   - A button is a verb and nothing else. บันทึก, not ทำการบันทึก, and never a
+#     sentence. A label is a noun: ตัวกรอง, not กรอง.
+#   - No pronouns. Thai interfaces do not say ฉัน or คุณ about the person using
+#     them; "I have a code" is มีรหัสลงทะเบียนอยู่แล้ว.
+#   - No ครับ or ค่ะ. They commit the system to a gender and a familiarity it
+#     has no business having, and no Thai software says them.
+#   - Do not translate the English word order. If the natural Thai puts the
+#     thing before the qualifier, put it there.
+#   - Say the noun. Thai tolerates far less ellipsis than English: ล้างที่เลือก
+#     is a fragment where ล้างรายการที่เลือก is a phrase.
+#   - Use the term the sport already uses. ฮีท, ไม้ผลัด, ช่องว่าย, รอบชิงชนะเลิศ
+#     are what is said on a Thai pool deck; a more literal rendering is wrong
+#     however well it maps to the English.
+#   - Question marks are English punctuation. A Thai question ends with หรือไม่,
+#     not with a mark borrowed to carry it.
+#   - The careful ones are the words that decide what somebody does: a meal
+#     restriction, a visa route, a deadline. วีแกน and เจ are not the same diet
+#     and the kitchen will cook what the word says.
+#
+# The table is one dictionary in one file: correcting a line is a one-line
+# change, and `--i18n-export` writes the whole of it out for somebody who reads
+# Thai to go through away from the code.
 TRANSLATIONS = {
     "th": {
         # --- chrome, navigation, the words on every page ---
-        "TransCOM General Management System": "ระบบบริหารจัดการทั่วไป ทรานส์คอม",
+        "TransCOM General Management System": "ระบบบริหารจัดการทั่วไปของทรานส์คอม",
         "Sign in": "เข้าสู่ระบบ",
         "Sign out": "ออกจากระบบ",
         "Log out": "ออกจากระบบ",
@@ -24331,7 +24358,7 @@ TRANSLATIONS = {
         "Today": "วันนี้",
         "Competitions": "การแข่งขัน",
         "Results": "ผลการแข่งขัน",
-        "Dashboard": "หน้าหลัก",
+        "Dashboard": "แดชบอร์ด",
         "Invoices": "ใบแจ้งหนี้",
         "Finance": "การเงิน",
         "Vendors": "ผู้ให้บริการ",
@@ -24352,9 +24379,9 @@ TRANSLATIONS = {
         "Remove": "นำออก",
         "Add": "เพิ่ม",
         "Edit": "แก้ไข",
-        "Update": "ปรับปรุง",
+        "Update": "อัปเดต",
         "Search": "ค้นหา",
-        "Filter": "กรอง",
+        "Filter": "ตัวกรอง",
         "Print": "พิมพ์",
         "Download": "ดาวน์โหลด",
         "Upload": "อัปโหลด",
@@ -24385,7 +24412,7 @@ TRANSLATIONS = {
         "Venue": "สถานที่",
         "From": "จาก",
         "To": "ถึง",
-        "Opens": "เปิด",
+        "Opens": "เปิดเมื่อ",
         "Closes": "ปิดเมื่อ",
         "Never": "ยังไม่เคย",
         "Nobody": "ไม่มีใคร",
@@ -24398,7 +24425,7 @@ TRANSLATIONS = {
         "Customer": "ลูกค้า",
         "Quote": "ใบเสนอราคา",
         "Quoted": "เสนอราคาแล้ว",
-        "Requested": "ขอมาใหม่",
+        "Requested": "คำขอใหม่",
         "Confirmed": "ยืนยันแล้ว",
         "In progress": "กำลังดำเนินการ",
         "Completed": "เสร็จสิ้น",
@@ -24434,7 +24461,7 @@ TRANSLATIONS = {
         "Timetable": "ตารางแข่งขัน",
         "Tournament": "สายการแข่งขัน",
         "Open water": "ว่ายน้ำมาราธอน",
-        "Transport": "การเดินทาง",
+        "Transport": "การรับส่ง",
         "Visas": "วีซ่า",
         "Meals": "อาหาร",
         "Qualifying": "เวลามาตรฐาน",
@@ -24463,8 +24490,8 @@ TRANSLATIONS = {
         "Team manager": "ผู้จัดการทีม",
         "Event": "รายการ",
         "Events": "รายการ",
-        "Heat": "รอบคัดเลือก",
-        "Heats": "รอบคัดเลือก",
+        "Heat": "ฮีท",
+        "Heats": "ฮีท",
         "Final": "รอบชิงชนะเลิศ",
         "Finals": "รอบชิงชนะเลิศ",
         "Lane": "ช่องว่าย",
@@ -24488,8 +24515,8 @@ TRANSLATIONS = {
         "Timekeeper": "ผู้จับเวลา",
         "Inspector of Turns": "ผู้ตรวจการกลับตัว",
         "Announcer": "ผู้ประกาศ",
-        "Recorder": "ผู้บันทึก",
-        "Clerk of Course": "เจ้าหน้าที่เรียกตัว",
+        "Recorder": "ผู้บันทึกผล",
+        "Clerk of Course": "เจ้าหน้าที่เรียกตัวนักกีฬา",
         "Withdrawal": "การถอนตัว",
         "Withdrawals": "การถอนตัว",
         "Protest": "การประท้วง",
@@ -24541,7 +24568,7 @@ TRANSLATIONS = {
         "Standard": "ปกติ",
         "Halal": "ฮาลาล",
         "Vegetarian": "มังสวิรัติ",
-        "Vegan": "เจ",
+        "Vegan": "วีแกน",
         "No pork": "ไม่รับประทานหมู",
         "No beef": "ไม่รับประทานเนื้อวัว",
         "Gluten free": "ปลอดกลูเตน",
@@ -24549,7 +24576,7 @@ TRANSLATIONS = {
         "Nut allergy": "แพ้ถั่ว",
         "No seafood": "ไม่รับประทานอาหารทะเล",
         "Day by day": "รายวัน",
-        "Read it yourself": "โปรดอ่านเอง",
+        "Read it yourself": "อ่านฉบับเต็ม",
         "Qualifying times": "เวลามาตรฐานการสมัคร",
         "Under the standard": "ผ่านเกณฑ์",
         "Over the standard": "ไม่ผ่านเกณฑ์",
@@ -24567,13 +24594,13 @@ TRANSLATIONS = {
         "Over the lanes": "ช่องว่ายไม่พอ",
         "Any time": "เวลาใดก็ได้",
         "Earlier in the day": "ช่วงเช้า",
-        "Later in the day": "ช่วงสาย",
+        "Later in the day": "ช่วงบ่าย",
         "Fix": "ตรึงไว้",
         "Unfix": "ยกเลิกการตรึง",
         "Drop": "เอาออก",
 
         # --- things staff read every day ---
-        "Nothing scheduled yet": "ยังไม่ได้กำหนด",
+        "Nothing scheduled yet": "ยังไม่มีกำหนดการ",
         "No results yet": "ยังไม่มีผล",
         "Nothing here yet": "ยังไม่มีข้อมูล",
         "Ready to invite teams": "พร้อมเชิญทีมแล้ว",
@@ -24590,7 +24617,7 @@ TRANSLATIONS = {
         "Choose a service…": "เลือกบริการ…",
         "How it's priced": "วิธีคิดราคา",
         "Line total": "รวมรายการ",
-        "Mark all read": "ทำเครื่องหมายว่าอ่านแล้วทั้งหมด",
+        "Mark all read": "อ่านทั้งหมดแล้ว",
         "Next →": "ถัดไป →",
         "← Previous": "← ก่อนหน้า",
         "Pick it up": "ทำต่อ",
@@ -24669,7 +24696,7 @@ TRANSLATIONS = {
         "Accreditation categories": "ประเภทบัตรประจำตัว",
         "Accreditation category": "ประเภทบัตรประจำตัว",
         "Accreditation photo": "รูปติดบัตร",
-        "Accent colour": "สีประจำประเภท",
+        "Accent colour": "สีประจำการแข่งขัน",
         "Across the line": "ข้ามเส้นชัย",
         "Active": "ใช้งานอยู่",
         "Add a dive": "เพิ่มท่ากระโดด",
@@ -24701,8 +24728,8 @@ TRANSLATIONS = {
         "On now": "กำลังแข่งขัน",
         "Racing today": "แข่งขันวันนี้",
         "Racing now": "กำลังแข่งขันอยู่",
-        "Taking part?": "เข้าร่วมแข่งขันหรือไม่?",
-        "I have a registration code": "ฉันมีรหัสลงทะเบียน",
+        "Taking part?": "สำหรับผู้เข้าร่วมแข่งขัน",
+        "I have a registration code": "มีรหัสลงทะเบียนอยู่แล้ว",
         "Full results": "ผลการแข่งขันทั้งหมด",
         "Every result": "ผลการแข่งขันทุกรายการ",
         "Latest results": "ผลล่าสุด",
@@ -24710,19 +24737,19 @@ TRANSLATIONS = {
         "Countdown": "นับถอยหลัง",
         "Sponsors": "ผู้สนับสนุน",
         "Opening": "วันเปิดการแข่งขัน",
-        "days to go": "วันก่อนเริ่มแข่ง",
-        "day to go": "วันก่อนเริ่มแข่ง",
+        "days to go": "วันก่อนการแข่งขัน",
+        "day to go": "วันก่อนการแข่งขัน",
         "Finished": "จบการแข่งขันแล้ว",
         "Dates to be confirmed.": "รอยืนยันวันแข่งขัน",
-        "No medals decided yet.": "ยังไม่มีการตัดสินเหรียญ",
-        "No results filed yet.": "ยังไม่มีการบันทึกผลการแข่งขัน",
+        "No medals decided yet.": "ยังไม่มีการมอบเหรียญรางวัล",
+        "No results filed yet.": "ยังไม่มีผลการแข่งขัน",
         "The timetable is not up yet.": "ยังไม่มีกำหนดการแข่งขัน",
         "No announcements yet.": "ยังไม่มีประกาศ",
         "No photographs yet.": "ยังไม่มีรูปภาพ",
-        "No championship pages are up yet.": "ยังไม่มีหน้าการแข่งขันที่เผยแพร่",
-        "This page has not been filled in yet.": "ยังไม่ได้จัดทำหน้านี้",
+        "No championship pages are up yet.": "ยังไม่มีการแข่งขันที่เปิดหน้าให้ชม",
+        "This page has not been filled in yet.": "หน้านี้ยังไม่มีเนื้อหา",
         "Public page": "หน้าสาธารณะ",
-        "The page the public sees": "หน้าที่ผู้ชมทั่วไปเห็น",
+        "The page the public sees": "หน้าสำหรับผู้ชมทั่วไป",
         "Open it": "เปิดดู",
         "Page": "หน้า",
         "Colour": "สี",
@@ -24731,8 +24758,8 @@ TRANSLATIONS = {
         "Add picture": "เพิ่มรูปภาพ",
         "Add announcement": "เพิ่มประกาศ",
         "Save this block": "บันทึกบล็อกนี้",
-        "Set the banner photograph": "ตั้งภาพแบนเนอร์",
-        "One line under the name": "ข้อความหนึ่งบรรทัดใต้ชื่อ",
+        "Set the banner photograph": "เลือกภาพแบนเนอร์",
+        "One line under the name": "คำโปรยใต้ชื่อการแข่งขัน",
         "Video link": "ลิงก์วิดีโอ",
         "Heading": "หัวข้อ",
         "Headline": "พาดหัวข่าว",
@@ -24777,8 +24804,8 @@ TRANSLATIONS = {
         "All statuses": "ทุกสถานะ",
         "Any status": "ทุกสถานะ",
         "Amount received": "จำนวนที่ได้รับ",
-        "Amount you sent": "จำนวนที่คุณโอน",
-        "Anti-doping organisation": "หน่วยงานต่อต้านสารต้องห้าม",
+        "Amount you sent": "จำนวนเงินที่โอนมา",
+        "Anti-doping organisation": "องค์กรต่อต้านการใช้สารต้องห้าม",
         "Appeal": "การอุทธรณ์",
         "Applies to": "ใช้กับ",
         "Apply fees": "คิดค่าธรรมเนียม",
@@ -24811,7 +24838,7 @@ TRANSLATIONS = {
         "Born": "เกิด",
         "Born from": "เกิดตั้งแต่",
         "Born to": "ถึงปี",
-        "Both": "ทั้งสอง",
+        "Both": "ทั้งสองอย่าง",
         "Build the rota": "จัดตารางเวร",
         "Build the semi-finals": "จัดรอบรองชนะเลิศ",
         "By": "โดย",
@@ -24830,7 +24857,7 @@ TRANSLATIONS = {
         "Checked on": "ตรวจเมื่อ",
         "City": "เมือง",
         "Claim": "ข้อเรียกร้อง",
-        "Clear ticks": "ล้างที่เลือก",
+        "Clear ticks": "ล้างรายการที่เลือก",
         "Confirm": "ยืนยัน",
         "Confirm new password": "ยืนยันรหัสผ่านใหม่",
         "Current password": "รหัสผ่านปัจจุบัน",
@@ -24841,7 +24868,7 @@ TRANSLATIONS = {
         "Create": "สร้าง",
         "Days": "วัน",
         "Days allowed": "จำนวนวันที่อนุญาต",
-        "Decline": "ไม่รับ",
+        "Decline": "ไม่อนุมัติ",
         "Deposit per protest": "เงินวางประกันต่อการประท้วง",
         "Dietary": "ข้อจำกัดด้านอาหาร",
         "Difference": "ส่วนต่าง",
@@ -24889,20 +24916,20 @@ TRANSLATIONS = {
         "Format": "รูปแบบ",
         "From the price list": "จากรายการราคา",
         "Front": "ด้านหน้า",
-        "Gate check": "ตรวจที่ประตู",
+        "Gate check": "ตรวจบัตรหน้างาน",
         "Generate": "สร้างเอกสาร",
         "Generate an invoice": "ออกใบแจ้งหนี้",
         "Going to": "ไปยัง",
-        "Have a registration code?": "มีรหัสลงทะเบียนแล้ว?",
+        "Have a registration code?": "มีรหัสลงทะเบียนหรือไม่",
         "Held by": "ถือโดย",
         "Here": "อยู่ที่นี่",
         "Home": "ทีมเหย้า",
         "Hotel": "โรงแรม",
         "How many": "จำนวน",
         "How to pay": "วิธีชำระเงิน",
-        "How you sent it": "วิธีที่คุณโอน",
-        "I've paid this": "ฉันชำระแล้ว",
-        "Ignore": "ไม่สนใจ",
+        "How you sent it": "ช่องทางที่โอนมา",
+        "I've paid this": "แจ้งชำระเงินแล้ว",
+        "Ignore": "ข้ามไป",
         "Import file": "นำเข้าไฟล์",
         "Imports": "การนำเข้า",
         "In country": "อยู่ในประเทศ",
@@ -24915,11 +24942,11 @@ TRANSLATIONS = {
         "Issue code": "ออกรหัส",
         "It includes": "รวมถึง",
         "Judges' marks": "คะแนนกรรมการ",
-        "Jury of Appeal": "คณะกรรมการอุทธรณ์",
+        "Jury of Appeal": "คณะกรรมการพิจารณาอุทธรณ์",
         "Kind": "ชนิด",
         "Km from the venue": "กม. จากสนาม",
         "Landscape": "แนวนอน",
-        "Lane-hours a day": "ชั่วโมง-ช่องว่ายต่อวัน",
+        "Lane-hours a day": "ชั่วโมงช่องว่ายต่อวัน",
         "Lanes in the pool": "ช่องว่ายในสระ",
         "Language": "ภาษา",
         "Laps": "จำนวนรอบ",
@@ -24941,7 +24968,7 @@ TRANSLATIONS = {
         "Booking, rooming & payment": "การจอง ที่พัก และการชำระเงิน",
         "Cancel these events and tell the teams": "ยกเลิกรายการเหล่านี้และแจ้งทีม",
         "Card artwork": "อาร์ตเวิร์กบัตร",
-        "Card stock": "ชนิดกระดาษ",
+        "Card stock": "วัสดุบัตร",
         "Card template": "แม่แบบบัตร",
         "Cards not in": "บัตรที่ยังไม่ได้รับ",
         "Carry on where you left off": "ทำต่อจากที่ค้างไว้",
@@ -24961,7 +24988,7 @@ TRANSLATIONS = {
         "Events short of the minimum": "รายการที่มีผู้สมัครไม่ถึงขั้นต่ำ",
         "Everyone on this order": "ทุกคนในงานนี้",
         "Feeding from lap": "เริ่มให้อาหารรอบที่",
-        "Fetch today's rate": "ดึงอัตราวันนี้",
+        "Fetch today's rate": "ดึงอัตราแลกเปลี่ยนวันนี้",
         "Fill the flight in from the boarding pass": "กรอกเที่ยวบินจากบัตรขึ้นเครื่อง",
         "Fill this in from the passport": "กรอกจากหนังสือเดินทาง",
         "Flights within (minutes)": "เที่ยวบินภายใน (นาที)",
@@ -24969,14 +24996,14 @@ TRANSLATIONS = {
         "Grace period to resubmit, in days": "ระยะผ่อนผันให้ส่งใหม่ (วัน)",
         "How many a team may bring": "จำนวนที่ทีมนำมาได้",
         "If short": "หากไม่ครบ",
-        "Import pasted table": "นำเข้าตารางที่วาง",
+        "Import pasted table": "นำเข้าตารางที่วางไว้",
         "Invoice settlement": "การชำระใบแจ้งหนี้",
         "Judges each team owes": "จำนวนกรรมการที่แต่ละทีมต้องส่ง",
         "Judges named": "กรรมการที่แจ้งชื่อ",
         "Just that day": "เฉพาะวันนั้น",
         "Largest value": "ค่าสูงสุด",
-        "Leave blank — they set their own": "เว้นว่างไว้ — เจ้าตัวตั้งเอง",
-        "Load results from the scoring system": "นำผลจากระบบจับเวลา",
+        "Leave blank — they set their own": "เว้นว่างไว้ — ให้ผู้ใช้ตั้งรหัสเอง",
+        "Load results from the scoring system": "นำเข้าผลจากระบบจับเวลา",
         "Lodge the protest": "ยื่นประท้วง",
         "Lodged by": "ยื่นโดย",
         "Log the reading": "บันทึกค่าที่วัดได้",
@@ -25006,7 +25033,7 @@ TRANSLATIONS = {
         "Move the order on": "เลื่อนสถานะงาน",
         "Move to status": "เปลี่ยนเป็นสถานะ",
         "Movements (CSV)": "การเดินทาง (CSV)",
-        "Music": "เพลง",
+        "Music": "ดนตรีประกอบ",
         "NOC / federation code": "รหัส NOC / สหพันธ์",
         "Needs attention": "ต้องดำเนินการ",
         "Negative to refund": "ใส่ค่าติดลบเพื่อคืนเงิน",
@@ -25032,7 +25059,7 @@ TRANSLATIONS = {
         "Open the cards": "เปิดบัตร",
         "Open the sheets": "เปิดใบรายการ",
         "Open to": "เปิดให้",
-        "Open your team's registration": "เปิดการลงทะเบียนของทีมคุณ",
+        "Open your team's registration": "เปิดการลงทะเบียนของทีม",
         "Operations sheet": "ใบปฏิบัติงาน",
         "Order info": "ข้อมูลงาน",
         "Orders by status": "งานแยกตามสถานะ",
@@ -25043,7 +25070,7 @@ TRANSLATIONS = {
         "Our results": "ผลของเรา",
         "Owed": "ค้างอยู่",
         "PO number": "เลขที่ใบสั่งซื้อ",
-        "Part of the registration": "ส่วนของการลงทะเบียน",
+        "Part of the registration": "รวมอยู่ในการลงทะเบียน",
         "Passport copy": "สำเนาหนังสือเดินทาง",
         "Passport on file": "หนังสือเดินทางในระบบ",
         "Paste a list": "วางรายชื่อ",
@@ -25060,7 +25087,7 @@ TRANSLATIONS = {
         "Photo": "รูปถ่าย",
         "Pick a competition": "เลือกการแข่งขัน",
         "Placement": "การจัดวาง",
-        "Places in a final": "จำนวนที่นั่งรอบชิง",
+        "Places in a final": "จำนวนผู้เข้ารอบชิงชนะเลิศ",
         "Plan": "แผน",
         "Plan the rest": "วางแผนส่วนที่เหลือ",
         "Points": "คะแนน",
@@ -25094,7 +25121,7 @@ TRANSLATIONS = {
         "Visa routes on file": "ช่องทางวีซ่าที่บันทึกไว้",
         "Where that came from": "แหล่งที่มา",
         "Record the route": "บันทึกช่องทาง",
-        "The letter": "เปิดหนังสือ",
+        "The letter": "ดูหนังสือเชิญ",
         "Swum in": "ว่ายในสระ",
         "Entry": "รายการที่ส่ง",
         "Issued": "ออกให้แล้ว",
@@ -25102,9 +25129,509 @@ TRANSLATIONS = {
         "Declined": "ถูกปฏิเสธ",
         "Planned": "วางแผนไว้",
         "Done": "เสร็จแล้ว",
-        "Covers": "จำนวนที่นั่ง",
+        "Covers": "จำนวนมื้อ",
         "Special meals that day": "อาหารพิเศษวันนั้น",
         "What the kitchen cooks around": "ข้อจำกัดที่ครัวต้องรู้",
+        # --- the rest of the chrome. Until this went in, a third of
+        # every Thai screen was still in English, which is what made it
+        # read as translated rather than written: not the wording of any
+        # one string but the patchwork of the page as a whole. ---
+        "Save result": "บันทึกผล",
+        "Save rules": "บันทึกระเบียบ",
+        "Save protest rules": "บันทึกระเบียบการประท้วง",
+        "Save template": "บันทึกแม่แบบ",
+        "Save the attendance": "บันทึกการเข้าร่วม",
+        "Save the card": "บันทึกบัตร",
+        "Save the course": "บันทึกเส้นทาง",
+        "Save the marks": "บันทึกคะแนนกรรมการ",
+        "Save the minutes": "บันทึกรายงานการประชุม",
+        "Save the order": "บันทึกงาน",
+        "Save the panel": "บันทึกคณะกรรมการ",
+        "Save the plan": "บันทึกแผน",
+        "Save the rule": "บันทึกกฎ",
+        "Save the sheet": "บันทึกใบรายการ",
+        "Save the times": "บันทึกเวลา",
+        "Save the warm-up rule": "บันทึกกฎการอบอุ่นร่างกาย",
+        "Save this sheet": "บันทึกใบรายการนี้",
+        "Save vendor": "บันทึกผู้ให้บริการ",
+        "Send": "ส่ง",
+        "Send a quote": "ส่งใบเสนอราคา",
+        "Send quote": "ส่งใบเสนอราคา",
+        "Send me a link": "ส่งลิงก์ให้ทางอีเมล",
+        "Send the request": "ส่งคำขอ",
+        "Submit order": "ส่งงาน",
+        "Submit registration": "ส่งการลงทะเบียน",
+        "Reopen": "เปิดใหม่",
+        "Revoke": "เพิกถอน",
+        "Reset password": "ตั้งรหัสผ่านใหม่",
+        "Update password": "บันทึกรหัสผ่านใหม่",
+        "Upload artwork": "อัปโหลดอาร์ตเวิร์ก",
+        "Upload regulation": "อัปโหลดระเบียบการ",
+        "Upload the design": "อัปโหลดแบบ",
+        "Waive": "ยกเว้นให้",
+        "Waive…": "ยกเว้นให้…",
+        "Undo waiver": "ยกเลิกการยกเว้น",
+        "Uphold": "รับคำร้อง",
+        "Withdraw": "ถอนตัว",
+        "Remove ticked": "นำรายการที่เลือกออก",
+        "Remove ticked events": "นำรายการแข่งที่เลือกออก",
+        "Remove back": "นำด้านหลังออก",
+        "Remove front": "นำด้านหน้าออก",
+        "Reserve": "สำรอง",
+        "Record payment": "บันทึกการชำระเงิน",
+        "Record a payment": "บันทึกการชำระเงิน",
+        "Record what arrived": "บันทึกยอดที่ได้รับ",
+        "Seed the start lists": "จัดสายรายชื่อลงแข่ง",
+        "Select against the criteria": "เลือกตามเงื่อนไข",
+        "Select from an event": "เลือกจากรายการแข่ง",
+        "Show the board": "แสดงกระดานผล",
+        "Show the start list": "แสดงรายชื่อลงแข่ง",
+        "Start from a template": "เริ่มจากแม่แบบ",
+        "Set it and sign in": "ตั้งรหัสแล้วเข้าสู่ระบบ",
+        "Set today's rate by hand": "กรอกอัตราวันนี้เอง",
+        "Use this rate": "ใช้อัตรานี้",
+        "Use these": "ใช้ข้อมูลนี้",
+        "Use these details": "ใช้รายละเอียดนี้",
+        "Use the registered teams": "ใช้ทีมที่ลงทะเบียนแล้ว",
+        "Work it out from the file": "คำนวณจากไฟล์",
+        "Work it out from the numbers": "คำนวณจากตัวเลข",
+        "Read it": "อ่านข้อมูล",
+        "Read it out of the regulation": "อ่านจากระเบียบการ",
+        "Read the page": "อ่านจากหน้าเอกสาร",
+        "Read the pass": "อ่านจากบัตรขึ้นเครื่อง",
+        "Read the table": "อ่านจากตาราง",
+        "Type it again": "พิมพ์อีกครั้ง",
+        "Mark shown cards printed": "บันทึกว่าพิมพ์บัตรที่แสดงแล้ว",
+        "Download card-bureau package": "ดาวน์โหลดชุดไฟล์สำหรับโรงพิมพ์บัตร",
+        "Raise the shortfall charges": "เรียกเก็บค่าปรับส่วนที่ขาด",
+        "Put the loose events here": "นำรายการที่ยังไม่จัดมาไว้ที่นี่",
+        "Registered teams": "ทีมที่ลงทะเบียน",
+        "Registration deadlines": "กำหนดปิดรับลงทะเบียน",
+        "Relay fee": "ค่าสมัครประเภทผลัด",
+        "Relay squads": "ชุดผลัด",
+        "Requests to reopen": "คำขอเปิดให้ส่งใหม่",
+        "Requirement": "ข้อกำหนด",
+        "Represented by": "ผู้แทน",
+        "Results file": "ไฟล์ผลการแข่งขัน",
+        "Revenue by service": "รายได้แยกตามบริการ",
+        "Role": "บทบาท",
+        "Room": "ห้องพัก",
+        "Room beside the warm-up pool": "ห้องข้างสระอบอุ่นร่างกาย",
+        "Rooming & vehicles": "ที่พักและยานพาหนะ",
+        "Rooming list (CSV)": "รายชื่อเข้าพัก (CSV)",
+        "Roster": "ตารางเวร",
+        "Routine": "ชุดการแสดง",
+        "Rows": "แถว",
+        "Rules this meet runs under": "ระเบียบที่ใช้ในการแข่งขันนี้",
+        "Safety craft on the water": "เรือรักษาความปลอดภัยในน้ำ",
+        "Sanctioning body": "องค์กรผู้รับรองการแข่งขัน",
+        "Scale %": "สัดส่วน %",
+        "Schedule": "กำหนดการ",
+        "Score": "คะแนนที่ทำได้",
+        "Search name or email": "ค้นหาชื่อหรืออีเมล",
+        "Seeding": "การจัดสาย",
+        "Selected": "ที่เลือกไว้",
+        "Service ID": "รหัสบริการ",
+        "Service price list": "รายการราคาบริการ",
+        "Service types": "ประเภทบริการ",
+        "Services booked": "บริการที่จองไว้",
+        "Services on this order": "บริการในงานนี้",
+        "Set at": "กำหนดเมื่อ",
+        "Set on": "ตั้งเมื่อ",
+        "Short course (25m)": "สระสั้น (25 ม.)",
+        "Short name": "ชื่อย่อ",
+        "Signature line 1": "บรรทัดลงนามที่ 1",
+        "Signature line 2": "บรรทัดลงนามที่ 2",
+        "Size": "ขนาด",
+        "Spend": "ยอดใช้จ่าย",
+        "Staff controls": "ส่วนควบคุมของเจ้าหน้าที่",
+        "Staff queue": "คิวงานเจ้าหน้าที่",
+        "Stars": "ดาว",
+        "Start": "เริ่ม",
+        "Start list": "รายชื่อลงแข่ง",
+        "Start lists (CSV)": "รายชื่อลงแข่ง (CSV)",
+        "Starts": "เริ่มเมื่อ",
+        "Starts at": "เริ่มเวลา",
+        "Station": "จุดประจำการ",
+        "Status history": "ประวัติสถานะ",
+        "Stroke": "ท่าว่าย",
+        "Supporting facts": "ข้อเท็จจริงประกอบ",
+        "Swimmers per craft": "นักว่ายน้ำต่อเรือหนึ่งลำ",
+        "Taken at": "วัดเมื่อ",
+        "Taken by": "ผู้วัด",
+        "Team load": "ปริมาณงานของทีม",
+        "Team manager's name": "ชื่อผู้จัดการทีม",
+        "Team or federation": "ทีมหรือสหพันธ์",
+        "Team withdrawal, after entries close": "ทีมถอนตัวหลังปิดรับสมัคร",
+        "Team withdrawal, after the draw": "ทีมถอนตัวหลังจับสลาก",
+        "Teams affected": "ทีมที่ได้รับผลกระทบ",
+        "Teams asking": "ทีมที่ขอมา",
+        "Technical Delegate": "ผู้แทนด้านเทคนิค",
+        "Tests planned": "การตรวจที่วางแผนไว้",
+        "The draw": "การจับสลาก",
+        "The email your account is under": "อีเมลที่ใช้เปิดบัญชี",
+        "The event ended at": "รายการจบเมื่อ",
+        "The log (CSV)": "บันทึกเหตุการณ์ (CSV)",
+        "The official hotel": "โรงแรมทางการ",
+        "The panel every session runs": "คณะกรรมการประจำทุกช่วงการแข่งขัน",
+        "The pool, and how it is seeded": "สระและวิธีจัดสาย",
+        "The programme": "รายการแข่งขัน",
+        "The standard": "เกณฑ์เวลา",
+        "The timetable": "ตารางแข่งขัน",
+        "Their title": "ตำแหน่งผู้ลงนาม",
+        "Three": "สาม",
+        "Time limit (minutes after the winner)": "เวลาจำกัด (นาทีหลังผู้ชนะ)",
+        "Timetable (CSV)": "ตารางแข่งขัน (CSV)",
+        "Title": "หัวเรื่อง",
+        "Top finishers per event": "ผู้เข้าเส้นชัยอันดับต้นของแต่ละรายการ",
+        "Total amount": "ยอดรวมทั้งสิ้น",
+        "Travel": "การเดินทาง",
+        "Turn buoys": "ทุ่นกลับตัว",
+        "Under": "ต่ำกว่า",
+        "Vendor cost": "ต้นทุนผู้ให้บริการ",
+        "Vendor cost (optional)": "ต้นทุนผู้ให้บริการ (ถ้ามี)",
+        "Warm-up opens, minutes before": "เปิดอบอุ่นร่างกายก่อนเริ่ม (นาที)",
+        "Water": "สภาพน้ำ",
+        "Water °C": "อุณหภูมิน้ำ °C",
+        "Withdrawal rules": "ระเบียบการถอนตัว",
+        "Withdrawals are free until": "ถอนตัวได้โดยไม่เสียค่าใช้จ่ายถึง",
+        "Withdrawn": "ถอนตัวแล้ว",
+        "Women / Girls only": "เฉพาะหญิง",
+        "Men / Boys only": "เฉพาะชาย",
+        "Youngest age": "อายุน้อยสุด",
+        "Reason": "สาเหตุ",
+        "Reason given": "สาเหตุที่แจ้ง",
+        "Receipt code": "รหัสใบเสร็จ",
+        "Receipts": "ใบเสร็จรับเงิน",
+        "Received": "ได้รับแล้ว",
+        "Reconciliation": "การกระทบยอด",
+        "Record highlights": "สถิติที่น่าสนใจ",
+        "Records broken": "สถิติที่ถูกทำลาย",
+        "Records this meet has set": "สถิติที่ทำได้ในรายการนี้",
+        "Records to measure against": "สถิติที่ใช้เทียบ",
+        "Reference & evidence": "เอกสารอ้างอิงและหลักฐาน",
+        "Refund (use a negative amount)": "คืนเงิน (ใส่จำนวนติดลบ)",
+        "News": "ข่าวสาร",
+        "No further transitions": "ไม่มีสถานะถัดไป",
+        "No invoice-billed organisations": "ไม่มีองค์กรที่วางบิล",
+        "No templates available": "ไม่มีแม่แบบให้เลือก",
+        "Not about one event": "ไม่เกี่ยวกับรายการใดรายการหนึ่ง",
+        "Not read as events": "ไม่ได้อ่านเป็นรายการแข่ง",
+        "Nudge across (mm)": "ขยับแนวนอน (มม.)",
+        "Nudge down (mm)": "ขยับแนวตั้ง (มม.)",
+        "Off — nobody outside can see it": "ปิด — บุคคลภายนอกมองไม่เห็น",
+        "On — anybody can read it": "เปิด — ทุกคนเข้าดูได้",
+        "President, Organising Committee": "ประธานคณะกรรมการจัดการแข่งขัน",
+        "Organising Committee": "คณะกรรมการจัดการแข่งขัน",
+        "Vice-President, Thailand Aquatics": "รองประธานสมาคมกีฬาว่ายน้ำแห่งประเทศไทย",
+        "PromptPay": "พร้อมเพย์",
+        "Rates, lead times, who to call": "อัตรา ระยะเวลา และผู้ติดต่อ",
+        "Bleed (mm)": "ระยะเผื่อตัด (มม.)",
+        "Judges min": "กรรมการขั้นต่ำ",
+        "Jury of Appeal must decide within, in hours":
+            "คณะกรรมการพิจารณาอุทธรณ์ต้องตัดสินภายใน (ชั่วโมง)",
+        "Leave a blank line between paragraphs.": "เว้นบรรทัดว่างระหว่างย่อหน้า",
+        "Event (if it is about one)": "รายการแข่ง (ถ้าเกี่ยวกับรายการใด)",
+        "Event(s) it awards": "รายการที่มอบรางวัล",
+        "Doping Control Agency of Thailand (DCAT)":
+            "สำนักงานควบคุมการใช้สารต้องห้ามทางการกีฬา (DCAT)",
+        "A withdrawal covers": "การถอนตัวครอบคลุมถึง",
+        "Mark": "คะแนนที่ให้",
+        "Diving with": "กระโดดน้ำร่วมกับ",
+        "CSV table": "ตาราง CSV",
+        "Complete": "เสร็จสมบูรณ์",
+        "Dates set": "กำหนดวันแล้ว",
+        "Entry times are what lanes come from": "เวลาที่ส่งคือที่มาของการจัดช่องว่าย",
+        "Event programme": "ตารางรายการแข่งขัน",
+        "Every limit is optional": "ทุกข้อจำกัดไม่บังคับ",
+        "Every team, in one file": "ทุกทีมในไฟล์เดียว",
+        "From receipt of the written decision.": "นับจากได้รับคำวินิจฉัยเป็นลายลักษณ์อักษร",
+        "After the end of the event concerned.": "นับจากรายการนั้นสิ้นสุด",
+        "Before the session starts. Swimming asks 1, artistic 2.":
+            "ก่อนช่วงการแข่งขันเริ่ม ว่ายน้ำขอ 1 คน ว่ายน้ำลีลา 2 คน",
+        "Anything fixed by hand is left where it is.": "รายการที่ตรึงไว้เองจะไม่ถูกย้าย",
+        "A medical certificate waives the fee": "ใบรับรองแพทย์ยกเว้นค่าธรรมเนียม",
+        "A team that doesn't come is bound by what is agreed":
+            "ทีมที่ไม่มาต้องผูกพันตามที่ตกลงไว้",
+        "Injury replacements, changed flights": "เปลี่ยนตัวจากการบาดเจ็บ เปลี่ยนเที่ยวบิน",
+        "Instead of typing 118 events": "แทนการพิมพ์ 118 รายการเอง",
+        "Joining link": "ลิงก์เข้าร่วม",
+        "Mandatory in the regulation": "ระเบียบการกำหนดให้ต้องมี",
+        "Medals per federation": "เหรียญต่อสหพันธ์",
+        "Minus-one rule for medals": "กฎลบหนึ่งสำหรับเหรียญรางวัล",
+        "No cap — all three places take a medal": "ไม่จำกัด — ทั้งสามอันดับได้เหรียญ",
+        "People per unit": "จำนวนคนต่อหน่วย",
+        "Prices from the regulation": "ราคาจากระเบียบการ",
+        "Printed from the names already on file": "พิมพ์จากรายชื่อที่มีในระบบ",
+        "Shown by a News block": "แสดงผ่านบล็อกข่าวสาร",
+        "Shown to teams as well": "แสดงให้ทีมเห็นด้วย",
+        "Straight out of the regulation": "ตรงตามระเบียบการ",
+        "Men's tournament": "สายการแข่งขันชาย",
+        "Open water swimming": "กีฬาว่ายน้ำมาราธอน",
+        "no limit": "ไม่จำกัด",
+        "no minimum": "ไม่มีขั้นต่ำ",
+        "on file": "มีในระบบ",
+        "all": "ทั้งหมด",
+        "any": "ใดก็ได้",
+        "max": "สูงสุด",
+        "print": "พิมพ์",
+        "remove": "นำออก",
+        "full results": "ผลการแข่งขันทั้งหมด",
+        "day sheet": "ใบงานประจำวัน",
+        "create one first": "สร้างก่อน",
+        "as declared": "ตามที่แจ้งไว้",
+        "declared, not yet matched": "แจ้งไว้แล้ว ยังไม่จับคู่",
+        "booking & invoice": "การจองและใบแจ้งหนี้",
+        "counts as official": "นับเป็นเจ้าหน้าที่",
+        "counts as guest": "นับเป็นแขก",
+        "(optional)": "(ถ้ามี)",
+        "(rooms)": "(ห้อง)",
+        "What": "เรื่อง",
+        "Which": "รายการใด",
+        "Which form": "แบบฟอร์มใด",
+        "What a card entitles the holder to": "สิทธิ์ที่ผู้ถือบัตรได้รับ",
+        "What can we help with?": "ให้เราช่วยเรื่องใด",
+        "What do you need?": "ต้องการบริการใด",
+        "What happened, and which rule it breaches": "เกิดอะไรขึ้น และขัดกับกฎข้อใด",
+        "What is on file": "ข้อมูลที่มีในระบบ",
+        "What is the protest about?": "ประท้วงเรื่องใด",
+        "What it costs us": "ต้นทุนของเรา",
+        "What it is": "คืออะไร",
+        "What it meant": "หมายความว่าอย่างไร",
+        "What the letters mean": "ความหมายของตัวอักษร",
+        "What the penalty was for": "เหตุที่ถูกปรับ",
+        "What the public sees": "สิ่งที่บุคคลทั่วไปเห็น",
+        "What was agreed.": "สิ่งที่ตกลงกันไว้",
+        "What's due when": "กำหนดชำระแต่ละงวด",
+        "What's on": "กำหนดการแข่งขัน",
+        "Whatever the orders are in": "ตามสกุลเงินของงาน",
+        "When & where": "เมื่อไรและที่ไหน",
+        "Where from": "มาจากที่ใด",
+        "Where it has got to": "ดำเนินการถึงขั้นใด",
+        "Where they are": "อยู่ที่ใด",
+        "Where you're up to": "ค้างอยู่ตรงไหน",
+        "Who gets one": "ใครได้รับ",
+        "Who it's for": "สำหรับใคร",
+        "Why it differs": "เหตุที่ต่างกัน",
+        "Your Jury of Appeal representative": "ผู้แทนของคุณในคณะกรรมการพิจารณาอุทธรณ์",
+        "Your order": "งานของคุณ",
+        "Your turn": "ถึงคิวคุณ",
+        "Write a message…": "เขียนข้อความ…",
+        "— every event already has a ceremony —": "— ทุกรายการมีพิธีมอบรางวัลแล้ว —",
+        "— no artistic swimming on this programme —": "— รายการนี้ไม่มีว่ายน้ำลีลา —",
+        "— no diving on this programme —": "— รายการนี้ไม่มีกระโดดน้ำ —",
+        "— pick an event —": "— เลือกรายการแข่ง —",
+        "— vacant —": "— ยังว่าง —",
+        "…or copy a standard World Aquatics programme":
+            "…หรือคัดลอกรายการมาตรฐานของ World Aquatics",
+        "…or paste the table": "…หรือวางตาราง",
+        "← All results": "← ผลทั้งหมด",
+        "← Back": "← ย้อนกลับ",
+        "← Back to the competition": "← กลับไปที่การแข่งขัน",
+        "← Competitions": "← การแข่งขัน",
+        "e.g. TAO27-H4KD-9PQR": "เช่น TAO27-H4KD-9PQR",
+        "e.g. 32.7500": "เช่น 32.7500",
+        "e.g. 7Qk2mZ0pXn4A": "เช่น 7Qk2mZ0pXn4A",
+        "e.g. ACC-05A": "เช่น ACC-05A",
+        "e.g. TAO-0042": "เช่น TAO-0042",
+        "e.g. correspondent bank charges": "เช่น ค่าธรรมเนียมธนาคารตัวกลาง",
+        "e.g. Dive team, November intake": "เช่น ทีมกระโดดน้ำ รอบเดือนพฤศจิกายน",
+        "e.g. Draft delivered for review": "เช่น ส่งฉบับร่างให้ตรวจแล้ว",
+        "e.g. Includes certified stamp": "เช่น รวมตรารับรอง",
+        "e.g. PO or cost centre": "เช่น เลขใบสั่งซื้อหรือศูนย์ต้นทุน",
+        "e.g. Session 3 starts an hour later": "เช่น ช่วงที่ 3 เริ่มช้าลงหนึ่งชั่วโมง",
+        "(e.g. regulation article)": "(เช่น ข้อในระเบียบการ)",
+        "en-th translation, venue coordination": "แปลอังกฤษ-ไทย ประสานงานสถานที่",
+        "Royal Thai embassy website, 12 Mar": "เว็บไซต์สถานเอกอัครราชทูตไทย 12 มี.ค.",
+        "Royal Thai Embassy, …": "สถานเอกอัครราชทูตไทย …",
+        "Thailand Singapore Malaysia Indonesia": "ไทย สิงคโปร์ มาเลเซีย อินโดนีเซีย",
+        "Thailand, Singapore, Malaysia": "ไทย สิงคโปร์ มาเลเซีย",
+        "Thammasat, Rangsit — 50 m": "ธรรมศาสตร์ รังสิต — 50 ม.",
+        "check": "ตรวจใบเสร็จ",
+        "name": "ชื่อ",
+        # --- entries with a number in them. # stands for the number;
+        # see the note beside I18N_NUM in the translator for how it works
+        # and why it only ever fires on the portal's own wording. ---
+        "# orders": "# รายการงาน",
+        "# order(s)": "# รายการงาน",
+        "# event(s)": "# รายการ",
+        "# event(s) on the grid": "# รายการในตาราง",
+        "# flight(s)": "# เที่ยวบิน",
+        "# race(s)": "# การแข่ง",
+        "# team(s)": "# ทีม",
+        "# person(s)": "# คน",
+        "# people": "# คน",
+        "# day(s)": "# วัน",
+        "# days": "# วัน",
+        "# night(s)": "# คืน",
+        "# room(s)": "# ห้อง",
+        "# session(s)": "# ช่วงการแข่งขัน",
+        "# card(s)": "# บัตร",
+        "# medal(s)": "# เหรียญ",
+        "# entry(s)": "# รายการที่ส่ง",
+        "# entries": "# รายการที่ส่ง",
+        "# result(s)": "# ผล",
+        "# slot(s)": "# ช่วงเวลา",
+        "# lane(s)": "# ช่องว่าย",
+        "# swimmer(s)": "# นักว่ายน้ำ",
+        "# cover(s)": "# มื้อ",
+        "# cover(s) across # day(s)": "# มื้อ ใน # วัน",
+        "# person(s) being fed.": "จัดอาหารให้ # คน",
+        "# minute(s)": "# นาที",
+        "# hour(s)": "# ชั่วโมง",
+        "Lane #": "ช่องว่าย #",
+        "Swimmer #": "นักว่ายน้ำ #",
+        "Leg #": "ไม้ผลัดที่ #",
+        "Judge of Stroke #": "ผู้ตัดสินท่าว่าย #",
+        "Timekeeper #": "ผู้จับเวลา #",
+        "Inspector of Turns #": "ผู้ตรวจการกลับตัว #",
+        "Group #": "กลุ่ม #",
+        "Day #": "วันที่ #",
+        "Session #": "ช่วงการแข่งขันที่ #",
+        "Heat #": "ฮีทที่ #",
+        "Round #": "รอบที่ #",
+        "Station #": "จุดประจำการที่ #",
+        "relay ×#": "ผลัด ×#",
+        "# m Free": "ฟรีสไตล์ # ม.",
+        "# m Back": "กรรเชียง # ม.",
+        "# m Breast": "กบ # ม.",
+        "# m Butterfly": "ผีเสื้อ # ม.",
+        "# m Individual Medley": "เดี่ยวผสม # ม.",
+        "Men # m Free": "ฟรีสไตล์ # ม. ชาย",
+        "Women # m Free": "ฟรีสไตล์ # ม. หญิง",
+        "Men # m Back": "กรรเชียง # ม. ชาย",
+        "Women # m Back": "กรรเชียง # ม. หญิง",
+        "Men # m Breast": "กบ # ม. ชาย",
+        "Women # m Breast": "กบ # ม. หญิง",
+        "Men # m Butterfly": "ผีเสื้อ # ม. ชาย",
+        "Women # m Butterfly": "ผีเสื้อ # ม. หญิง",
+        "Men # m Individual Medley": "เดี่ยวผสม # ม. ชาย",
+        "Women # m Individual Medley": "เดี่ยวผสม # ม. หญิง",
+        "Men #km": "# กม. ชาย",
+        "Women #km": "# กม. หญิง",
+        "Men #m springboard": "สปริงบอร์ด # ม. ชาย",
+        "Women #m springboard": "สปริงบอร์ด # ม. หญิง",
+        "Men #m platform": "แพลตฟอร์ม # ม. ชาย",
+        "Women #m platform": "แพลตฟอร์ม # ม. หญิง",
+        "Men #m synchronised": "กระโดดน้ำคู่ # ม. ชาย",
+        "Women #m synchronised": "กระโดดน้ำคู่ # ม. หญิง",
+        "Mixed #m synchronised": "กระโดดน้ำคู่ # ม. ผสม",
+        "# × # m Free Relay": "ผลัดฟรีสไตล์ # × # ม.",
+        "# × # m Medley Relay": "ผลัดผสม # × # ม.",
+        "# × # m Free Relay (Mixed)": "ผลัดฟรีสไตล์ # × # ม. ผสม",
+        "# × # m Medley Relay (Mixed)": "ผลัดผสม # × # ม. ผสม",
+        "Men # × # m Free Relay": "ผลัดฟรีสไตล์ # × # ม. ชาย",
+        "Women # × # m Free Relay": "ผลัดฟรีสไตล์ # × # ม. หญิง",
+        "Men # × # m Medley Relay": "ผลัดผสม # × # ม. ชาย",
+        "Women # × # m Medley Relay": "ผลัดผสม # × # ม. หญิง",
+        "Mixed #x#m relay": "ผลัดผสม #x# ม.",
+        "Vacant": "ยังว่าง",
+        "Event transport": "การรับส่งในการแข่งขัน",
+        "Meals at the venue": "อาหารที่สนามแข่ง",
+        "Official accommodation": "ที่พักทางการ",
+        "Opening ceremony & banquet": "พิธีเปิดและงานเลี้ยง",
+        "Training pool sessions": "ช่วงใช้สระฝึกซ้อม",
+        "Venue parking": "ที่จอดรถในสนาม",
+        "Beach start": "เริ่มจากชายหาด",
+        "From a pontoon": "เริ่มจากแพ",
+        "Mass start in the water": "เริ่มพร้อมกันในน้ำ",
+        "Rolling start, by seeded groups": "ทยอยเริ่มตามกลุ่มที่จัดสาย",
+        "not used": "ไม่ได้ใช้",
+        "No limit set": "ไม่ได้กำหนดขีดจำกัด",
+        "no reading yet": "ยังไม่ได้วัด",
+        "per gender": "ต่อเพศ",
+        "shares the total": "ใช้โควตารวม",
+        "No passport number on file": "ไม่มีเลขหนังสือเดินทางในระบบ",
+        "done": "เสร็จแล้ว",
+        "Registered": "ลงทะเบียนแล้ว",
+        "Registering": "กำลังลงทะเบียน",
+        "Accommodation": "ที่พัก",
+        "Training facility": "สถานที่ฝึกซ้อม",
+        "Transportation": "การขนส่ง",
+        "per room / night": "ต่อห้อง / คืน",
+        "per person / day": "ต่อคน / วัน",
+        "per vehicle / day": "ต่อคัน / วัน",
+        "per day": "ต่อวัน",
+        "ready to start": "พร้อมเริ่ม",
+        "Running": "กำลังดำเนินอยู่",
+        "Regulation uploaded": "อัปโหลดระเบียบการแล้ว",
+        "middle of the course 40 cm": "กลางเส้นทาง 40 ซม.",
+        "Men's solo free": "เดี่ยวฟรี ชาย",
+        "Men's solo technical": "เดี่ยวเทคนิค ชาย",
+        "Women's solo free": "เดี่ยวฟรี หญิง",
+        "Women's solo technical": "เดี่ยวเทคนิค หญิง",
+        "Women's duet free": "คู่ฟรี หญิง",
+        "Women's duet technical": "คู่เทคนิค หญิง",
+        "Mixed duet free": "คู่ฟรี ผสม",
+        "Mixed duet technical": "คู่เทคนิค ผสม",
+        "Mixed team event": "ทีมผสม",
+        "Team acrobatic": "ทีมกายกรรม",
+        "Team free": "ทีมฟรี",
+        "Team technical": "ทีมเทคนิค",
+        "Women's tournament": "สายการแข่งขันหญิง",
+        "Water polo and the other team sports": "โปโลน้ำและกีฬาประเภททีมอื่น",
+        "Teams, one per line — put the seeds first": "ทีมละหนึ่งบรรทัด — ใส่ทีมวางอันดับก่อน",
+        "The document everything else follows": "เอกสารที่ทุกอย่างอ้างอิง",
+        "The draw is made at it": "การจับสลากทำในที่ประชุมนี้",
+        "Then edit anything": "แล้วแก้ไขได้ทุกจุด",
+        "Top to bottom, as the page reads": "เรียงจากบนลงล่างตามที่หน้าแสดง",
+        "Transport between hotel, venue and airport is in the rate":
+            "อัตรานี้รวมการรับส่งระหว่างโรงแรม สนาม และสนามบิน",
+        "Two — the third of one federation is kept off the podium":
+            "สอง — คนที่สามของสหพันธ์เดียวกันไม่ขึ้นแท่น",
+        "Who came, and what was agreed": "ใครมาประชุม และตกลงอะไรกัน",
+        "Who stands where, and when": "ใครยืนตรงไหน เมื่อไร",
+        "Withdrawals are free until this meeting":
+            "ถอนตัวได้โดยไม่เสียค่าใช้จ่ายจนถึงการประชุมนี้",
+        "# bytes": "# ไบต์",
+        "# °C — no wetsuits": "# °C — ห้ามใส่ชุดเวตสูท",
+        "# session(s) · # ready · # position(s) vacant":
+            "# ช่วงการแข่งขัน · พร้อม # · ยังว่าง # ตำแหน่ง",
+        "# race(s) · # ready to start": "# การแข่ง · พร้อมเริ่ม #",
+        "# position(s) vacant": "ยังว่าง # ตำแหน่ง",
+        "Chairman": "ประธานกรรมการ",
+        "Vice Chairman": "รองประธานกรรมการ",
+        "Chief Finish Judge": "หัวหน้าผู้ตัดสินเส้นชัย",
+        "Chief Inspector of Start & Turns": "หัวหน้าผู้ตรวจการปล่อยตัวและกลับตัว",
+        "Chief Inspector of End Turns": "หัวหน้าผู้ตรวจการกลับตัวปลายสระ",
+        "Control Room Official": "เจ้าหน้าที่ห้องควบคุม",
+        "Judge": "กรรมการ",
+        "Technical Controller": "ผู้ควบคุมด้านเทคนิค",
+        "Jury of Appeal, Chairman": "ประธานคณะกรรมการพิจารณาอุทธรณ์",
+        "Jury of Appeal, Member": "กรรมการพิจารณาอุทธรณ์",
+        "Support Staff": "เจ้าหน้าที่สนับสนุน",
+        "World Aquatics Gold": "ใบอนุญาตระดับทอง World Aquatics",
+        "World Aquatics Silver": "ใบอนุญาตระดับเงิน World Aquatics",
+        "World Aquatics Bronze": "ใบอนุญาตระดับทองแดง World Aquatics",
+        "Continental licence": "ใบอนุญาตระดับทวีป",
+        "National federation officer": "เจ้าหน้าที่สมาคมระดับชาติ",
+        "Club official": "เจ้าหน้าที่สโมสร",
+        "Trainee / practice official": "เจ้าหน้าที่ฝึกหัด",
+        "Intent to participate": "แจ้งความจำนงเข้าร่วม",
+        "Entry by Numbers": "แจ้งจำนวนผู้เข้าแข่งขัน",
+        "Accommodation Form": "แบบฟอร์มที่พัก",
+        "Final Entry": "รายชื่อผู้เข้าแข่งขันฉบับสมบูรณ์",
+        "Rooming List": "รายชื่อเข้าพัก",
+        "Every athlete by name, against the events they swim.":
+            "รายชื่อนักกีฬาทุกคน พร้อมรายการที่ลงแข่ง",
+        "How many rooms to reserve, and how many beds in each.":
+            "จำนวนห้องที่ต้องจอง และจำนวนเตียงในแต่ละห้อง",
+        "Course inspection": "การตรวจเส้นทาง",
+        "Pre-race briefing": "การประชุมก่อนแข่ง",
+        "Other meeting": "การประชุมอื่น",
+        "Other services": "บริการอื่น",
+        "Price-list order": "งานจากรายการราคา",
+        "No meetings on the calendar yet.": "ยังไม่มีการประชุมในปฏิทิน",
+        "No team has asked to be let back in.": "ยังไม่มีทีมขอเปิดให้ส่งใหม่",
+        "(the minus one rule)": "(กฎลบหนึ่ง)",
+        "Breakfast · #:#–#:#": "อาหารเช้า · #:#–#:#",
+        "Lunch · #:#–#:#": "อาหารกลางวัน · #:#–#:#",
+        "Dinner · #:#–#:#": "อาหารเย็น · #:#–#:#",
+        "#-#-# to #-#-#": "#-#-# ถึง #-#-#",
+        "Course: LCM · Currency: USD": "ประเภทสระ: LCM · สกุลเงิน: USD",
+        "Course: SCM · Currency: USD": "ประเภทสระ: SCM · สกุลเงิน: USD",
+        "Course: LCM · Currency: THB": "ประเภทสระ: LCM · สกุลเงิน: THB",
+        "Course: SCM · Currency: THB": "ประเภทสระ: SCM · สกุลเงิน: THB",
         "Switch to English": "Switch to English",
         "Switch to ไทย": "เปลี่ยนเป็นภาษาไทย",
     },
@@ -25130,7 +25657,13 @@ def thai_collisions(table):
                   {"Entries closed", "Entries close"}, {"Cannot tell", "Nobody can tell"},
                   {"Add", "Add them"}, {"Notes", "Note"}, {"Files", "File"},
                   {"Contact person", "Contact"},
-                  {"days to go", "day to go"}]
+                  {"days to go", "day to go"},
+                  {"Programme", "The programme"}, {"Timetable", "The timetable"},
+                  {"What is on", "What's on"}, {"Send a quote", "Send quote"},
+                  {"Record payment", "Record a payment"},
+                  # English spells one count two ways; Thai spells it once.
+                  {"# person(s)", "# people"}, {"# day(s)", "# days"},
+                  {"# entry(s)", "# entries"}, {"# orders", "# order(s)"}]
 
     def plainly(word):
         # Entry/Entries and category/categories are one word in Thai as surely
@@ -25523,6 +26056,43 @@ for (const [english, thai] of Object.entries(I18N)) {
   if (thai && !I18N_BACK[thai]) I18N_BACK[thai] = english;
 }
 
+/* Anything with a number in it.
+ *
+ * A dictionary keyed on whole strings can never match "5 orders", "Lane 3" or
+ * "180 cover(s) across 5 day(s)", because the number is different every time.
+ * That left a Thai page with English scattered through it wherever a count
+ * appeared, which is most places — and a page that is Thai apart from the
+ * numbers reads worse than one that was never translated.
+ *
+ * So an entry may be written with # standing for a number: "# orders" gives
+ * "# รายการงาน". The numbers are taken out of the text, the pattern is looked
+ * up, and they are put back in the order they were found. An entry whose Thai
+ * does not have the same number of #s as the text has numbers is skipped
+ * rather than rendered with a # showing.
+ *
+ * It has a second property worth having: it only ever fires on wording the
+ * portal itself generated. A committee that renames an event to something of
+ * their own no longer matches the pattern, and their name is left alone.
+ */
+const I18N_NUM = {}, I18N_NUM_BACK = {};
+for (const [english, thai] of Object.entries(I18N)) {
+  if (!english.includes("#") || !thai) continue;
+  I18N_NUM[english] = thai;
+  if (!I18N_NUM_BACK[thai]) I18N_NUM_BACK[thai] = english;
+}
+const I18N_NUMBER = /\d+(?:[.,]\d+)?/g;
+
+function translateNumeric(text, table) {
+  const pattern = text.replace(I18N_NUMBER, "#");
+  if (pattern === text) return null;            // nothing numeric in it
+  const target = table[pattern];
+  if (!target) return null;
+  const numbers = text.match(I18N_NUMBER) || [];
+  if ((target.match(/#/g) || []).length !== numbers.length) return null;
+  let index = 0;
+  return target.replace(/#/g, () => numbers[index++]);
+}
+
 function getLang() {
   try { return localStorage.getItem(LANG_KEY) || "en"; } catch (e) { return "en"; }
 }
@@ -25535,12 +26105,23 @@ function t(text) {
   const lang = getLang();
   const trimmed = String(text == null ? "" : text).trim();
   if (!trimmed) return text;
-  if (lang === "th") return I18N[trimmed] || trimmed;
-  return I18N_BACK[trimmed] || trimmed;
+  const table = lang === "th" ? I18N : I18N_BACK;
+  const numeric = lang === "th" ? I18N_NUM : I18N_NUM_BACK;
+  return table[trimmed] || translateNumeric(trimmed, numeric) || trimmed;
 }
 
 /* Text nodes inside these are data or code, not chrome. */
 const I18N_SKIP = new Set(["SCRIPT", "STYLE", "TEXTAREA", "CODE", "PRE"]);
+
+function translateTextNode(node, lang) {
+  const table = lang === "th" ? I18N : I18N_BACK;
+  const numeric = lang === "th" ? I18N_NUM : I18N_NUM_BACK;
+  // Keep whatever spacing the markup had; only the words change.
+  const match = node.nodeValue.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  if (!match[2]) return;
+  const swapped = table[match[2]] || translateNumeric(match[2], numeric);
+  if (swapped) node.nodeValue = match[1] + swapped + match[3];
+}
 
 function translateTree(root) {
   const lang = getLang();
@@ -25560,12 +26141,7 @@ function translateTree(root) {
   });
   const pending = [];
   while (walker.nextNode()) pending.push(walker.currentNode);
-  for (const node of pending) {
-    // Keep whatever spacing the markup had; only the words change.
-    const match = node.nodeValue.match(/^(\s*)([\s\S]*?)(\s*)$/);
-    const swapped = table[match[2]];
-    if (swapped) node.nodeValue = match[1] + swapped + match[3];
-  }
+  for (const node of pending) translateTextNode(node, lang);
   for (const el of root.querySelectorAll ? root.querySelectorAll("[placeholder],[title]") : []) {
     for (const attr of ["placeholder", "title"]) {
       const had = el.getAttribute(attr);
@@ -25592,10 +26168,12 @@ function startTranslating() {
     for (const record of records) {
       for (const node of record.addedNodes) {
         if (node.nodeType === 1) translateTree(node);
-        else if (node.nodeType === 3 && node.nodeValue && node.nodeValue.trim()) {
-          const table = getLang() === "th" ? I18N : I18N_BACK;
-          const swapped = table[node.nodeValue.trim()];
-          if (swapped) node.nodeValue = node.nodeValue.replace(node.nodeValue.trim(), swapped);
+        else if (node.nodeType === 3 && node.nodeValue) {
+          // A text node put straight into an element that is already on the
+          // page — everything set with .textContent arrives this way.
+          if (!node.parentElement || !node.parentElement.closest("[data-no-i18n]")) {
+            translateTextNode(node, getLang());
+          }
         }
       }
     }
@@ -29172,8 +29750,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             <button class="small" id="cer-plan-btn">Plan the rest</button></div>
         </div>
         <div class="grid-2" style="margin-top:8px;">
-          <div><label for="cer-cap">Medals per federation <span class="muted">(the minus one
-            rule)</span></label><select id="cer-cap">
+          <div><label for="cer-cap">Medals per federation <span class="muted">(the minus one rule)</span></label><select id="cer-cap">
             <option value="">No cap — all three places take a medal</option>
             <option value="2">Two — the third of one federation is kept off the podium</option>
             <option value="1">One</option>
@@ -30491,7 +31068,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         show("tp-unmet-card", data.unmet.length > 0);
         $("tp-unmet-note").textContent = `${data.unmet.length} flight(s)`;
         $("tp-unmet").innerHTML = data.unmet.length === 0 ? "" :
-          `<table class="data"><thead><tr><th>Name</th><th>Team</th><th style="width:110px;">Way</th>
+          `<table class="data"><thead><tr><th>Name</th><th>Team</th><th style="width:110px;">Direction</th>
             <th style="width:110px;">Flight</th><th style="width:170px;">When</th>
             <th style="width:90px;">Airport</th></tr></thead><tbody>
             ${data.unmet.map((u) => `<tr><td>${esc(u.full_name)}</td>
@@ -35764,6 +36341,7 @@ def run_selftest():
     global DB_PATH, PBKDF2_ITERATIONS
     import io
     import shutil
+    import subprocess
     import tempfile
 
     global FX_PROVIDER, fetch_fx_rate
@@ -41665,6 +42243,104 @@ def run_selftest():
         check("and so are the start lists — that is what a family reads beforehand",
               status == 200, status)
 
+        # --- the Thai, and getting it reviewed by somebody who reads Thai -----
+        # The table is the one part of this system written in a language its
+        # author does not have as a first language, so the checks here are the
+        # ones that catch what a careful non-native still gets wrong: a word
+        # doing duty for two ideas, a register nobody uses in software, and a
+        # reviewer's corrections that cannot be got back in.
+        thai = TRANSLATIONS.get("th", {})
+        check("there is a Thai table at all", len(thai) > 700, len(thai))
+        check("no Thai word is doing duty for two unrelated English ones",
+              not thai_collisions(thai), thai_collisions(thai))
+        polite = [e for e, t in thai.items() if "ครับ" in t or "ค่ะ" in t]
+        check("nothing says ครับ or ค่ะ — software has no gender to commit to",
+              not polite, polite)
+        # Not a ban on pronouns: ของฉัน is what Thai software says for "my",
+        # and "awaiting your approval" means a different thing with the "your"
+        # taken out. The smell is a pronoun the translator *put in* — English
+        # that had none coming back with a คุณ or a ฉัน in it, which is what
+        # word-by-word translation does.
+        # "Account" is the deliberate exception and the mirror image of the
+        # rule: the English top bar can say Account because standing in it
+        # supplies the "my", and Thai cannot — บัญชี on its own is a ledger.
+        deliberate = {"Account"}
+        added = [e for e, t in thai.items()
+                 if ("ฉัน" in t or "คุณ" in t) and e not in deliberate
+                 and not re.search(r"\b(my|mine|your|yours|you|I|I've)\b", e, re.I)]
+        check("no Thai entry introduces a pronoun the English never had",
+              not added, added)
+        # A pattern whose Thai has the wrong number of #s is skipped at runtime
+        # rather than rendered, so the symptom is a line that silently stays
+        # English — which is exactly the sort of thing nobody notices for months.
+        lopsided = [(e, t) for e, t in thai.items()
+                    if "#" in e and e.count("#") != t.count("#")]
+        check("every numbered pattern has a # in the Thai for each # in the English",
+              not lopsided, lopsided)
+        check("and there are patterns to begin with",
+              sum(1 for e in thai if "#" in e) > 50,
+              sum(1 for e in thai if "#" in e))
+        untranslated = [e for e, t in thai.items() if not t.strip()]
+        check("no entry is present but empty", not untranslated, untranslated)
+        latin = [e for e, t in thai.items()
+                 if not re.search(r"[฀-๿]", t) and e != "Switch to English"]
+        check("every entry actually has Thai in it", not latin, latin)
+
+        review_file = workdir / "thai-review.csv"
+        i18n_export(str(review_file), quiet=True)
+        with open(review_file, encoding="utf-8-sig", newline="") as handle:
+            review = list(csv.reader(handle))
+        check("the review file has a row for every string",
+              len(review) == len(thai) + 1, len(review))
+        check("and the columns a reviewer needs",
+              review[0] == ["English", "Thai", "Suggested Thai", "Where it appears"],
+              review[0])
+        check("written with a byte-order mark, or Excel opens Thai as mojibake",
+              review_file.read_bytes().startswith(b"\xef\xbb\xbf"),
+              review_file.read_bytes()[:4])
+
+        # The round trip, run against a copy of this file rather than this one.
+        # It edits Python source, so the test that matters is that the source it
+        # leaves behind is still Python and says what the reviewer asked for.
+        copy_path = workdir / "portal_copy.py"
+        shutil.copy(Path(__file__), copy_path)
+        for row in review[1:]:
+            if row[0] == "Hotel":
+                row[2] = "ที่พักนักกีฬา"
+        review[1:1] = [["Fax number", "โทรสาร", "เบอร์โทรสาร", "nowhere"]]
+        edited = workdir / "edited.csv"
+        with open(edited, "w", encoding="utf-8-sig", newline="") as handle:
+            csv.writer(handle).writerows(review)
+        done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(edited)],
+                              capture_output=True, text=True)
+        check("a reviewed file applies", done.returncode == 0, done.stdout + done.stderr)
+        check("and says which lines it changed", "Hotel" in done.stdout, done.stdout)
+        check("and ignores a suggestion for a string that no longer exists",
+              "Fax number" in done.stdout and "ignored" in done.stdout, done.stdout)
+        after = copy_path.read_text(encoding="utf-8")
+        check("the file it leaves behind is still Python",
+              ast.parse(after) is not None)
+        check("and carries the reviewer's wording",
+              '"Hotel": "ที่พักนักกีฬา"' in after,
+              [line for line in after.splitlines() if '"Hotel"' in line])
+        check("with the file as it was kept beside it",
+              (workdir / "portal_copy.py.bak").exists())
+
+        # A suggestion that would collide is refused, and refused before writing.
+        shutil.copy(Path(__file__), copy_path)
+        for row in review[1:]:
+            if row[0] == "Hotel":
+                row[2] = thai["Venue"]
+        clashing = workdir / "clashing.csv"
+        with open(clashing, "w", encoding="utf-8-sig", newline="") as handle:
+            csv.writer(handle).writerows(review)
+        done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(clashing)],
+                              capture_output=True, text=True)
+        check("a suggestion that collides with another word is refused",
+              done.returncode == 1 and "Refused" in done.stdout, done.stdout)
+        check("and refused before anything is written",
+              f'"Hotel": "{thai["Hotel"]}"' in copy_path.read_text(encoding="utf-8"))
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -41795,6 +42471,8 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
   python3 order_portal.py --demo-meet     seed a worked championship to click through
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
+  python3 order_portal.py --i18n-export   write the Thai out as a spreadsheet for a reviewer
+  python3 order_portal.py --i18n-import FILE  read a reviewed spreadsheet back in
   python3 order_portal.py --port 8080     serve on another port
   python3 order_portal.py --host 0.0.0.0  listen on every interface
   python3 order_portal.py --no-debug      no reloader or debugger
@@ -42106,16 +42784,11 @@ def seed_demo_meet(quiet=False):
     return cid
 
 
-def i18n_report(limit=40):
-    """What the pages say, and how much of it is translated.
+def i18n_where():
+    """Every translatable string, and which pages it is on.
 
-    A half-translated portal is fine — what is not fine is not knowing which
-    half. This reads the strings out of the pages themselves rather than out of
-    a list somebody maintains by hand, so it cannot drift from what is on
-    screen. It looks for the short pieces of chrome a dictionary can hold: the
-    headings, buttons, table headers, labels and placeholders. Long prose is
-    excluded on purpose — a paragraph explaining a rule is a translation job
-    for a person, not a dictionary lookup.
+    Shared by the report and the export so a reviewer and the coverage figure
+    are always looking at the same list.
     """
     import html as html_module
 
@@ -42133,7 +42806,161 @@ def i18n_report(limit=40):
             if not re.search(r"[A-Za-z]", text):
                 continue
             seen.setdefault(text, set()).add(path)
+    return seen
 
+
+def i18n_export(path="thai-review.csv", quiet=False):
+    """Write the whole Thai table out for somebody who reads Thai to go through.
+
+    The honest position on this translation is that it was written by somebody
+    who reads Thai and is not a native speaker, and the fix for that is a Thai
+    colleague reading it — not another pass by the same hand. That is only
+    going to happen if it can be done in a spreadsheet over a coffee rather
+    than in a Python file, so this writes one and --i18n-import reads it back.
+
+    The BOM is not decoration: Excel opens a UTF-8 CSV as Windows-874 without
+    it and every Thai string arrives as mojibake, which is exactly the sort of
+    thing that makes somebody give up on the task.
+    """
+    table = TRANSLATIONS.get("th", {})
+    where = i18n_where()
+    rows = [("English", "Thai", "Suggested Thai", "Where it appears")]
+    for english in sorted(table, key=lambda s: (-len(where.get(s, ())), s.lower())):
+        on = sorted(p.strip("/") for p in where.get(english, ()))
+        # A string that is on twenty-seven pages is on every page, and printing
+        # all twenty-seven of them in a spreadsheet cell helps nobody read it.
+        pages = ("every page" if len(on) > len(PAGES) // 2
+                 else ", ".join(on) if on else "built in JavaScript")
+        rows.append((english, table[english], "", pages))
+    with open(path, "w", encoding="utf-8-sig", newline="") as handle:
+        csv.writer(handle).writerows(rows)
+    if not quiet:
+        print(f"{len(table)} strings written to {path}")
+        print("Leave 'Suggested Thai' blank to keep a line as it is. When it "
+              "comes back:\n    python3 order_portal.py --i18n-import " + path)
+    return 0
+
+
+def i18n_import(path):
+    """Read a reviewed file back and apply it to this source file.
+
+    It refuses more readily than it applies. A suggestion for a string that is
+    no longer in the table is reported rather than guessed at; a suggestion
+    that would make one Thai word stand for two different English ones is
+    refused outright, because that is the failure this system has already had
+    twice and it is invisible once it is in. The original is kept beside the
+    file as .bak before anything is written.
+    """
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+    except OSError as problem:
+        print(f"! Cannot read {path}: {problem}")
+        return 1
+    if not rows or [c.strip().lower() for c in rows[0][:2]] != ["english", "thai"]:
+        print("! That does not look like a file --i18n-export wrote: the first "
+              "row should read English, Thai, Suggested Thai, Where it appears.")
+        return 1
+
+    table = TRANSLATIONS.get("th", {})
+    wanted, unknown = {}, []
+    for row in rows[1:]:
+        if len(row) < 3:
+            continue
+        english, suggestion = row[0].strip(), row[2].strip()
+        if not suggestion or suggestion == (row[1] or "").strip():
+            continue
+        if english not in table:
+            unknown.append(english)
+            continue
+        wanted[english] = suggestion
+    for english in unknown:
+        print(f"  ignored — no longer a string in the portal: {english}")
+    if not wanted:
+        print("Nothing to apply: every 'Suggested Thai' column was blank or "
+              "the same as what is already there.")
+        return 0
+
+    proposed = dict(table, **wanted)
+    clashes = thai_collisions(proposed)
+    if clashes:
+        print("! Refused. These would leave one Thai word standing for two "
+              "different English ones:")
+        for thai, words in clashes:
+            print(f"    {thai} — " + ", ".join(words))
+        print("  Nothing has been written. Give one of each pair its own "
+              "wording and send the file again.")
+        return 1
+
+    source = Path(__file__)
+    text = source.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    spans = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Dict) and node.keys and node.keys[0] is not None):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if (isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    and key.value in wanted and isinstance(value, ast.Constant)
+                    and value.value == table[key.value]):
+                spans[key.value] = value
+    # The splice is done on bytes, because ast reports col_offset in UTF-8
+    # bytes and every line of this table has Thai on it. Counting characters
+    # instead lands the cut in the middle of a string, which is exactly as
+    # obvious afterwards as it sounds and not at all obvious before.
+    raw = text.encode("utf-8")
+    starts, offset = [0], 0
+    for line in raw.splitlines(keepends=True):
+        offset += len(line)
+        starts.append(offset)
+
+    def span_of(node):
+        return (starts[node.lineno - 1] + node.col_offset,
+                starts[node.end_lineno - 1] + node.end_col_offset)
+
+    edits = []
+    for english, suggestion in wanted.items():
+        node = spans.get(english)
+        if node is None:
+            print(f"  by hand, please — could not find one clear place in the "
+                  f"source for: {english}")
+            continue
+        edits.append((span_of(node), english, suggestion))
+    if not edits:
+        return 1
+    for (start, end), english, suggestion in sorted(edits, reverse=True):
+        raw = raw[:start] + json.dumps(suggestion, ensure_ascii=False).encode("utf-8") + raw[end:]
+    rewritten = raw.decode("utf-8")
+    # Nothing is written until the result is known to be a Python file. A
+    # reviewer's spreadsheet should not be able to break the portal.
+    try:
+        ast.parse(rewritten)
+    except SyntaxError as broken:
+        print(f"! Refused: applying those would not leave valid Python "
+              f"({broken}). Nothing has been written.")
+        return 1
+    backup = source.with_suffix(source.suffix + ".bak")
+    backup.write_text(text, encoding="utf-8")
+    source.write_text(rewritten, encoding="utf-8")
+    print(f"{len(edits)} line(s) changed. The file as it was is in {backup.name}.")
+    for _span, english, suggestion in edits:
+        print(f"    {english}\n      {table[english]}  ->  {suggestion}")
+    print("\nRun the tests before trusting it: python3 order_portal.py --selftest")
+    return 0
+
+
+def i18n_report(limit=40):
+    """What the pages say, and how much of it is translated.
+
+    A half-translated portal is fine — what is not fine is not knowing which
+    half. This reads the strings out of the pages themselves rather than out of
+    a list somebody maintains by hand, so it cannot drift from what is on
+    screen. It looks for the short pieces of chrome a dictionary can hold: the
+    headings, buttons, table headers, labels and placeholders. Long prose is
+    excluded on purpose — a paragraph explaining a rule is a translation job
+    for a person, not a dictionary lookup.
+    """
+    seen = i18n_where()
     table = TRANSLATIONS.get("th", {})
     done = sorted(s for s in seen if s in table)
     todo = sorted(seen, key=lambda s: (-len(seen[s]), s))
@@ -42161,9 +42988,18 @@ def parse_args(argv):
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
                "demo_meet": "--demo-meet" in argv,
                "i18n_report": "--i18n-report" in argv,
+               "i18n_export": None, "i18n_import": None,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
-    for flag, key, cast in (("--port", "port", int), ("--host", "host", str)):
+    # --i18n-export may be given without a filename; --i18n-import may not,
+    # because there is no sensible guess at which file somebody was sent back.
+    if "--i18n-export" in argv:
+        index = argv.index("--i18n-export")
+        following = argv[index + 1] if index + 1 < len(argv) else ""
+        options["i18n_export"] = (following if following and not following.startswith("-")
+                                  else "thai-review.csv")
+    for flag, key, cast in (("--port", "port", int), ("--host", "host", str),
+                            ("--i18n-import", "i18n_import", str)):
         if flag in argv:
             index = argv.index(flag)
             if index + 1 >= len(argv):
@@ -42178,6 +43014,10 @@ if __name__ == "__main__":
         sys.exit(run_selftest())
     if opts["i18n_report"]:
         sys.exit(i18n_report())
+    if opts["i18n_export"]:
+        sys.exit(i18n_export(opts["i18n_export"]))
+    if opts["i18n_import"]:
+        sys.exit(i18n_import(opts["i18n_import"]))
     init_db(reset=opts["reset"])
     # Flask's reloader imports this file twice; seed on the serving pass only,
     # or the demo meet is built, found already there, and skipped noisily.

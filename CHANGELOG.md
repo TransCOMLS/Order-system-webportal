@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **42,207**. The dependency list
+The file started at **1,230 lines** and is now **43,053**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,85 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Thai that reads like a person wrote it — 1,185 checks
+The note on the Thai until now was that it had been written by somebody who
+reads Thai and is not a native speaker, and that a native should go through it.
+That was true and it was also letting the work off lightly: told the Thai
+sounded robotic, the honest thing was to go and find out why.
+
+Three separate faults, and only the first is what "robotic" usually means.
+
+**Words that were simply wrong.** `Vegan` had been given เจ, which is a Buddhist
+observance that also excludes garlic and onion — a kitchen handed that word
+cooks the wrong food for somebody who asked for a vegan meal. `Later in the day`
+had been given ช่วงสาย, which is late morning, all but the same as the ช่วงเช้า
+it is meant to be the opposite of. `Covers` had been given จำนวนที่นั่ง, seats,
+where covers means meals served. `Heat` had been given รอบคัดเลือก, which is the
+preliminary round the portal already calls Round. Fourteen of these, each one a
+line that told somebody something untrue.
+
+**Sentences that carried the English word order across.** `ทำเครื่องหมายว่าอ่านแล้วทั้งหมด`
+for a button that could say `อ่านทั้งหมดแล้ว`. `ฉันมีรหัสลงทะเบียน` where Thai
+interfaces do not say ฉัน. `โปรดอ่านเอง` for "Read it yourself", which in Thai
+reads as *go and read it yourself*. Thirty-three of those, rewritten. The house
+style they were rewritten to is now written down beside the table — a button is
+a verb, a label is a noun, no pronouns, no ครับ or ค่ะ, say the noun Thai needs
+that English can leave out, use the word the sport already uses — so the next
+hand to touch it has something to be consistent with rather than a feel.
+
+**And the real reason it read as translated: it was a third English.** The
+coverage report said 66%, which was measuring the chrome in the page markup —
+but most of this interface is built in JavaScript at render time, and the label
+tables on the Python side are never in the markup at all. Neither surface was
+being counted. Loading every pane in a real browser in Thai and listing the text
+nodes that still had Latin letters in them found around four hundred strings the
+report had never seen: every entitlement on an accreditation card, every open
+water start type, every technical official's title, every deliverable a
+federation has to send in, most empty states, and a great many buttons. A Thai
+page with English scattered through it reads as machine work whatever the
+wording of any one line, and no amount of polishing the lines would have fixed
+it. 399 entries added; the chrome figure is now 97% and the browser sweep found
+what is left is codes, country names and the meet's own data.
+
+**Numbers were their own class of this.** "5 orders", "Lane 3", "180 cover(s)
+across 5 day(s)" can never match a dictionary keyed on whole strings, so
+everything with a count in it stayed English — and that is most of a page. An
+entry may now be written with `#` standing for a number, and the translator
+takes the numbers out, looks the pattern up and puts them back. Eighty-one
+patterns, including the standard event names, which has a property worth having:
+the pattern only fires on wording the portal itself generated, so a committee
+that renames an event keeps their own name untouched.
+
+That last mechanism turned up a bug that had been there since the language
+switch went in. The observer that re-translates whatever the next render puts on
+the page had its own copy of the lookup, separate from the one the main walk
+uses — and the copy never learned about the patterns. The two have been one
+function since; the symptom had been that anything set with `.textContent` — a
+count, a total, a running tally — stayed English however many entries the table
+grew.
+
+**And a way to get it properly reviewed.** `--i18n-export` writes the whole
+table as a spreadsheet and `--i18n-import` reads the reviewed one back into the
+source. The point is to make a native speaker's pass a coffee and a spreadsheet
+instead of a job in a Python file, because otherwise it does not happen. The
+export carries a byte-order mark, without which Excel opens a UTF-8 CSV as
+Windows-874 and every Thai string arrives as mojibake — the sort of detail that
+makes somebody quietly give up on the task. The import refuses more readily than
+it applies: a suggestion for a string that no longer exists is reported rather
+than guessed at, one that would leave a single Thai word standing for two
+different English ones is refused outright, the result has to parse as Python
+before anything is written, and the file as it was is kept as a .bak. Writing
+that found a second bug: the splice used character offsets where Python's parser
+reports byte offsets, and every line of this table has Thai on it, so the cut
+landed in the middle of a string. The tests apply a reviewed file to a copy of
+the source and check the copy is still Python.
+
+The checks that came out of it are the ones worth keeping: no Thai word doing
+duty for two unrelated English ones, nothing saying ครับ or ค่ะ, no entry
+introducing a pronoun the English never had, every numbered pattern with as many
+#s in the Thai as the English, and a reviewed spreadsheet that applies, is
+reported, and is refused when it should be.
 
 ### A public face — 1,166 checks
 Everything built so far was for somebody with an account. But most people who
