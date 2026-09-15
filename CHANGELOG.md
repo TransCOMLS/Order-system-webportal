@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,148**. The dependency list
+The file started at **1,230 lines** and is now **44,181**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,33 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### A clean demo, every account written down, and a sweep of the Save buttons — 1,236 checks
+Handed over for manual testing, so three things to make that possible.
+
+**Every account is written down**, in DEMO-ACCOUNTS.md, generated against what
+the demo actually creates rather than what the code looks like it creates — and
+every one of the ten was signed in with before the file was written. Each
+federation now has its own login. The first one used to be held by the business
+customer, which made a tidy story about a company that also runs a team and an
+untidy one for anybody signing in to see what a federation sees.
+
+**And the Save buttons were pressed.** Every one of them, by a browser, on every
+pane, as every kind of user — because the upload bug was invisible to a test
+suite that talks to endpoints while a person talks to buttons. 49 buttons,
+around 2,200 requests: nothing returned 5xx, nothing was wired to a missing
+route, and the refusals all came back as sentences a person could act on rather
+than as crashes.
+
+One real finding, and it was in the demo. Pressing Save on the Deadlines pane
+without changing anything was refused: the travel form's deadline has to be at
+least fourteen days before the meet and the demo had seeded it at ten. The
+deeper fault was that it could: the endpoint that sets the whole schedule at
+once never applied the lead-time rule that the one-phase-at-a-time endpoint
+did. Two doors into the same data with different rules, and the seed was only
+where it showed. One rule now, in one place, and a check walks every seeded
+deadline and saves it back unchanged — because a person who opens a pane,
+changes nothing and presses Save should not be told no.
 
 ### Which sports a meet runs, and a front page somebody owns — 1,230 checks
 Three things found by using the system rather than testing it, which is the

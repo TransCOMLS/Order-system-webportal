@@ -17022,12 +17022,22 @@ def set_phase_schedule(competition_id):
         if phase not in REGISTRATION_PHASES:
             raise ApiError(f"Unknown phase {phase}")
         spec = REGISTRATION_PHASES[phase]
+        closes_on = clean_text(entry.get("closes_on"), max_length=10) or None
+        if spec.get("min_days_before") and closes_on and competition["start_date"]:
+            try:
+                gap = (date.fromisoformat(competition["start_date"])
+                       - date.fromisoformat(closes_on)).days
+                if gap < spec["min_days_before"]:
+                    raise ApiError(
+                        f"{spec['label']} has to close at least {spec['min_days_before']} days "
+                        f"before the competition starts — that's {gap} day(s)")
+            except ValueError:
+                pass
         row = conn.execute("SELECT * FROM competition_phases WHERE competition_id = ? AND phase = ?",
                            (competition_id, phase)).fetchone()
         values = (clean_text(entry.get("label"), max_length=80) or spec["label"],
                   clean_text(entry.get("discipline"), max_length=30) or None,
-                  clean_text(entry.get("opens_on"), max_length=10) or None,
-                  clean_text(entry.get("closes_on"), max_length=10) or None,
+                  clean_text(entry.get("opens_on"), max_length=10) or None, closes_on,
                   0 if entry.get("is_active") is False else 1,
                   clean_text(entry.get("note"), max_length=400) or None, spec["order"])
         if row:
@@ -43119,6 +43129,28 @@ def run_selftest():
         check("and so are the start lists — that is what a family reads beforehand",
               status == 200, status)
 
+        # --- what the demo seeds has to be saveable ---------------------------
+        # A person opening a pane, changing nothing and pressing Save should not
+        # be told no. That happened: the bulk schedule endpoint did not apply
+        # the lead-time rule the per-phase one did, so the demo seeded a travel
+        # deadline that could never be saved back. Two doors into the same data
+        # with different rules is the bug; the seed was only where it showed.
+        status, refused = call("POST", f"/api/competitions/{comp_id}/phases/schedule",
+                               staff_token, {"phases": [
+                                   {"phase": "travel", "closes_on": "2099-12-30"}]})
+        check("the bulk schedule obeys the same lead time as one phase at a time",
+              status == 400 and "at least" in (refused.get("error") or ""), refused)
+        status, phases = call("GET", f"/api/competitions/{comp_id}/phases", staff_token)
+        for phase in phases.get("items", []):
+            if not phase.get("closes_on"):
+                continue
+            status, again = call("PUT", f"/api/competitions/{comp_id}/phases/{phase['phase']}",
+                                 staff_token, {"opens_on": phase.get("opens_on"),
+                                               "closes_on": phase["closes_on"],
+                                               "note": phase.get("note")})
+            check(f"a seeded {phase['phase']} deadline saves back unchanged",
+                  status == 200, again)
+
         # --- which sports a meet runs, said once and at the start -------------
         # It used to be inferred from whatever events happened to exist, which
         # is why a swimming championship was being offered a water polo draw:
@@ -43675,16 +43707,17 @@ def seed_demo_meet(quiet=False):
                                {"team_name": name, "noc_code": noc, "discipline": "swimming"})
         if not invite.get("code"):
             continue
-        if index == 0:
-            token = login("alex@globex.example", "password123")
-        else:
-            email = f"manager.{noc.lower()}@demo.example"
-            call("POST", "/api/auth/register", None, {
-                "email": email, "password": "password123", "name": f"{noc} Team Manager",
-                "account_type": "organization", "organization_name": name,
-                "phone": f"+66 2 000 00{index}",
-                "billing_address": "1 Rama I Road, Bangkok 10330, Thailand"})
-            token = login(email, "password123")
+        # Every federation gets its own account. It used to share the first one
+        # with the business customer, which made a tidy story about a company
+        # that also runs a team and an untidy one for anybody signing in to see
+        # what a federation sees.
+        email = f"manager.{noc.lower()}@demo.example"
+        call("POST", "/api/auth/register", None, {
+            "email": email, "password": "password123", "name": f"{name} Team Manager",
+            "account_type": "organization", "organization_name": name,
+            "phone": f"+66 2 000 00{index}",
+            "billing_address": "1 Rama I Road, Bangkok 10330, Thailand"})
+        token = login(email, "password123")
         _status, team = call("POST", "/api/invitations/redeem", token, {"code": invite["code"]})
         if team.get("id"):
             delegations.append((team["id"], token, country, noc))
@@ -43776,7 +43809,7 @@ def seed_demo_meet(quiet=False):
         {"phase": "final_entry", "opens_on": before(90), "closes_on": before(30)},
         {"phase": "team_list", "opens_on": before(60), "closes_on": before(21)},
         {"phase": "rooming", "opens_on": before(45), "closes_on": before(14)},
-        {"phase": "travel", "opens_on": before(45), "closes_on": before(10)}]})
+        {"phase": "travel", "opens_on": before(45), "closes_on": before(21)}]})
 
     # The team managers' meeting the withdrawal deadline hangs off, and the
     # rota that puts the officials on positions.
