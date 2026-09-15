@@ -3874,6 +3874,34 @@ def init_db(reset=False, seed=True, quiet=False):
 # to show on first run.
 # --------------------------------------------------------------------------
 
+def seed_admin_only(conn, quiet=False):
+    """One administrator, and nothing else at all.
+
+    For testing the system the way it will actually arrive somewhere: no
+    competitions, no federations, no orders, no other people — so every screen
+    is met empty and every record is one somebody made. The price list is not
+    demo data and comes with the schema; everything else here is created by
+    hand, which is the point.
+    """
+    email = os.environ.get("PORTAL_ADMIN_EMAIL") or "admin@portal.local"
+    password = os.environ.get("PORTAL_ADMIN_PASSWORD") or "admin123"
+    name = os.environ.get("PORTAL_ADMIN_NAME") or "Administrator"
+    pw_hash, salt = hash_password(password)
+    conn.execute(
+        """INSERT INTO users (name, email, password_hash, password_salt, role, country)
+           VALUES (?,?,?,?,'admin','Thailand')""",
+        (name, email, pw_hash, salt))
+    conn.commit()
+    if quiet:
+        return
+    print(f"Empty system. One account: {email}")
+    if not os.environ.get("PORTAL_ADMIN_PASSWORD"):
+        print(f"  Password: {password} — set PORTAL_ADMIN_PASSWORD to choose your own,")
+        print("  and change it under Account before anybody else can reach this.")
+    items = conn.execute("SELECT COUNT(*) AS n FROM catalogue_items").fetchone()["n"]
+    print(f"  The price list has {items} service(s); everything else is yours to create.")
+
+
 def seed_demo_data(conn, quiet=False):
     today = date.today()
 
@@ -43129,6 +43157,28 @@ def run_selftest():
         check("and so are the start lists — that is what a family reads beforehand",
               status == 200, status)
 
+        # --- a system with nothing in it --------------------------------------
+        # How it will actually arrive somewhere: one administrator, no
+        # competitions, no federations, no orders, nobody else. Every list met
+        # empty and every record made by hand.
+        blank_path = workdir / "blank.db"
+        blank = connect_db(blank_path)
+        ensure_schema(blank)
+        seed_admin_only(blank, quiet=True)
+        people = blank.execute("SELECT * FROM users").fetchall()
+        check("an empty system has exactly one account", len(people) == 1, len(people))
+        check("and it is an administrator", people[0]["role"] == "admin", people[0]["role"])
+        for table in ("competitions", "orders", "delegations", "organizations", "vendors",
+                      "participants", "competition_events", "site_blocks"):
+            count = blank.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+            check(f"nothing in {table}", count == 0, count)
+        # The price list and the visa routes are reference data, not somebody's
+        # records — they come with the schema and should be there.
+        for table in ("catalogue_items", "visa_rules"):
+            count = blank.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+            check(f"{table} comes with the system", count > 0, count)
+        blank.close()
+
         # --- what the demo seeds has to be saveable ---------------------------
         # A person opening a pane, changing nothing and pressing Save should not
         # be told no. That happened: the bulk schedule endpoint did not apply
@@ -43583,6 +43633,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --reset         wipe and reseed the demo data first
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
   python3 order_portal.py --demo-meet     seed a worked championship to click through
+  python3 order_portal.py --empty         wipe it and leave one administrator, nothing else
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
@@ -44114,7 +44165,7 @@ def parse_args(argv):
         print(USAGE)
         raise SystemExit(0)
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
-               "demo_meet": "--demo-meet" in argv,
+               "demo_meet": "--demo-meet" in argv, "empty": "--empty" in argv,
                "i18n_report": "--i18n-report" in argv,
                "i18n_export": None, "i18n_import": None,
                "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
@@ -44146,7 +44197,14 @@ if __name__ == "__main__":
         sys.exit(i18n_export(opts["i18n_export"]))
     if opts["i18n_import"]:
         sys.exit(i18n_import(opts["i18n_import"]))
-    init_db(reset=opts["reset"])
+    if opts["empty"]:
+        # --empty always starts over. Adding an administrator to a database that
+        # already has people in it is not what anybody means by empty.
+        init_db(reset=True, seed=False)
+        with app.app_context():
+            seed_admin_only(db())
+    else:
+        init_db(reset=opts["reset"])
     # Flask's reloader imports this file twice; seed on the serving pass only,
     # or the demo meet is built, found already there, and skipped noisily.
     if opts["demo_meet"] and (not opts["debug"]

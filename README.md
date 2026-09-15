@@ -14,8 +14,9 @@ was uploaded to what is here now. The same history as a plain text file, for
 reading away from a Markdown renderer, is [CHANGELOG.txt](CHANGELOG.txt) —
 regenerate it with `python3 changelog_txt.py` after editing the Markdown.
 
-Signing in to try it: every demo account, and what each one is for, is in
-[DEMO-ACCOUNTS.md](DEMO-ACCOUNTS.md).
+Starting it for the first time, and every account in the demo:
+[DEMO-ACCOUNTS.md](DEMO-ACCOUNTS.md). `--empty` leaves one administrator and
+nothing else, which is how it will actually arrive somewhere.
 
 ## Run it
 

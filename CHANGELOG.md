@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,181**. The dependency list
+The file started at **1,230 lines** and is now **44,239**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,30 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### A system with nothing in it — 1,248 checks
+The demo is a good way to see what the system does and a poor way to find out
+what it is like to arrive at. `--empty` wipes the database and leaves a single
+administrator: no competitions, no federations, no orders, nobody else. The
+price list and the visa routes stay, because they are reference data rather than
+anybody's records and they come with the schema.
+
+Every screen was then met with nothing in it — twenty-one pages, signed in and
+signed out. None was stuck on Loading, none was blank, and nothing threw. Empty
+is where first-run bugs live and no amount of testing against a seeded database
+finds them.
+
+Then the path itself, walked on an empty database: create a competition, upload
+the regulation, lay down a programme, price it, and only then issue a
+registration code — a federation creating its own account, redeeming the code,
+and finding 118 events to enter people in. The order matters and the system
+already enforced it; what it had not done was say so anywhere a person would
+read before hitting it. DEMO-ACCOUNTS.md now leads with the empty system and
+sets out that sequence, written from the walk rather than from the code.
+
+The administrator's credentials come from PORTAL_ADMIN_EMAIL and
+PORTAL_ADMIN_PASSWORD, and when they do not, the line that prints the default
+password says to change it.
 
 ### A clean demo, every account written down, and a sweep of the Save buttons — 1,236 checks
 Handed over for manual testing, so three things to make that possible.

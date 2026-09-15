@@ -1,64 +1,103 @@
-# Demo accounts
+# Starting the system, and the accounts in it
 
-Every account `--demo-meet` creates, and what each is for. These are **demo
-passwords in a demo database** — they are literals in `seed_demo_data()` and are
-not secrets. Change them before anything real runs on this.
+Two ways to start. Pick the empty one to test properly; pick the demo when you
+want something already full of plausible mess to look at.
 
-## Build a clean demo
+## Empty — one administrator, nothing else
+
+```bash
+python3 order_portal.py --empty
+```
+
+Wipes the database and leaves a single account:
+
+| Sign in as | Password |
+|---|---|
+| `admin@portal.local` | `admin123` |
+
+Set your own instead with `PORTAL_ADMIN_EMAIL` and `PORTAL_ADMIN_PASSWORD`:
+
+```bash
+PORTAL_ADMIN_PASSWORD='something of your own' python3 order_portal.py --empty
+```
+
+Nothing else exists — no competitions, no federations, no orders, no other
+people. Two things do come with the system rather than with the demo, because
+they are reference data rather than anybody's records: the **price list** (16
+services) and the **visa routes** (35 countries). Both are editable.
+
+### The order things have to happen in
+
+A competition will not let you invite teams until it is ready, and it tells you
+what it is still missing on its own Overview. From empty:
+
+1. **Competitions → New competition.** Tick which sports it runs — that decides
+   which tabs the meet shows you.
+2. **Overview → upload the regulation.** The document everything else follows.
+3. **Programme → start from a template**, or build the events by hand. A
+   template lays down age groups, squad limits and the whole event table at once.
+4. **Prices → add at least one**, taken from the regulation. These are this
+   meet's prices and do not touch the standing price list.
+5. Now **Invitations → Issue code**. One code per federation; send it to them.
+6. The federation **creates its own account** and redeems the code at
+   `/join.html`, which opens their registration: people, entries, rooming,
+   accreditation photos, passports, and their invoice.
+
+Steps 2, 3 and 4 are the gate. Try step 5 first if you want to see it refuse —
+it names what is missing rather than just saying no.
+
+I walked this whole path on an empty database before writing it down, so it is
+the real sequence rather than what the code looks like it should be.
+
+## Demo — a worked championship
 
 ```bash
 python3 order_portal.py --reset --demo-meet
 ```
 
-`--reset` wipes the database and reseeds it; `--demo-meet` builds one worked
-championship on top. Takes about five seconds. Then open
-<http://127.0.0.1:5000> — the front page needs no sign-in.
+About five seconds. One championship with four federations part-way through
+registering, and the awkward cases deliberately in it: a passport expiring too
+soon, a nationality with no visa route on file, dietary text nobody can parse, a
+flight landing too late for dinner.
 
-## Staff and administration
+These are **demo passwords in a demo database** — they are literals in
+`seed_demo_data()` and are not secrets.
 
-| Sign in as | Password | Role | What they can do |
+### Staff and administration
+
+| Sign in as | Password | Role | What they see |
 |---|---|---|---|
-| `admin@portal.local` | `admin123` | **admin** | Everything staff can, plus user accounts and the front page at `/site.html` |
+| `admin@portal.local` | `admin123` | **admin** | Everything staff see, plus Accounts and the front page at `/site.html` |
 | `ploy@portal.local` | `staff123` | **staff** | The queue, competitions, invoices, finance, vendors, the price list. Skills: en-th and th-en translation |
-| `beam@portal.local` | `staff123` | **staff** | The same. Skills: has vehicle, venue coordination — so the two are told apart when work is assigned |
+| `beam@portal.local` | `staff123` | **staff** | The same. Skills: has vehicle, venue coordination |
 
-Those are all the staff categories there are: **admin** and **staff**. Only an
-admin sees Accounts and Front page.
+Those are all the staff categories there are: **admin** and **staff**.
 
-## Federations (NF)
+### Federations (NF) — password `password123`
 
-Each federation is its own account and holds its own team. Password for all
-four: `password123`.
-
-| Sign in as | Federation | NOC | Team | State |
-|---|---|---|---|---|
-| `manager.sgp@demo.example` | Singapore Aquatics | SGP | #1 | **submitted** — a finished registration to read |
-| `manager.mas@demo.example` | Malaysia Aquatics | MAS | #2 | registering — still editable |
-| `manager.jpn@demo.example` | Japan Swimming Federation | JPN | #3 | registering |
-| `manager.bhu@demo.example` | Bhutan Swimming Federation | BHU | #4 | registering — the awkward one, with a nationality that has no visa route on file |
-
-Sign in and go to **Competitions**, or straight to `/team.html?id=<number>`.
-Start with MAS if you want something you can change; SGP is the one to look at
-if you want to see a completed registration.
-
-## Customers (the translation and camp side)
-
-| Sign in as | Password | Role | What it is |
+| Sign in as | Federation | Team | State |
 |---|---|---|---|
-| `somchai@example.com` | `password123` | **individual** | A person ordering for themselves |
-| `alex@globex.example` | `password123` | **business_admin** | Globex Trading Co. — billed monthly on invoice, can see everything their organisation ordered |
-| `jordan@globex.example` | `password123` | **business_user** | The same company, ordinary member of staff — sees their own orders, not the company's whole account |
+| `manager.sgp@demo.example` | Singapore Aquatics | #1 | **submitted** — a finished registration |
+| `manager.mas@demo.example` | Malaysia Aquatics | #2 | registering — start here, it is editable |
+| `manager.jpn@demo.example` | Japan Swimming Federation | #3 | registering |
+| `manager.bhu@demo.example` | Bhutan Swimming Federation | #4 | registering — the awkward one |
 
-Alex and Jordan are the pair to use for checking what one member of an
-organisation may see of another's.
+### Customers — password `password123`
 
-## Worth knowing before you start
+| Sign in as | Role | What it is |
+|---|---|---|
+| `somchai@example.com` | **individual** | A person ordering for themselves |
+| `alex@globex.example` | **business_admin** | Globex Trading Co., billed monthly on invoice |
+| `jordan@globex.example` | **business_user** | Same company, ordinary member of staff |
 
-- **The public pages need no account at all**: `/` is the front page,
-  `/live.html?id=1` the championship's own page, `/scoreboard.html` the results.
-- **The demo championship is competition 1.** Its public page is already up.
-- **Federations 2, 3 and 4 are mid-registration on purpose**, with the awkward
-  cases in them: a passport expiring too soon, a nationality with no visa route,
-  dietary text nobody can parse, a flight landing too late for dinner.
+Use Alex and Jordan together to check what one member of an organisation may see
+of another's.
+
+## Either way
+
+- **The public pages need no account**: `/` is the front page, `/live.html?id=N`
+  a championship's own page, `/scoreboard.html` the results.
 - **The language switch is in the top bar of every page** — English · ไทย — and
   the choice is remembered against the account, not the browser.
+- **Change the administrator's password** under Account before anybody else can
+  reach this.
