@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,389**. The dependency list
+The file started at **1,230 lines** and is now **44,395**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,37 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The inline styles that were fighting the stylesheet — 1,249 checks
+A new stylesheet only governs what no inline style overrides, and there were
+699 of those. Most are not decoration and were left where they are: 226
+`display:none` that scripts toggle, 27 values computed into the markup, the
+status colours that already read from custom properties, and the column widths
+that hold a data table's shape. Removing any of those breaks something.
+
+Two shapes were worth a name. `font-size:12.5px` appeared 53 times and
+`font-size:13px` ten more — small print pinned to the type scale the
+stylesheet used to have, which is exactly what stops a new scale from
+arriving. And `margin-top:-6px` appeared 57 times, always on a muted line
+that belongs to the heading above it. They are now `.fine` and `.sub`, two
+rules in the stylesheet, and 118 attributes are gone. Pinned font sizes fell
+from 79 to 16, and the sixteen that remain are the point sizes that give an
+accreditation card its printed geometry.
+
+The rewrite had a bug that is worth writing down. Finding an element's class
+attribute with `class="([^"]*)"` is right until the class is a template
+expression — `class="${x ? "field-error" : "muted"}"` — where the pattern
+stops at the first quote *inside* the expression. One element in the water
+quality panel came out as `class="${x ?  fine"field-error"...`, which is not
+JavaScript, and the competition page stopped running. The sweep that had
+passed twice did not visit that page; a per-page error check did. The static
+class now sits before the expression, where it cannot be swallowed.
+
+Checked by comparing, not asserting: every pane of the competition page was
+opened on this build and on the one before it, and all eighteen render the
+same visible content to the character. 1,249 checks, twenty-one pages checked
+for script errors, thirty-six screens walked across three roles in English and
+Thai.
 
 ### A stylesheet somebody else drew — 1,249 checks
 The whole visual layer of this system is one stylesheet: 303 lines shared by

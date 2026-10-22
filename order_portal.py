@@ -26624,6 +26624,12 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .right { text-align: right; }
 .nowrap { white-space: nowrap; }
 
+/* Two shapes that were written out 120 times as inline styles before the
+   stylesheet had a name for them: fine print under a control, and a line that
+   belongs to the heading directly above it rather than starting a new one. */
+.fine { font-size: 13px; }
+.sub { margin-top: -6px; }
+
 /* the programme grid: a regulation's event table, tickable */
 table.matrix { border-collapse: separate; border-spacing: 0; font-size: 13.5px; min-width: 100%; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 table.matrix th, table.matrix td { border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); padding: 6px 8px; text-align: center; }
@@ -27474,7 +27480,7 @@ SCOREBOARD_TEMPLATE = r'''<!doctype html>
             <input id="q" type="search" class="grow" placeholder="A swimmer, a team, an event…" />
             <select id="discipline"><option value="">Every sport</option></select>
           </div>
-          <div class="muted" style="font-size:12.5px;" id="results-note"></div>
+          <div class="muted fine" id="results-note"></div>
         </div>
         <div id="results-list">Loading&hellip;</div>
       </div>
@@ -27591,7 +27597,7 @@ SCOREBOARD_TEMPLATE = r'''<!doctype html>
         : sessions.map((s) => `<div class="card">
             <div class="card-head"><h2>${esc(s.name || "Session " + (s.session_no || ""))}</h2>
               <span class="muted">${s.session_date ? esc(formatDate(s.session_date)) : ""}</span></div>
-            <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+            <div class="muted fine" style="margin-bottom:8px;">
               ${s.warm_up_at ? `Warm-up ${esc(s.warm_up_at)} · ` : ""}
               ${s.starts_at ? `Starts ${esc(s.starts_at)}` : ""}
               ${s.venue ? ` · ${esc(s.venue)}` : ""}</div>
@@ -27724,7 +27730,7 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         <div id="account-type" style="display:none">
           <label>Account type</label>
           <div class="tabs" id="type-tabs" style="margin-bottom:0;"></div>
-          <p class="muted" style="font-size:13px;margin:6px 0 0;" id="type-blurb"></p>
+          <p class="muted fine" style="margin:6px 0 0;" id="type-blurb"></p>
         </div>
         <div id="fields"></div>
         <button type="submit" class="primary" style="width:100%;margin-top:18px;" id="submit-btn">Sign in</button>
@@ -27736,7 +27742,7 @@ LOGIN_TEMPLATE = r'''<!doctype html>
         <label for="forgot-email">The email your account is under</label>
         <input id="forgot-email" type="email" autocomplete="username" />
         <button class="small primary" id="forgot-send" style="margin-top:10px;">Send me a link</button>
-        <p class="muted" style="font-size:12.5px;margin:8px 0 0;">A link to set a new password,
+        <p class="muted fine" style="margin:8px 0 0;">A link to set a new password,
           good once. Your current password keeps working until you use it.</p>
       </div>
       <div id="forgot-ok" class="field-ok" style="display:none;margin-top:10px;"></div>
@@ -28259,7 +28265,7 @@ DASHBOARD_TEMPLATE = r'''<!doctype html>
       <div class="card"><h2>Revenue by service</h2><div id="by-service"></div></div>
     </div>
     <div class="card section-title"><h2>Needs attention</h2>
-      <p class="muted" style="margin-top:-6px;">Unassigned work, and anything due in the next week.</p>
+      <p class="muted sub">Unassigned work, and anything due in the next week.</p>
       <div id="attention"></div></div>
     <div class="grid-2 section-title">
       <div class="card"><h2>Team load</h2><div id="staff-load"></div></div>
@@ -28456,7 +28462,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
         <div id="assignment-error" class="field-error" style="display:none"></div>
         <div class="subcard" id="vendor-request-box" style="display:none;">
           <h3 id="vendor-request-title">Booking request</h3>
-          <textarea id="vendor-request-text" rows="12" style="font-family:ui-monospace,Menlo,monospace;font-size:13px;"></textarea>
+          <textarea class="fine" id="vendor-request-text" rows="12" style="font-family:ui-monospace,Menlo,monospace;"></textarea>
           <div class="actions"><button class="small" id="copy-vendor-request">Copy</button>
             <button class="small" id="close-vendor-request">Close</button>
             <span class="muted" id="vendor-request-note"></span></div>
@@ -28488,7 +28494,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
         <div id="payment-local-wrap" style="display:none;">
           <label for="payment-local">Amount received in THB <span class="muted">(optional)</span></label>
           <input id="payment-local" type="number" step="0.01" />
-          <p class="muted" style="font-size:13px;margin:4px 0 0;" id="payment-local-hint"></p>
+          <p class="muted fine" style="margin:4px 0 0;" id="payment-local-hint"></p>
         </div>
         <div class="actions"><button class="small" id="record-payment-btn">Record payment</button></div>
         <div id="payment-error" class="field-error" style="display:none"></div>
@@ -28569,7 +28575,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
       if (order.amount_due > 0 && !invoiceBilled && !["requested", "cancelled"].includes(order.status)) {
         const payFx = approxLabel(order.amount_due, order.currency, Catalogue.fx());
         payBox = `<div class="subcard"><h3>Pay ${formatMoney(order.amount_due, order.currency)} ${payFx}</h3>
-          ${payFx ? `<p class="muted" style="font-size:13px;margin-top:-4px;">${esc(fxSentence(Catalogue.fx()))} Your bank's own rate on the day will decide the exact THB figure.</p>` : ""}
+          ${payFx ? `<p class="muted fine" style="margin-top:-4px;">${esc(fxSentence(Catalogue.fx()))} Your bank's own rate on the day will decide the exact THB figure.</p>` : ""}
           <div class="info-banner">Transfer to us quoting <strong>${esc(order.payment_reference)}</strong> as the reference,
             then tell us below and upload the slip. We check it against the bank and send you a receipt — nothing is
             marked paid until we have.</div>
@@ -28584,7 +28590,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
           <label for="pay-slip">Transfer slip <span class="muted">(photo or PDF, up to 5 MB)</span></label>
           <input id="pay-slip" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" />
           <div class="actions"><button class="primary small" id="pay-btn">I've paid this</button></div>
-          <p class="muted" style="font-size:13px;">We keep a checksum of the slip, so it can always be shown to be the file you sent.</p></div>`;
+          <p class="muted fine">We keep a checksum of the slip, so it can always be shown to be the file you sent.</p></div>`;
       } else if (order.amount_due > 0 && invoiceBilled) {
         payBox = `<div class="info-banner">This order is billed to ${esc(order.organization.name)} on the monthly invoice — nothing to pay here.</div>`;
       }
@@ -28858,14 +28864,14 @@ ORDER_TEMPLATE = r'''<!doctype html>
         return `<div class="subcard">
           <div class="card-head"><h3>${esc(line.code || "")} ${esc(line.description)}</h3>
             <span class="muted">${line.assigned} assigned${line.capacity ? ` · ${line.capacity} per ${line.unit_noun.toLowerCase()}` : ""}</span></div>
-          ${dates ? `<div class="muted" style="font-size:13px;">${dates}</div>` : ""}
-          ${line.warnings.map((w) => `<div class="muted" style="font-size:13px;">${esc(w)}</div>`).join("")}
+          ${dates ? `<div class="muted fine">${dates}</div>` : ""}
+          ${line.warnings.map((w) => `<div class="muted fine">${esc(w)}</div>`).join("")}
           <div class="grid-3" style="margin-top:10px;">
             ${line.units.map((unit) => `
               <div class="card" style="padding:12px;${unit.over_capacity ? "border-color:var(--danger);" : ""}">
                 <strong>${esc(unit.label)}</strong>
                 ${unit.capacity ? `<span class="muted"> (${unit.people.length}/${unit.capacity})</span>` : ""}
-                ${unit.over_capacity ? `<div style="color:var(--danger);font-size:12.5px;">over capacity</div>` : ""}
+                ${unit.over_capacity ? `<div class="fine" style="color:var(--danger);">over capacity</div>` : ""}
                 <div style="margin-top:6px;">${unit.people.length
                   ? unit.people.map((p) => `<div>${esc(p.full_name)}
                       ${editable ? `<button class="link" style="font-size:12px;" onclick="unassign(${p.id}, ${line.item_id})">remove</button>` : ""}</div>`).join("")
@@ -29038,16 +29044,16 @@ ORDER_TEMPLATE = r'''<!doctype html>
       const ledgerNote = ledger.checked && data.items.length
         ? (ledger.intact
             ? `<span class="badge" style="background:var(--st-completed-bg);color:var(--st-completed-ink)">Ledger intact</span>
-               <span class="muted" style="font-size:12.5px;"> ${ledger.checked} payment(s) hash-chained; nothing has been altered after the fact.</span>`
+               <span class="muted fine"> ${ledger.checked} payment(s) hash-chained; nothing has been altered after the fact.</span>`
             : `<span class="badge" style="background:var(--st-cancelled-bg);color:var(--st-cancelled-ink)">Ledger broken</span>
-               <span class="muted" style="font-size:12.5px;"> payment(s) ${ledger.broken.join(", ")} no longer match their hash — someone changed a row after it was written.</span>`)
+               <span class="muted fine"> payment(s) ${ledger.broken.join(", ")} no longer match their hash — someone changed a row after it was written.</span>`)
         : "";
       $("payments-list").innerHTML = (data.items.length === 0
         ? `<div class="muted">No payments recorded yet. Reference for transfers: <strong>${esc(data.payment_reference)}</strong></div>`
         : `<table class="data"><thead><tr><th>Method</th><th>Reference &amp; evidence</th><th>When</th>
              <th class="num">Amount</th><th class="num">Converted</th><th>State</th>${staffView ? "<th></th>" : ""}</tr></thead><tbody>` +
           data.items.map((p) => `<tr>
-            <td>${fieldLabel(p.method)}<div class="muted" style="font-size:12.5px;">${esc(p.source === "customer" ? "declared by customer" : (p.source === "gateway" ? "gateway" : "recorded by staff"))}</div></td>
+            <td>${fieldLabel(p.method)}<div class="muted fine">${esc(p.source === "customer" ? "declared by customer" : (p.source === "gateway" ? "gateway" : "recorded by staff"))}</div></td>
             <td class="muted">${esc(p.reference || "")}
               ${p.recorded_by_name ? `<div>by ${esc(p.recorded_by_name)}</div>` : ""}
               ${p.evidence.map((f) => `<div><a href="${f.url}" target="_blank" rel="noopener">${esc(f.filename)}</a>
@@ -29068,7 +29074,7 @@ ORDER_TEMPLATE = r'''<!doctype html>
               : ""}</td>` : ""}
           </tr>`).join("") + `</tbody></table>`) +
         `<div style="margin-top:10px;">${ledgerNote}</div>` +
-        `<div class="muted" style="font-size:12.5px;margin-top:6px;">Transfer reference for this order: <strong>${esc(data.payment_reference)}</strong></div>`;
+        `<div class="muted fine" style="margin-top:6px;">Transfer reference for this order: <strong>${esc(data.payment_reference)}</strong></div>`;
     }
 
     async function verifyPayment(paymentId, confirm) {
@@ -29215,7 +29221,7 @@ INVOICES_TEMPLATE = r'''<!doctype html>
     <div id="error" class="error-banner" style="display:none"></div>
     <div class="card" id="generate-card" style="display:none;">
       <h2>Generate an invoice</h2>
-      <p class="muted" style="margin-top:-6px;">Bundles every completed or closed order in the period that hasn't been billed yet.</p>
+      <p class="muted sub">Bundles every completed or closed order in the period that hasn't been billed yet.</p>
       <div class="grid-2">
         <div><label for="org-select">Organisation</label><select id="org-select"></select></div>
         <div><label for="due-date">Due date (optional)</label><input id="due-date" type="date" /></div>
@@ -29257,8 +29263,8 @@ INVOICES_TEMPLATE = r'''<!doctype html>
           <div style="text-align:right;">
             <div>${invoiceBadge(inv.display_status)}</div>
             <div class="stat-value" style="font-size:19px;">${formatMoney(inv.total_amount, inv.currency)}</div>
-            ${inv.approx_local ? `<div class="muted" style="font-size:12.5px;">≈ ${formatMoney(inv.approx_local, inv.local_currency)} at ${Number(inv.fx_rate).toFixed(4)}${inv.fx_as_of ? `, ${formatDate(inv.fx_as_of)}` : ""}</div>` : ""}
-            <div class="muted" style="font-size:12.5px;">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
+            ${inv.approx_local ? `<div class="muted fine">≈ ${formatMoney(inv.approx_local, inv.local_currency)} at ${Number(inv.fx_rate).toFixed(4)}${inv.fx_as_of ? `, ${formatDate(inv.fx_as_of)}` : ""}</div>` : ""}
+            <div class="muted fine">${inv.due_date ? "Due " + formatDate(inv.due_date) : ""}${inv.paid_at ? " &middot; paid " + formatDate(inv.paid_at) : ""}</div>
           </div>
         </div>
         <div class="actions"><a class="btn small" href="/document.html?type=invoice&id=${inv.id}" target="_blank" rel="noopener">Printable invoice</a></div>
@@ -29439,7 +29445,7 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
             <button class="small" id="fx-refresh-btn">Fetch today's rate</button>
           </div>
         </div>
-        <p class="muted" style="font-size:13px;margin-bottom:0;">Set it by hand when you know what your bank actually quoted — that beats any reference rate.</p>
+        <p class="muted fine" style="margin-bottom:0;">Set it by hand when you know what your bank actually quoted — that beats any reference rate.</p>
         <div id="fx-error" class="field-error" style="display:none"></div>
         <div id="fx-ok" class="field-ok" style="display:none"></div>
       </div>
@@ -29461,7 +29467,7 @@ CATALOGUE_TEMPLATE = r'''<!doctype html>
     </div>
 
     <div class="card section-title"><div id="list">Loading&hellip;</div></div>
-    <p class="muted" style="font-size:13px;">Orders are priced and billed in USD. THB figures are an estimate
+    <p class="muted fine">Orders are priced and billed in USD. THB figures are an estimate
       at the rate shown above, marked * when that rate isn't today's; what finally matters is the rate your
       bank applies on the day of the transfer, which staff record against the payment.</p>
   </div>
@@ -29612,7 +29618,7 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
         <label for="u-skills">Skills <span class="muted">(comma separated, staff only)</span></label>
         <input id="u-skills" type="text" placeholder="group bookings, venue coordination" />
       </div>
-      <p class="muted" style="font-size:12.5px;margin:6px 0 0;">Leave the password blank and they
+      <p class="muted fine" style="margin:6px 0 0;">Leave the password blank and they
         get a link to set their own, good once. Nothing here ever holds somebody's password, so
         nobody &mdash; including you &mdash; is ever shown one.</p>
       <div class="actions"><button class="primary small" id="save-btn">Create account</button><button class="small" id="cancel-btn">Cancel</button></div>
@@ -30055,7 +30061,7 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
 
     <div class="card" id="code-card" style="display:none;">
       <h2>Have a registration code?</h2>
-      <p class="muted" style="margin-top:-6px;">The organisers send a code to your federation. It opens your
+      <p class="muted sub">The organisers send a code to your federation. It opens your
         team's registration: athletes and officials, entries, rooming, accreditation and your invoice.</p>
       <div class="grid-2">
         <div><label for="code">Registration code</label>
@@ -30083,7 +30089,7 @@ COMPETITIONS_TEMPLATE = r'''<!doctype html>
         <div><label for="c-contact">Contact email</label><input id="c-contact" type="email" /></div>
       </div>
       <label style="margin-top:14px;">Which sports is it?</label>
-      <div class="muted" style="font-size:12.5px;margin-bottom:6px;">Tick one for a single-sport
+      <div class="muted fine" style="margin-bottom:6px;">Tick one for a single-sport
         meet, or several for a multi-sport championship. The tabs a meet shows follow this, so a
         swimming championship is not offered a water polo draw.</div>
       <div id="c-disciplines" class="pick-row"></div>
@@ -30260,7 +30266,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Which sports</h2>
           <span class="muted">What this meet runs, and what it is offered</span></div>
-        <p class="muted" style="margin-top:-6px;">Tick the sports this championship actually runs.
+        <p class="muted sub">Tick the sports this championship actually runs.
           The tabs follow it, so nobody running a swimming meet is asked to make a water polo draw.
           A sport with events already on the programme cannot be unticked until those events go.</p>
         <div id="disc-pick" class="pick-row"></div>
@@ -30277,7 +30283,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                  placeholder="e.g. World Aquatics Competition Regulations, in force 18 February 2026" />
           <button class="small" id="save-rules-btn">Save</button>
         </div>
-        <div class="muted" style="font-size:12.5px;margin-top:4px;">World Aquatics amends these several times a
+        <div class="muted fine" style="margin-top:4px;">World Aquatics amends these several times a
           year. Whatever you put here is shown to every team and on the scoreboard, so the meet can always say
           which edition it ran on.</div>
         <div class="actions">
@@ -30298,7 +30304,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div id="pane-programme" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Start from a template</h2><span class="muted">Then edit anything</span></div>
-        <p class="muted" style="margin-top:-6px;">A template lays down the age groups with their birth years, the
+        <p class="muted sub">A template lays down the age groups with their birth years, the
           squad limits and the whole event table in one go, exactly as the championship's regulations print them.</p>
         <div class="toolbar">
           <select id="template-pick" class="grow"></select>
@@ -30311,7 +30317,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
       <div class="card section-title">
         <div class="card-head"><h2>Age groups</h2><span class="muted" id="age-group-count"></span></div>
-        <p class="muted" style="margin-top:-6px;">Age groups belong to a discipline — swimming and diving rarely
+        <p class="muted sub">Age groups belong to a discipline — swimming and diving rarely
           band the same way, and artistic often bands men and women differently. Birth years are what an entry is
           actually checked against, so fill them in where the regulation prints them. They can be added at any time.</p>
         <div class="grid-3">
@@ -30333,7 +30339,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
       <div class="card section-title">
         <div class="card-head"><h2>How many a team may bring</h2><span class="muted">Every limit is optional</span></div>
-        <p class="muted" style="margin-top:-6px;">Leave a limit blank and it isn't enforced. Where a regulation sets
+        <p class="muted sub">Leave a limit blank and it isn't enforced. Where a regulation sets
           one ceiling that athletes and officials share — "maximum of 50 participants, including 6 officials" —
           tick the box and both count against the same number.</p>
         <div id="limits-list"></div>
@@ -30343,7 +30349,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Read it out of the regulation</h2>
           <span class="muted">Instead of typing 118 events</span></div>
-        <p class="muted" style="margin-top:-6px;">Every regulation prints its programme as a table —
+        <p class="muted sub">Every regulation prints its programme as a table —
           either events down the side with a tick under each age group and gender, or a numbered list
           with the event numbers already assigned. Paste the table in, or upload the page it is on,
           and the events come back to look over before any of them are applied.</p>
@@ -30358,7 +30364,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <button class="small" id="rp-read-btn">Read the table</button>
           <button class="small primary" id="rp-apply-btn" style="display:none;">Apply what was read</button>
         </div>
-        <div id="rp-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="rp-note" class="muted fine"></div>
         <div id="rp-preview"></div>
         <div id="rp-error" class="field-error" style="display:none"></div>
       </div>
@@ -30366,7 +30372,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Judges each team owes</h2>
           <button class="small" id="judges-check-btn">Check who is short</button></div>
-        <p class="muted" style="margin-top:-6px;">"Each team must send a minimum of one and a maximum of
+        <p class="muted sub">"Each team must send a minimum of one and a maximum of
           two judges to participate. If a team fails to send judges, the organizing committee will arrange
           for judges them and charge 500 USD." Water polo asks for one per team per gender; artistic
           swimming for two; the Asian Age Group for one judge <em>or</em> technical controller. Set it per
@@ -30381,7 +30387,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
       <div class="card section-title">
         <div class="card-head"><h2>The programme</h2><span class="muted" id="matrix-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">Tick the cells that run, the way the regulation's table prints
+        <p class="muted sub">Tick the cells that run, the way the regulation's table prints
           them. Click an event name or a column heading to take the whole row or column. Then add or remove the
           selection in one go.</p>
         <div class="toolbar">
@@ -30413,7 +30419,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div id="pane-schedule" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Registration deadlines</h2><span class="muted" id="phase-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">A championship takes a team's registration in parts: a rough
+        <p class="muted sub">A championship takes a team's registration in parts: a rough
           headcount and a room count first, then names against events, then who is in which room, then flights.
           Set when each part opens and closes. Leave a part off and it never blocks anyone.</p>
         <div id="phases-list">Loading&hellip;</div>
@@ -30423,7 +30429,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Meetings</h2>
           <span class="muted">Who came, and what was agreed</span></div>
-        <p class="muted" style="margin-top:-6px;">"The clubs must send a team manager or
+        <p class="muted sub">"The clubs must send a team manager or
           representative. If a club fails to send a representative, they are considered to have
           accepted all agreements and practices made at the meeting." That sentence is why attendance
           is recorded rather than remembered — it decides whether a team can argue afterwards.</p>
@@ -30452,7 +30458,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Duty roster</h2>
           <span class="muted" id="duty-note">Who is on which position</span></div>
-        <p class="muted" style="margin-top:-6px;">A panel is appointed for the week &mdash; three
+        <p class="muted sub">A panel is appointed for the week &mdash; three
           referees, two starters, four judges of stroke &mdash; and rotated across the sessions.
           Build a rota and nobody ends up in two places at once or works twice as hard as the
           person beside them; then move people about, because the referee signs it off, not this.</p>
@@ -30463,7 +30469,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             Fill a gap with anyone licensed for it, not only those appointed to that job</label>
         </div>
         <div id="duty-panel-box" style="display:none;margin-top:10px;">
-          <p class="muted" style="font-size:12.5px;">How many of each position a session needs. A
+          <p class="muted fine">How many of each position a session needs. A
             meet with automatic timing appoints no timekeepers; a ten-lane pool needs ten. Set it
             once here and every session follows, except one that has been given its own.</p>
           <div id="duty-panel-rows"></div>
@@ -30477,7 +30483,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card section-title">
         <div class="card-head"><h2>Medal ceremonies</h2>
           <span class="muted" id="cer-note">Who stands where, and when</span></div>
-        <p class="muted" style="margin-top:-6px;">A handbook writes them into the running order between
+        <p class="muted sub">A handbook writes them into the running order between
           events &mdash; "102 200M Butterfly W, Medal Ceremony 101, 103 100M Freestyle M" &mdash; and
           sometimes two or three share one. The podium is read off the medals already awarded, so this
           sheet and the medal tally cannot disagree.</p>
@@ -30509,7 +30515,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
       <div class="card section-title">
         <div class="card-head"><h2>Requests to reopen</h2><span class="muted">Injury replacements, changed flights</span></div>
-        <p class="muted" style="margin-top:-6px;">Granting one puts that team — and only that team — back into a
+        <p class="muted sub">Granting one puts that team — and only that team — back into a
           form that has closed.</p>
         <div id="phase-requests">Loading&hellip;</div>
         <div id="request-error" class="field-error" style="display:none"></div>
@@ -30519,7 +30525,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div id="pane-prices" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Prices for this competition</h2><span class="muted" id="price-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">Whatever the regulation fixes — accommodation, meals, transport,
+        <p class="muted sub">Whatever the regulation fixes — accommodation, meals, transport,
           entry fees. These apply to this competition only and don't touch the standing price list.</p>
         <div class="grid-3">
           <div><label for="r-code">Code</label><input id="r-code" type="text" placeholder="ACC-TWIN" /></div>
@@ -30530,7 +30536,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <div><label class="inline" for="r-mandatory"><input type="checkbox" id="r-mandatory" /> Mandatory in the regulation</label></div>
         </div>
         <div id="r-hotel-box" style="display:none;">
-          <p class="muted" style="font-size:12.5px;margin-bottom:6px;">"Hotel || Room Type || Rates
+          <p class="muted fine" style="margin-bottom:6px;">"Hotel || Room Type || Rates
             (USD/Night/Person) — Maple Hotel (4*) || Twin || 130. Room Rates are inclusive of 3 Meals
             package/day." A federation chooses on the hotel, the room and what is in the rate, so put
             those in and they are what it sees.</p>
@@ -30561,7 +30567,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card"><div class="card-head"><h2>Cards</h2>
         <div><a class="btn small" id="cards-link" href="#">Design &amp; print cards</a>
           <a class="btn small" href="/gate.html" target="_blank" rel="noopener">Gate check</a></div></div>
-        <p class="muted" style="margin-top:-6px;">Cards print at CR100, A6 or credit-card size, with the areas
+        <p class="muted sub">Cards print at CR100, A6 or credit-card size, with the areas
           and entitlements each category carries. The gate page checks a card by its number, without signing in.</p>
       </div>
       <div class="card section-title">
@@ -30570,7 +30576,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="glossary"></div>
       </div>
       <div class="card section-title"><h2>Accreditation categories</h2>
-        <p class="muted" style="margin-top:-6px;">Each category decides which areas that person's card opens and
+        <p class="muted sub">Each category decides which areas that person's card opens and
           what it entitles them to. Cards are produced from these on the accreditation page.</p>
         <div id="designations-list"></div>
       </div>
@@ -30578,7 +30584,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
     <div id="pane-invitations" style="display:none;">
       <div class="card"><h2>Invite a team</h2>
-        <p class="muted" style="margin-top:-6px;">Each federation gets its own code. It opens their registration:
+        <p class="muted sub">Each federation gets its own code. It opens their registration:
           people, entries, rooming, accreditation photos, passports and their invoice.</p>
         <div class="grid-3">
           <div><label for="i-team">Team or federation</label><input id="i-team" type="text" /></div>
@@ -30599,7 +30605,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Sessions</h2>
           <a class="btn small" id="tt-csv" href="#">Timetable (CSV)</a></div>
-        <p class="muted" style="margin-top:-6px;">"The Competition and Warm-Up Pools will be available
+        <p class="muted sub">"The Competition and Warm-Up Pools will be available
           for warm-ups one and the half hour before the competitions commences. The competition pool
           will be closed fifteen (15) minutes before the beginning of each session." Give a session its
           start time and the warm-up window fills itself in; move the start and everything in it moves
@@ -30634,7 +30640,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>The draw</h2>
           <span class="muted">Water polo and the other team sports</span></div>
-        <p class="muted" style="margin-top:-6px;">"If there are four (4) or five (5) teams
+        <p class="muted sub">"If there are four (4) or five (5) teams
           participating, they shall play in one (1) group with teams playing in a single round-robin
           league format. […] If there are six (6) or more teams, they shall be divided into two (2)
           groups […] The winner of one group shall play the runner up of the other group in
@@ -30656,7 +30662,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <button class="small primary" id="to-draw-btn">Make the draw</button>
           <button class="small" id="to-load-btn">Show the board</button>
         </div>
-        <div class="muted" style="font-size:12.5px;">Drawing again replaces the groups and every
+        <div class="muted fine">Drawing again replaces the groups and every
           fixture, results included — so draw once the entries are final.</div>
         <div id="to-error" class="field-error" style="display:none"></div>
       </div>
@@ -30678,7 +30684,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Meeting the flights</h2>
           <span class="muted" id="tp-note">Arrivals, departures and the buses that do them</span></div>
-        <p class="muted" style="margin-top:-6px;">Every flight is already on file. This is the step
+        <p class="muted sub">Every flight is already on file. This is the step
           between four hundred arrival times and a driver with a clipboard: flights landing within
           the hour at one airport share a run, a run holds what the vehicle holds, and it leaves
           the airport a while after the last of them is on the ground. Anybody nobody is meeting is
@@ -30711,7 +30717,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>The training pools</h2>
           <span class="muted" id="tr-note">Who is in which lanes, and when</span></div>
-        <p class="muted" style="margin-top:-6px;">The price list has sold training since the
+        <p class="muted sub">The price list has sold training since the
           beginning and nothing ever said which team is in the water at what hour. A pool is lanes
           &times; hours: lanes come from the squad rather than from what a manager asked for
           &mdash; about eight to a lane is what circle swimming holds &mdash; and no instant may
@@ -30760,7 +30766,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Qualifying times</h2>
           <span class="muted" id="ql-note">Every entry against the published standard</span></div>
-        <p class="muted" style="margin-top:-6px;">&ldquo;Qualifying time for every foreign
+        <p class="muted sub">&ldquo;Qualifying time for every foreign
           swimmer.&rdquo; The comparison would be dull if it were not for the pool. A short-course
           time is faster than the same swimmer&rsquo;s long-course time, so a time from the wrong
           pool is not converted here &mdash; every conversion factor in circulation is an average
@@ -30783,7 +30789,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card" id="ql-standards-card">
         <div class="card-head"><h2>The standards</h2>
           <span class="muted" id="ql-standards-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">A blank field matches anything, which is how a
+        <p class="muted sub">A blank field matches anything, which is how a
           table published as &ldquo;200&nbsp;m, all strokes, Group&nbsp;1&rdquo; is entered once
           rather than six times. A standard named against one event beats a general one.</p>
         <div class="grid-3">
@@ -30818,7 +30824,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Feeding everybody</h2>
           <span class="muted" id="ml-note">Covers per meal per day</span></div>
-        <p class="muted" style="margin-top:-6px;">The rate says three meals a day, but what the
+        <p class="muted sub">The rate says three meals a day, but what the
           hotel wants four days out is a number per meal per day &mdash; and that number is not
           heads &times; days. A squad landing at 22:40 does not eat dinner that night; one leaving
           for a 06:00 flight does not eat breakfast. The first and last day are worked out from
@@ -30833,7 +30839,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card" id="ml-special-card">
         <div class="card-head"><h2>What the kitchen cooks around</h2>
           <span class="muted" id="ml-special-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">Named, not counted. A caterer can work with
+        <p class="muted sub">Named, not counted. A caterer can work with
           &ldquo;severe peanut allergy&rdquo; beside a name; nobody can work with
           &ldquo;4 other&rdquo;. Somebody can want two things at once, so these are meals to make
           rather than people, and they do not add up to the cover count.</p>
@@ -30845,7 +30851,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Getting everybody into the country</h2>
           <span class="muted" id="vs-note">Visa routes, passports and invitation letters</span></div>
-        <p class="muted" style="margin-top:-6px;">Two different things, kept apart on purpose. The
+        <p class="muted sub">Two different things, kept apart on purpose. The
           passport checks below are arithmetic on what is already on file and they are certain: a
           passport that expires inside six months of the end of the stay will not do, and it is the
           airline that says so at check-in. Which nationalities are exempt is <em>not</em> certain
@@ -30894,7 +30900,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Open water</h2>
           <span class="muted" id="ow-note">The course, the water and the cover</span></div>
-        <p class="muted" style="margin-top:-6px;">A sea race is not a pool race: everybody starts
+        <p class="muted sub">A sea race is not a pool race: everybody starts
           together, swims laps marked by buoys, feeds from a pontoon and is judged across a finish.
           What has to be producible afterwards is the course that was set, the water that was
           measured, and the safety cover that was on the water.</p>
@@ -30907,7 +30913,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>The pool, and how it is seeded</h2>
           <span class="muted">Entry times are what lanes come from</span></div>
-        <p class="muted" style="margin-top:-6px;">"The individual best timings must be submitted with
+        <p class="muted sub">"The individual best timings must be submitted with
           the official entry form for lane allocation purposes." The fastest swimmer in a heat always
           takes the middle lane; what changes between meets is the order the heats run in.</p>
         <div class="grid-3">
@@ -30919,12 +30925,12 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
             <input id="sl-places" type="number" min="1" max="12" /></div>
           <div><label for="sl-foreign">Foreign swimmers a final allows</label>
             <input id="sl-foreign" type="number" min="0" placeholder="no limit" />
-            <div class="muted" style="font-size:12.5px;">"Should there be more than two (2) foreign
+            <div class="muted fine">"Should there be more than two (2) foreign
               swimmers who finish within the top (8) at the Heats, only the top two (2) fastest would
               compete in the Final." Leave blank for no limit.</div></div>
         </div>
         <div class="actions"><button class="small primary" id="sl-save-btn">Save</button></div>
-        <div id="sl-style-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="sl-style-note" class="muted fine"></div>
         <div id="sl-settings-error" class="field-error" style="display:none"></div>
         <div id="sl-settings-ok" class="field-ok" style="display:none"></div>
       </div>
@@ -30937,7 +30943,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <button class="small primary" id="sl-seed-btn">Seed</button>
           <button class="small" id="sl-refresh-btn">Show the start list</button>
         </div>
-        <div class="muted" style="font-size:12.5px;margin-bottom:10px;">Seeding again replaces what is
+        <div class="muted fine" style="margin-bottom:10px;">Seeding again replaces what is
           there, so a late withdrawal is handled by seeding the event once more.</div>
         <div id="sl-summary"></div>
         <div id="sl-error" class="field-error" style="display:none"></div>
@@ -30951,18 +30957,18 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div id="pane-withdrawals" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Withdrawal rules</h2><span class="muted">Straight out of the regulation</span></div>
-        <p class="muted" style="margin-top:-6px;">"Team Managers must present withdrawals to the Championship
+        <p class="muted sub">"Team Managers must present withdrawals to the Championship
           Referee no less than one (1) hour prior to the start of the championship start time of the day. An
           administrative fee shall be imposed for each withdrawal after the Team Managers' Meeting. A penalty
           fee shall be imposed for no shows." Every meet writes those numbers differently, so set them here.</p>
         <div class="grid-2">
           <div><label for="wd-free-until">Withdrawals are free until</label>
             <input id="wd-free-until" type="datetime-local" />
-            <div class="muted" style="font-size:12.5px;">Usually the team managers' meeting. Leave blank to
+            <div class="muted fine">Usually the team managers' meeting. Leave blank to
               charge from the start.</div></div>
           <div><label for="wd-notice">Notice required, in hours</label>
             <input id="wd-notice" type="number" min="0" step="0.5" />
-            <div class="muted" style="font-size:12.5px;">Before the session starts. Swimming asks 1, artistic 2.</div></div>
+            <div class="muted fine">Before the session starts. Swimming asks 1, artistic 2.</div></div>
           <div><label for="wd-to">Presented to</label><select id="wd-to"></select></div>
           <div><label for="wd-scope">A withdrawal covers</label><select id="wd-scope"></select></div>
           <div><label for="wd-fee">Administrative fee</label><input id="wd-fee" type="number" min="0" step="0.01" /></div>
@@ -30982,7 +30988,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <label class="check"><input type="checkbox" id="wd-minus-one" /> Minus-one rule for medals</label>
           <button class="small primary" id="wd-save-btn">Save rules</button>
         </div>
-        <div class="muted" style="font-size:12.5px;">The minus-one rule awards one fewer medal than there were
+        <div class="muted fine">The minus-one rule awards one fewer medal than there were
           starters — three swimmers, two medals — which is what the SEA Age Group regulations do.</div>
         <div id="wd-settings-error" class="field-error" style="display:none"></div>
         <div id="wd-settings-ok" class="field-ok" style="display:none"></div>
@@ -30991,7 +30997,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Events short of the minimum</h2>
           <button class="small" id="wd-review-btn">Check entries</button></div>
-        <p class="muted" style="margin-top:-6px;">"The events shall be cancelled if entries received on the
+        <p class="muted sub">"The events shall be cancelled if entries received on the
           closing date are below the minimum number. Participating teams that are affected shall be informed
           and given 3 days to resubmit alternate entries." Cancelling here does all three.</p>
         <div id="wd-review"></div>
@@ -31010,7 +31016,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Doping control</h2>
           <a class="btn small" id="dc-csv" href="#">The log (CSV)</a></div>
-        <p class="muted" style="margin-top:-6px;">"Doping Control stations will be set up at the
+        <p class="muted sub">"Doping Control stations will be set up at the
           competition venue, where in-competition testing will be conducted. The Test Distribution
           Plan and criteria for athlete selection for each sport will comply with the protocol
           established by WADA." The testing belongs to the anti-doping organisation, and so does
@@ -31030,7 +31036,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <div style="display:flex;align-items:flex-end;">
             <button class="small primary" id="dc-save-btn">Save the plan</button></div>
         </div>
-        <div id="dc-plan-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="dc-plan-note" class="muted fine"></div>
         <div id="dc-settings-error" class="field-error" style="display:none"></div>
 
         <h3 style="margin-top:18px;">Select from an event</h3>
@@ -31038,7 +31044,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <select id="dc-event" class="grow"></select>
           <button class="small primary" id="dc-select-btn">Select against the criteria</button>
         </div>
-        <div class="muted" style="font-size:12.5px;">The top finishers come off the placings; the
+        <div class="muted fine">The top finishers come off the placings; the
           random ones are drawn from everybody else who swam. The draw is recorded — an unrecorded
           draw cannot be shown to have been one.</div>
 
@@ -31049,7 +31055,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
       <div class="card">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pr-totals"></span></div>
-        <p class="muted" style="margin-top:-6px;">"Any written protest must first be made and submitted by
+        <p class="muted sub">"Any written protest must first be made and submitted by
           the Chef de Mission or Team Manager within thirty (30) minutes after the end of the event, with
           the payment of a protest fee. […] The protest fee shall be refunded if the protest is upheld; it
           will be forfeited if the protest is rejected." Deposits are held here from the moment a protest
@@ -31057,13 +31063,13 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div class="grid-2">
           <div><label for="pr-window">Protest window, in minutes</label>
             <input id="pr-window" type="number" min="0" step="5" />
-            <div class="muted" style="font-size:12.5px;">After the end of the event concerned.</div></div>
+            <div class="muted fine">After the end of the event concerned.</div></div>
           <div><label for="pr-deposit">Deposit per protest</label>
             <input id="pr-deposit" type="number" min="0" step="0.01" /></div>
           <div><label for="pr-to">Protests submitted to</label><select id="pr-to"></select></div>
           <div><label for="pr-appeal-window">Appeal window, in minutes</label>
             <input id="pr-appeal-window" type="number" min="0" step="5" />
-            <div class="muted" style="font-size:12.5px;">From receipt of the written decision.</div></div>
+            <div class="muted fine">From receipt of the written decision.</div></div>
           <div><label for="pr-appeal-hours">Jury of Appeal must decide within, in hours</label>
             <input id="pr-appeal-hours" type="number" min="0" step="0.5" /></div>
         </div>
@@ -31072,7 +31078,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         <div id="pr-settings-ok" class="field-ok" style="display:none"></div>
 
         <h3 style="margin-top:18px;">Jury of Appeal</h3>
-        <p class="muted" style="margin-top:-6px;font-size:12.5px;">"The Jury of Appeal shall comprise of one
+        <p class="muted sub fine">"The Jury of Appeal shall comprise of one
           representative from each participating NOC. The Technical Delegate will act as its chairman."
           Each team nominates theirs from their own team list; their decision is final.</p>
         <div id="pr-jury"></div>
@@ -31086,7 +31092,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     <div id="pane-reports" style="display:none;">
       <div class="card">
         <div class="card-head"><h2>Reports</h2><span class="muted">Every team, in one file</span></div>
-        <p class="muted" style="margin-top:-6px;">Teams can pull the same reports for themselves, limited to
+        <p class="muted sub">Teams can pull the same reports for themselves, limited to
           their own people and their own money.</p>
         <div class="toolbar">
           <select id="report-team"><option value="">All teams</option></select>
@@ -31098,7 +31104,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>Certificates</h2>
           <span class="muted">Printed from the names already on file</span></div>
-        <p class="muted" style="margin-top:-6px;">"Certificate of participation will be given to all
+        <p class="muted sub">"Certificate of participation will be given to all
           swimmers." "Certificate of Recognition will be awarded to all new record holders." Every name,
           placing and record is already here with the passport spelling, so nothing is retyped. Upload
           the design as a JPEG at A4 landscape and it becomes the background; without one the
@@ -31130,7 +31136,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div class="card">
         <div class="card-head"><h2>The page the public sees</h2>
           <a class="btn small" id="pp-view" href="#" target="_blank">Open it</a></div>
-        <p class="muted" style="margin-top:-6px;">Turning the page on is separate from publishing results.
+        <p class="muted sub">Turning the page on is separate from publishing results.
           Put the page up months early with a photograph and a countdown; the medal tally and the results
           fill themselves in when the racing starts.</p>
         <div id="pp-error" class="field-error" style="display:none"></div>
@@ -31159,7 +31165,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <select id="pp-kind" class="grow"></select>
           <button class="small primary" id="pp-add">Add block</button>
         </div>
-        <div class="muted" id="pp-kind-about" style="font-size:12.5px;margin:-6px 0 10px;"></div>
+        <div class="muted fine" id="pp-kind-about" style="margin:-6px 0 10px;"></div>
         <div id="pp-blocks"></div>
       </div>
 
@@ -31594,12 +31600,12 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           <td><span class="badge" style="background:${esc(d.colour || "#eee")};color:#fff;">${esc(d.code)}</span>
             <div>${esc(d.name)}</div><div class="muted" style="font-size:12px;">counts as ${esc(d.counts_as)}</div></td>
           <td>${Object.entries(designations.zones).map(([code, label]) => `
-            <label class="inline" style="margin:2px 8px 2px 0;font-size:12.5px;">
+            <label class="inline fine" style="margin:2px 8px 2px 0;">
               <input type="checkbox" ${d.zones.includes(code) ? "checked" : ""}
                 onchange="toggleZone(${d.id}, '${code}', this.checked)" /> ${esc(code)}</label>`).join("")}
             <div class="muted" style="font-size:12px;">${d.zones.map((z) => esc(designations.zones[z] || z)).join(" · ")}</div></td>
           <td>${Object.entries(designations.privileges).map(([code, label]) => `
-            <label class="inline" style="margin:2px 8px 2px 0;font-size:12.5px;">
+            <label class="inline fine" style="margin:2px 8px 2px 0;">
               <input type="checkbox" ${d.privileges.includes(code) ? "checked" : ""}
                 onchange="togglePrivilege(${d.id}, '${code}', this.checked)" /> ${esc(label)}</label>`).join("")}</td>
           <td class="num"><input type="number" value="${d.max_per_team || ""}" style="width:70px;"
@@ -32331,13 +32337,13 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                 <div style="display:flex;align-items:flex-end;">
                   <button class="small primary" data-ow-save="${r.event_id}">Save the course</button></div>
               </div>
-              <div class="muted" style="font-size:12.5px;margin:8px 0;">
+              <div class="muted fine" style="margin:8px 0;">
                 ${r.course_distance_m ? `${r.course_laps} × ${r.lap_distance_m} m =
                   <strong>${r.course_distance_m} m</strong>` : "course not described"}
                 · ${esc(r.safety.note || "")}</div>
 
               <h4 style="margin:14px 0 6px;">Water</h4>
-              <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+              <div class="muted fine" style="margin-bottom:8px;">
                 Measured in the middle of the course at ${lim.depth_cm} cm. A race may be held
                 between ${lim.min_c}&nbsp;°C and ${lim.max_c}&nbsp;°C; wetsuits are compulsory
                 below ${lim.wetsuit_required_below_c}&nbsp;°C and a swimmer's own choice below
@@ -32352,8 +32358,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                 <div style="display:flex;align-items:flex-end;">
                   <button class="small" data-water-save="${r.event_id}">Log the reading</button></div>
               </div>
-              <div class="${r.water.verdict.can_race === false ? "field-error" : "muted"}"
-                style="font-size:12.5px;margin:6px 0;">${esc(r.water.verdict.verdict)}</div>
+              <div class="fine ${r.water.verdict.can_race === false ? "field-error" : "muted"}"
+                style="margin:6px 0;">${esc(r.water.verdict.verdict)}</div>
               ${r.water.readings.length ? `<table class="data"><thead><tr><th>Taken at</th>
                 <th class="num">Water</th><th class="num">Air</th><th>Where</th><th>By</th>
                 <th>What it meant</th></tr></thead><tbody>
@@ -32367,7 +32373,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
 
               ${r.classification.classified.length || r.classification.excluded.length ? `
                 <h4 style="margin:14px 0 6px;">Classification</h4>
-                <div class="muted" style="font-size:12.5px;margin-bottom:6px;">
+                <div class="muted fine" style="margin-bottom:6px;">
                   ${r.classification.finishers} finisher(s)${r.classification.cutoff
                     ? ` · anybody past ${esc(shortTime(r.classification.cutoff))} is outside the
                        time limit` : ""}</div>
@@ -32436,7 +32442,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                 <span class="${s.ready ? "field-ok" : "muted"}">${s.filled}/${s.needed}
                   ${s.ready ? "· ready" : "· " + esc(s.problems.slice(0, 2).join("; "))}</span>
               </summary>
-              <div class="muted" style="font-size:12.5px;margin:6px 0 8px;">
+              <div class="muted fine" style="margin:6px 0 8px;">
                 ${s.session_date ? esc(formatDate(s.session_date)) : ""}
                 ${s.warm_up_at ? ` · warm-up ${esc(s.warm_up_at)}` : ""}
                 ${s.starts_at ? ` · starts ${esc(s.starts_at)}` : ""}
@@ -32508,7 +32514,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
               <div class="card-head"><h3 style="margin:0;">${esc(c.name)}</h3>
                 <span class="${c.ready ? "field-ok" : "muted"}">${c.ready
                   ? esc(c.status_label) : esc(c.problems.join("; "))}</span></div>
-              <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+              <div class="muted fine" style="margin-bottom:8px;">
                 ${c.scheduled_at ? esc(formatDateTime(c.scheduled_at)) : "not timed yet"}
                 ${c.venue ? " · " + esc(c.venue) : ""}
                 ${c.presenter ? " · presented by " + esc(c.presenter)
@@ -32560,7 +32566,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
           : meetings.map((m) => `<div class="card section-title" style="margin-bottom:12px;">
               <div class="card-head"><h3 style="margin:0;">${esc(m.name)}</h3>
                 <span class="muted">${esc((m.meets_at || "").replace("T", " ").slice(0, 16))}</span></div>
-              <div class="muted" style="font-size:12.5px;">
+              <div class="muted fine">
                 ${esc(m.venue || "")}${m.language ? ` · ${esc(m.language)}` : ""}
                 ${m.joining_link ? ` · ${esc(m.joining_link)}` : ""}
                 ${m.sets_withdrawal_deadline ? " · withdrawals are free until it" : ""}
@@ -32782,7 +32788,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                   <button class="small" data-fill="${s.id}">Put the loose events here</button>
                   <button class="small danger" data-drop-session="${s.id}">Remove</button>
                 </span></div>
-              <div class="muted" style="font-size:12.5px;margin-bottom:6px;">${esc(s.window || "no times set")}
+              <div class="muted fine" style="margin-bottom:6px;">${esc(s.window || "no times set")}
                 ${s.venue ? ` · ${esc(s.venue)}` : ""}</div>
               ${s.programme.length ? `<table class="data"><thead><tr><th style="width:60px;">No.</th>
                   <th>Event</th><th>Round</th><th>Age group</th><th class="num">Entries</th></tr></thead>
@@ -33143,7 +33149,7 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         ${spec.link ? `<label>Video link</label>
           <input type="text" data-field="link_url" placeholder="https://www.youtube.com/watch?v=..."
                  value="${esc(block.link_url || "")}" />
-          <div class="muted" style="font-size:12.5px;">YouTube or Vimeo. Anything else is refused rather than
+          <div class="muted fine">YouTube or Vimeo. Anything else is refused rather than
             put in a frame on a page strangers read.</div>` : ""}
         ${block.needs_results && !publicPage.results_published
           ? `<div class="muted" style="margin-top:8px;">Results are not published yet, so this block says so
@@ -33951,7 +33957,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
       <div id="team-phases"></div>
       <div class="subcard" id="reopen-box" style="display:none;">
         <h3>Ask to be let back in</h3>
-        <p class="muted" style="margin-top:-6px;">If something has to change after a form has closed — an injury
+        <p class="muted sub">If something has to change after a form has closed — an injury
           replacement, a changed flight — tell the organisers why and they can reopen it for your team alone.</p>
         <div class="grid-2">
           <div><label for="reopen-phase">Which form</label><select id="reopen-phase"></select></div>
@@ -34019,7 +34025,7 @@ DELEGATION_TEMPLATE = r'''<!doctype html>
         </div>
         <div class="subcard" id="mrz-box">
           <h3>Fill this in from the passport</h3>
-          <p class="muted" style="margin-top:-6px;">Upload the passport above and we'll try to read it. If we
+          <p class="muted sub">Upload the passport above and we'll try to read it. If we
             can't — most scans are just pictures — copy the two long lines from the very bottom of the passport
             page and paste them here. They read exactly, including the check digits.</p>
           <textarea id="mrz-text" rows="2" spellcheck="false" style="font-family:ui-monospace,Menlo,monospace;"
@@ -34031,7 +34037,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
         </div>
         <div class="subcard" id="flight-box">
           <h3>Fill the flight in from the boarding pass</h3>
-          <p class="muted" style="margin-top:-6px;">Paste the long string under the barcode on a boarding
+          <p class="muted sub">Paste the long string under the barcode on a boarding
             pass — it is a published format and reads exactly — or a line out of the itinerary email,
             which is a best reading offered for checking. Or upload the pass and let it be read. Every
             field stays editable either way.</p>
@@ -34058,7 +34064,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
     <div id="pane-entries" style="display:none;">
       <div class="card">
         <h2>Enter athletes in events</h2>
-        <p class="muted" style="margin-top:-6px;" id="entry-deadline-note"></p>
+        <p class="muted sub" id="entry-deadline-note"></p>
         <div class="grid-3">
           <div><label for="e-athlete">Athlete</label><select id="e-athlete"></select></div>
           <div><label for="e-event">Event</label><select id="e-event"></select></div>
@@ -34070,12 +34076,12 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       </div>
       <div class="card section-title"><div class="card-head"><h2>Entries</h2><span class="muted" id="entry-count"></span></div>
         <div id="entries-list"></div>
-        <div id="entries-note" class="muted" style="font-size:12.5px;margin-top:10px;"></div></div>
+        <div id="entries-note" class="muted fine" style="margin-top:10px;"></div></div>
 
       <div class="card section-title">
         <div class="card-head"><h2>Relay squads</h2>
           <span class="muted">Who swims which leg</span></div>
-        <p class="muted" style="margin-top:-6px;">A relay entry is four swimmers in an order, and the
+        <p class="muted sub">A relay entry is four swimmers in an order, and the
           order is what the start list prints. Enter them in the relay as you would any event, then
           put them in order here — and reorder them as often as you like up to the start.</p>
         <div id="relay-list"></div>
@@ -34084,7 +34090,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       <div class="card section-title" id="dive-card" style="display:none;">
         <div class="card-head"><h2>Dive sheets</h2>
           <span class="muted">The list, before the event</span></div>
-        <p class="muted" style="margin-top:-6px;">A dive is a code and a position &mdash; 5253B is a back
+        <p class="muted sub">A dive is a code and a position &mdash; 5253B is a back
           2&frac12; somersaults with 1&frac12; twists, pike &mdash; and the portal reads the code, so only
           the degree of difficulty has to be copied from the table. A sheet that is still short is kept;
           it just is not called ready.</p>
@@ -34094,7 +34100,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
           <div id="dv-partner-wrap" style="display:none;"><label for="dv-partner">Diving with</label>
             <select id="dv-partner"></select></div>
         </div>
-        <div id="dive-rules" class="muted" style="font-size:12.5px;margin:6px 0 10px;"></div>
+        <div id="dive-rules" class="muted fine" style="margin:6px 0 10px;"></div>
         <div id="dive-list"></div>
         <div class="actions"><button class="small" id="dv-add-btn">Add a dive</button>
           <button class="small primary" id="dv-save-btn">Save the sheet</button></div>
@@ -34103,7 +34109,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       <div class="card section-title" id="cc-card" style="display:none;">
         <div class="card-head"><h2>Coach cards</h2>
           <span class="muted" id="cc-note">The routine, element by element</span></div>
-        <p class="muted" style="margin-top:-6px;">A routine is scored on what the team declares:
+        <p class="muted sub">A routine is scored on what the team declares:
           the elements in order, each with its difficulty from the published table, plus execution
           and artistic impression. An element performed but not as declared takes a base mark
           rather than what was declared for it. The card can be changed until 18:00 the day before
@@ -34117,7 +34123,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
           <div><label for="cc-duration">Length (seconds)</label><input id="cc-duration"
             type="number" min="30" max="600" /></div>
         </div>
-        <div id="cc-state" class="muted" style="font-size:12.5px;margin:6px 0 10px;"></div>
+        <div id="cc-state" class="muted fine" style="margin:6px 0 10px;"></div>
         <div id="cc-list"></div>
         <div class="actions"><button class="small" id="cc-add-btn">Add an element</button>
           <button class="small primary" id="cc-save-btn">Save the card</button></div>
@@ -34125,7 +34131,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       </div>
       <div class="card section-title">
         <div class="card-head"><h2>Protests &amp; appeals</h2><span class="muted" id="pt-note"></span></div>
-        <p class="muted" style="margin-top:-6px;">A protest comes from the team manager or chef de mission,
+        <p class="muted sub">A protest comes from the team manager or chef de mission,
           in writing, with the supporting facts, within the window after the event ends. No protest is
           allowed against a decision of fact &mdash; whether a swimmer touched, which lane finished first,
           what the clock read.</p>
@@ -34136,17 +34142,17 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
             <input id="pt-manager" type="text" placeholder="Team manager's name" /></div>
           <div><label for="pt-ended">The event ended at</label>
             <input id="pt-ended" type="datetime-local" />
-            <div class="muted" style="font-size:12.5px;">The window is timed from here.</div></div>
+            <div class="muted fine">The window is timed from here.</div></div>
         </div>
         <label for="pt-statement">Supporting facts</label>
         <textarea id="pt-statement" rows="3" placeholder="What happened, and which rule it breaches"></textarea>
         <div class="actions"><button class="small primary" id="pt-lodge-btn">Lodge the protest</button></div>
-        <div id="pt-ground-note" class="muted" style="font-size:12.5px;"></div>
+        <div id="pt-ground-note" class="muted fine"></div>
         <div id="pt-error" class="field-error" style="display:none"></div>
         <div id="pt-list" style="margin-top:14px;"></div>
 
         <h3 style="margin-top:18px;">Your Jury of Appeal representative</h3>
-        <p class="muted" style="margin-top:-6px;font-size:12.5px;">Each country nominates one team official
+        <p class="muted sub fine">Each country nominates one team official
           to sit on the Jury of Appeal, whose decision on an appeal is final.</p>
         <div class="toolbar">
           <select id="pt-jury-pick" class="grow"></select>
@@ -34299,7 +34305,7 @@ L898902C36UTO7408122F1204159ZE184226B&lt;&lt;&lt;&lt;&lt;10"></textarea>
       $("subtitle").innerHTML = `${esc(comp.name || "")}${comp.start_date ? ` · ${formatDate(comp.start_date)}` : ""}
         ${comp.entry_deadline ? ` · entries close ${formatDate(comp.entry_deadline)}` : ""}
         ${delegation.order_id ? ` · <a href="/order.html?id=${delegation.order_id}">booking &amp; invoice</a>` : ""}
-        ${comp.rules_edition ? `<div class="muted" style="font-size:12.5px;">Run under ${esc(comp.rules_edition)}</div>` : ""}`;
+        ${comp.rules_edition ? `<div class="muted fine">Run under ${esc(comp.rules_edition)}</div>` : ""}`;
       const colours = { registering: "--st-requested", submitted: "--st-quoted", approved: "--st-completed",
                         changes_requested: "--st-on_hold", withdrawn: "--st-cancelled" };
       const key = colours[delegation.status] || "--st-requested";
@@ -35080,7 +35086,7 @@ CARDS_TEMPLATE = r'''<!doctype html>
 
         <div class="subcard">
           <h3>Card artwork</h3>
-          <p class="muted" style="margin-top:-6px;">Upload the design as vector (SVG), PNG or JPEG. Vector stays
+          <p class="muted sub">Upload the design as vector (SVG), PNG or JPEG. Vector stays
             sharp at any size and is passed through to the printer untouched. Most events print the same artwork
             on both sides; untick that to give the back its own file.</p>
           <div class="grid-3">
@@ -35459,7 +35465,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
     <p id="back"><a href="/competitions.html">&larr; All competitions</a></p>
     <div class="page-head"><div><h1 id="title">Results</h1><div class="muted" id="subtitle"></div></div>
       <div id="publish-box"></div>
-      <p class="muted" style="font-size:12.5px;margin:6px 0 0;">
+      <p class="muted fine" style="margin:6px 0 0;">
         <a id="public-link" href="/scoreboard.html">What the public sees</a> — the same results
         with no sign-in, once they are published.</p></div>
     <div id="error" class="error-banner" style="display:none"></div>
@@ -35484,7 +35490,7 @@ RESULTS_TEMPLATE = r'''<!doctype html>
         <div class="card" id="import-card" style="display:none;">
           <div class="card-head"><h2>Load results from the scoring system</h2>
             <span class="muted" id="scoring-note"></span></div>
-          <p class="muted" style="margin-top:-6px;" id="import-help"></p>
+          <p class="muted sub" id="import-help"></p>
           <div class="grid-3">
             <div><label for="file">Results file</label><input type="file" id="file"
               accept=".lef,.lxf,.xml,.csv,.txt,text/csv,text/plain,application/xml" /></div>
@@ -35547,7 +35553,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         <div class="card">
           <div class="card-head"><h2>Race card</h2>
             <span class="muted">The start list, with a box for every lane</span></div>
-          <p class="muted" style="margin-top:-6px;">Every lane already knows who is in it, so only the
+          <p class="muted sub">Every lane already knows who is in it, so only the
             mark is typed. Saving files the times, ranks the race, checks it against the records on
             file and redoes the medal tally.</p>
           <div class="toolbar">
@@ -35555,7 +35561,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <select id="card-round"></select>
             <button class="small" id="card-load-btn">Open the card</button>
           </div>
-          <div id="card-note" class="muted" style="font-size:12.5px;"></div>
+          <div id="card-note" class="muted fine"></div>
           <div id="card-error" class="field-error" style="display:none"></div>
         </div>
         <div class="card" id="card-body-card" style="display:none;">
@@ -35573,7 +35579,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         <div class="card">
           <div class="card-head"><h2>Dive sheets</h2>
             <span class="muted">The marks, and what they come to</span></div>
-          <p class="muted" style="margin-top:-6px;">The referee reads the marks out and they go in as they
+          <p class="muted sub">The referee reads the marks out and they go in as they
             are read. The strike and the multiply are not done by hand &mdash; that is where the mistakes
             were &mdash; and the working is kept beside every score, so a diver who asks how a score was
             arrived at can be shown.</p>
@@ -35582,7 +35588,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <select id="dive-round"></select>
             <button class="small" id="dive-load-btn">Open the sheets</button>
           </div>
-          <div id="dive-panel-note" class="muted" style="font-size:12.5px;"></div>
+          <div id="dive-panel-note" class="muted fine"></div>
           <div id="dive-pick-error" class="field-error" style="display:none"></div>
         </div>
         <div id="dive-sheets"></div>
@@ -35592,7 +35598,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         <div class="card">
           <div class="card-head"><h2>Coach cards</h2>
             <span class="muted" id="rt-note">What was declared, and what was delivered</span></div>
-          <p class="muted" style="margin-top:-6px;">A routine scores execution plus artistic
+          <p class="muted sub">A routine scores execution plus artistic
             impression plus the difficulty the team declared &mdash; but only for the elements that
             were actually performed as declared. One that was not takes a base mark, which is worth
             nothing towards the difficulty and leaves the rest of the routine alone. The working is
@@ -35609,7 +35615,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
       <div id="pane-records" style="display:none;">
         <div class="card" id="record-form-card" style="display:none;">
           <h2>Records to measure against</h2>
-          <p class="muted" style="margin-top:-6px;">Put the marks the organisers publish on file — meet, national,
+          <p class="muted sub">Put the marks the organisers publish on file — meet, national,
             Asian, world. Any result that goes under one is flagged on the scoreboard automatically.</p>
           <div class="grid-3">
             <div><label for="rec-type">Record</label><select id="rec-type"></select></div>
@@ -35627,7 +35633,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
             <div style="display:flex;align-items:flex-end;gap:8px;">
               <button class="small primary" id="add-record-btn">Add record</button></div>
           </div>
-          <div id="rec-eligibility-note" class="muted" style="font-size:12.5px;"></div>
+          <div id="rec-eligibility-note" class="muted fine"></div>
           <label class="check" style="margin-top:6px;"><input type="checkbox" id="rec-standing" />
             Put it on the <strong>standing book</strong> instead, where it applies to every meet
             &mdash; a national or continental record, not this championship's</label>
@@ -35636,7 +35642,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
         <div class="card section-title" id="ratify-card" style="display:none;">
           <div class="card-head"><h2>Records this meet has set</h2>
             <span class="muted" id="ratify-note"></span></div>
-          <p class="muted" style="margin-top:-6px;">A swim that beat a mark on the book is flagged the
+          <p class="muted sub">A swim that beat a mark on the book is flagged the
             moment it is filed, which is what the scoreboard needs. The book itself changes only when
             somebody signs it off &mdash; the commonest reason a record falls is a mistyped time, and a
             book that rewrites itself from one is harder to repair than one that waited.</p>
@@ -36116,7 +36122,7 @@ SW-50FR-M,Jonas Lee,Singapore Aquatics,1,23.41"></textarea>
               <h2>${esc(c.routine_name || c.component_label)}</h2>
               <span class="${c.score === null ? "muted" : "field-ok"}">${c.score === null
                 ? "not judged yet" : `${c.score.toFixed(2)}`}</span></div>
-            <div class="muted" style="font-size:12.5px;margin-bottom:8px;">
+            <div class="muted fine" style="margin-bottom:8px;">
               ${esc(c.component_label)}${c.music ? " · " + esc(c.music) : ""}
               ${c.duration_seconds ? ` · ${c.duration_seconds}s` : ""}
               · declared difficulty ${c.declared_dd}
@@ -36418,7 +36424,7 @@ FINANCE_TEMPLATE = r'''<!doctype html>
     <div class="card section-title" id="fix-card" style="display:none;">
       <div class="card-head"><h2 id="fix-title">Record what arrived</h2>
         <button class="small" id="close-fix">Close</button></div>
-      <p class="muted" style="margin-top:-6px;">The amount on the advice stays on the record as what was
+      <p class="muted sub">The amount on the advice stays on the record as what was
         claimed. This is what the bank actually credited.</p>
       <div class="grid-3">
         <div><label for="fix-amount">Amount received</label><input id="fix-amount" type="number" step="0.01" /></div>
@@ -36566,7 +36572,7 @@ ACCOUNT_TEMPLATE = r'''<!doctype html>
         $("email-pref").innerHTML = configured
           ? `<label class="inline"><input type="checkbox" id="email-toggle" ${on ? "checked" : ""} />
                Email me when something happens on my orders</label>
-             <p class="muted" style="font-size:13px;margin-top:8px;">Quotes, status changes, payments, invoices and
+             <p class="muted fine" style="margin-top:8px;">Quotes, status changes, payments, invoices and
                messages. You'll always see them in the portal either way.</p>`
           : `<div class="muted">Email isn't switched on for this portal yet, so notifications only appear here.</div>`;
         const toggle = $("email-toggle");
@@ -36640,7 +36646,7 @@ HOME_TEMPLATE = r'''<!doctype html>
     const rest = data.items.filter((m) => !live.some((l) => l.id === m.id));
     const words = block && block.paragraphs && block.paragraphs.length
       ? block.paragraphs.map((p) => `<p class="muted" data-no-i18n>${p}</p>`).join("")
-      : `<p class="muted" style="margin-top:-6px;">Results, medal tallies and what is on each day. No sign-in needed &mdash; these pages are for everyone.</p>`;
+      : `<p class="muted sub">Results, medal tallies and what is on each day. No sign-in needed &mdash; these pages are for everyone.</p>`;
     if (!live.length && !rest.length) {
       return words + `<div class="empty-state">No championship pages are up yet.</div>`;
     }
@@ -36992,14 +36998,14 @@ SITE_TEMPLATE = r'''<!doctype html>
 
     <div class="card section-title">
       <div class="card-head"><h2>Blocks</h2><span class="muted">Top to bottom, as the page reads</span></div>
-      <p class="muted" style="margin-top:-6px;">Until a block is added here the page uses the
+      <p class="muted sub">Until a block is added here the page uses the
         arrangement it shipped with — the championships, then the panel for people taking part.
         Add one and the page is yours from then on.</p>
       <div class="toolbar">
         <select id="sp-kind" class="grow"></select>
         <button class="small primary" id="sp-add">Add block</button>
       </div>
-      <div class="muted" id="sp-kind-about" style="font-size:12.5px;margin:-6px 0 10px;"></div>
+      <div class="muted fine" id="sp-kind-about" style="margin:-6px 0 10px;"></div>
       <div id="sp-blocks"></div>
     </div>
   </div>
