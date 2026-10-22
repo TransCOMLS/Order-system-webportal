@@ -6,7 +6,7 @@ into one script, for whenever one file is easier to read, share, or drop
 into a repo than a whole project tree.
 
 What's in here:
-    * Polymorphic orders (translation / hotel / venue / transport / scheduling)
+    * Polymorphic orders (hotel / venue / transport / scheduling / package)
       with per-service-type fields kept in one JSON detail row.
     * A validated status lifecycle with a full audit trail, where customers
       can accept or decline a quote and staff drive everything else.
@@ -36,7 +36,7 @@ Environment overrides (all optional in dev, set the first one in production):
 
 Demo accounts (password shown) — see seed_demo_data() below for the full list:
     admin@portal.local / admin123          (admin)
-    ploy@portal.local / staff123           (staff, translation)
+    ploy@portal.local / staff123           (staff, bookings)
     somchai@example.com / password123      (individual customer)
     alex@globex.example / password123      (business admin, Globex)
 """
@@ -201,6 +201,10 @@ CREATE TABLE IF NOT EXISTS orders (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     customer_id        INTEGER NOT NULL REFERENCES users(id),
     org_id             INTEGER REFERENCES organizations(id),
+    -- 'translation' is retired: nothing offers it and the API refuses it.
+    -- It stays in this CHECK for one reason only — rebuild_table() recreates
+    -- this table around the rows an older database already holds, and a
+    -- portal that once took translation work must not lose that history.
     service_type       TEXT NOT NULL CHECK (service_type IN ('translation','hotel','venue','transport','scheduling','package')),
     status             TEXT NOT NULL DEFAULT 'requested'
                        CHECK (status IN ('requested','quoted','confirmed','in_progress','completed','closed','cancelled','on_hold')),
@@ -1779,11 +1783,6 @@ COLUMN_ADDITIONS = {
 # --------------------------------------------------------------------------
 
 SERVICE_TYPES = {
-    "translation": {
-        "label": "Translation",
-        "required": ["source_language", "target_language", "word_count", "deadline"],
-        "optional": ["subject_matter", "notes"],
-    },
     "hotel": {
         "label": "Hotel booking",
         "required": ["check_in", "check_out", "room_type", "guests"],
@@ -3991,7 +3990,7 @@ def seed_demo_data(conn, quiet=False):
 
     admin_id = add_user("Nan (Admin)", "admin@portal.local", "admin123", "admin")
     staff1_id = add_user("Ploy", "ploy@portal.local", "staff123", "staff",
-                         skills=["en-th translation", "th-en translation"])
+                         skills=["group bookings", "accommodation"])
     staff2_id = add_user("Beam", "beam@portal.local", "staff123", "staff",
                          skills=["has vehicle", "venue coordination"])
     individual_id = add_user("Somchai Customer", "somchai@example.com", "password123", "individual",
@@ -4006,13 +4005,14 @@ def seed_demo_data(conn, quiet=False):
     wheels_id = add_vendor("Bangkok Wheels", ["transport"], "Khun Nok", "dispatch@bkkwheels.example",
                            "24h dispatch, airport runs a speciality.")
 
-    o1 = add_order(individual_id, None, "translation",
-                   {"source_language": "English", "target_language": "Thai", "word_count": "2500",
-                    "deadline": day(9), "subject_matter": "Marketing brochure"},
+    o1 = add_order(individual_id, None, "hotel",
+                   {"check_in": day(9), "check_out": day(12), "room_type": "Standard twin",
+                    "guests": "2", "city": "Bangkok",
+                    "notes": "Walking distance to the pool if there is a choice."},
                    status="requested", days_ago=1)
-    o2 = add_order(individual_id, None, "translation",
-                   {"source_language": "Thai", "target_language": "English", "word_count": "800",
-                    "deadline": day(4), "notes": "Certified copy needed for a visa application."},
+    o2 = add_order(individual_id, None, "hotel",
+                   {"check_in": day(4), "check_out": day(6), "room_type": "Deluxe single",
+                    "guests": "1", "city": "Chiang Mai"},
                    status="in_progress", assigned_staff_id=staff1_id, total_amount=1600,
                    payment_status="paid", due_at=day(4), days_ago=6)
     o3 = add_order(biz_user_id, globex_id, "hotel",
@@ -4100,9 +4100,9 @@ def seed_demo_data(conn, quiet=False):
     ).lastrowid
     conn.execute("UPDATE orders SET invoice_id = ? WHERE id = ?", (invoice_id, o7))
 
-    add_message(o2, individual_id, "Could you confirm the certified copy will be stamped? The embassy asked for it.", days_ago=4)
-    add_message(o2, staff1_id, "Yes — stamped and signed, ready with the delivery on Friday.", days_ago=4)
-    add_message(o2, staff1_id, "Customer's visa appointment is the 20th, do not slip the deadline.", internal=1, days_ago=4)
+    add_message(o2, individual_id, "Could you confirm the room is a single, not a shared twin?", days_ago=4)
+    add_message(o2, staff1_id, "Single confirmed, and both nights are held on the one booking.", days_ago=4)
+    add_message(o2, staff1_id, "Customer arrives on the 4th — do not release the room if the hotel chases us.", internal=1, days_ago=4)
     add_message(o3, biz_user_id, "Please make sure both rooms are on the same floor if possible.", days_ago=2)
     add_message(o8, biz_admin_id, "Can we add a second van on the arrival day?", days_ago=1)
 
@@ -4118,7 +4118,7 @@ def seed_demo_data(conn, quiet=False):
     if not quiet:
         print("Seeded demo data. Accounts (password shown):")
         print("  admin@portal.local / admin123          (admin)")
-        print("  ploy@portal.local / staff123           (staff, translation)")
+        print("  ploy@portal.local / staff123           (staff, bookings)")
         print("  beam@portal.local / staff123           (staff, travel/venue)")
         print("  somchai@example.com / password123      (individual customer)")
         print("  alex@globex.example / password123      (business admin, Globex)")
@@ -5219,7 +5219,6 @@ ORDER_SORTS = {
 }
 
 DUE_DATE_FIELDS = {
-    "translation": "deadline",
     "hotel": "check_in",
     "venue": "event_date",
     "transport": "datetime",
@@ -5861,15 +5860,6 @@ def list_drafts():
 # --------------------------------------------------------------------------
 
 PURPOSES = {
-    "translation": {
-        "label": "Translation & interpreting",
-        "blurb": "Documents to translate, or an interpreter for a meeting.",
-        "icon": "✒️",
-        "service_types": ["translation", "scheduling"],
-        "categories": [],
-        "nav": [["/orders.html", "My orders"]],
-        "landing": "/orders.html",
-    },
     "camp": {
         "label": "Training camp or visit",
         "blurb": "Pool time, accommodation, meals and transport for a squad or a group.",
@@ -25991,7 +25981,7 @@ TRANSLATIONS = {
         "e.g. PO or cost centre": "เช่น เลขใบสั่งซื้อหรือศูนย์ต้นทุน",
         "e.g. Session 3 starts an hour later": "เช่น ช่วงที่ 3 เริ่มช้าลงหนึ่งชั่วโมง",
         "(e.g. regulation article)": "(เช่น ข้อในระเบียบการ)",
-        "en-th translation, venue coordination": "แปลอังกฤษ-ไทย ประสานงานสถานที่",
+        "group bookings, venue coordination": "การจองหมู่คณะ ประสานงานสถานที่",
         "Royal Thai embassy website, 12 Mar": "เว็บไซต์สถานเอกอัครราชทูตไทย 12 มี.ค.",
         "Royal Thai Embassy, …": "สถานเอกอัครราชทูตไทย …",
         "Thailand Singapore Malaysia Indonesia": "ไทย สิงคโปร์ มาเลเซีย อินโดนีเซีย",
@@ -27043,7 +27033,6 @@ function navLinksFor(user) {
   // A customer sees the part of the portal they came for. Money and history
   // are common to every mode: nobody should have to switch to find an invoice.
   const modes = {
-    translation: [["/orders.html", "My orders"]],
     camp: [["/orders.html", "My orders"], ["/catalogue.html", "Price list"]],
     competition: [["/competitions.html", "Competitions"], ["/results.html", "Results"]],
   };
@@ -27661,7 +27650,7 @@ LOGIN_TEMPLATE = r'''<!doctype html>
       // they have already said and we remembered it.
       if (user.role === "staff" || user.role === "admin") return "/staff.html";
       const remembered = user.purpose || getMode();
-      const landings = { translation: "/orders.html", camp: "/orders.html", competition: "/competitions.html" };
+      const landings = { camp: "/orders.html", competition: "/competitions.html" };
       if (remembered && landings[remembered]) { setMode(remembered); return landings[remembered]; }
       return "/start.html";
     }
@@ -27942,23 +27931,16 @@ ORDERS_TEMPLATE = r'''<!doctype html>
       renderBasket();
 
       serviceTypes = await api("/api/meta/service-types");
-      // Only offer what this customer came for: a translation customer has no
-      // use for room types, and a squad has no use for a per-word rate.
-      const modeServices = { translation: ["translation", "scheduling"],
-                             camp: ["hotel", "venue", "transport", "scheduling"],
+      // Only offer what this customer came for: a squad booking a camp has no
+      // use for the competition entry screens, and the other way round.
+      const modeServices = { camp: ["hotel", "venue", "transport", "scheduling"],
                              competition: [] };
       const allowed = modeServices[getMode()];
       $("service-type").innerHTML = Object.entries(serviceTypes)
         .filter(([key]) => key !== "package")
         .filter(([key]) => !allowed || allowed.includes(key))
         .map(([key, spec]) => `<option value="${key}">${esc(spec.label)}</option>`).join("");
-      if (getMode() === "translation") {
-        // The price list is accommodation, transport and pool hire — none of it
-        // applies to a document, so that tab stays out of the way.
-        document.querySelector("#order-mode button[data-mode='package']").style.display = "none";
-        document.querySelector("#order-mode button[data-mode='other']").click();
-        $("page-title").textContent = "Translation & interpreting";
-      } else if (getMode() === "camp") {
+      if (getMode() === "camp") {
         $("page-title").textContent = "Training camp & visits";
       }
       renderDynamicFields($("service-type").value);
@@ -29471,7 +29453,7 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
       </div>
       <div id="skills-wrap" style="display:none;">
         <label for="u-skills">Skills <span class="muted">(comma separated, staff only)</span></label>
-        <input id="u-skills" type="text" placeholder="en-th translation, venue coordination" />
+        <input id="u-skills" type="text" placeholder="group bookings, venue coordination" />
       </div>
       <p class="muted" style="font-size:12.5px;margin:6px 0 0;">Leave the password blank and they
         get a link to set their own, good once. Nothing here ever holds somebody's password, so
@@ -37344,20 +37326,21 @@ def run_selftest():
 
         # --- raising an order -----------------------------------------------
         status, data = call("POST", "/api/orders", customer_token,
-                            {"service_type": "translation", "attributes": {"source_language": "Thai"}})
+                            {"service_type": "hotel", "attributes": {"room_type": "Twin"}})
         check("missing required fields are caught", status == 400, data)
         status, data = call("POST", "/api/orders", customer_token,
                             {"service_type": "space_flight", "attributes": {}})
         check("unknown service types are caught", status == 400, data)
 
         status, order = call("POST", "/api/orders", customer_token, {
-            "service_type": "translation",
-            "attributes": {"source_language": "English", "target_language": "Thai", "word_count": "1200",
-                           "deadline": (date.today() + timedelta(days=5)).isoformat(),
-                           "notes": "Contract addendum", "ignored_field": "dropped"}})
+            "service_type": "hotel",
+            "attributes": {"check_in": (date.today() + timedelta(days=5)).isoformat(),
+                           "check_out": (date.today() + timedelta(days=8)).isoformat(),
+                           "room_type": "Deluxe twin", "guests": "2", "city": "Bangkok",
+                           "notes": "High floor if there is one", "ignored_field": "dropped"}})
         check("customer can raise an order", status == 201 and order["status"] == "requested", order)
         check("unknown attributes are dropped", "ignored_field" not in order.get("attributes", {}), order.get("attributes"))
-        check("due date is derived from the deadline", bool(order.get("due_at")), order.get("due_at"))
+        check("due date is derived from the check-in date", bool(order.get("due_at")), order.get("due_at"))
         order_id = order["id"]
 
         status, data = call("GET", f"/api/orders/{order_id}", new_token)
@@ -37743,9 +37726,9 @@ def run_selftest():
             "items": [{"code": "ACC-01A", "quantities": {"rooms": 1, "nights": 1}}]})
         check("the new price applies to the next order", data["total_amount"] == 70, data["total_amount"])
         status, data = call("POST", "/api/catalogue", admin_token, {
-            "code": "TRN-99", "category": "other", "description": "Document translation, per page",
+            "code": "LDY-01", "category": "other", "description": "Team laundry, per bag",
             "unit_price": 12, "pricing_unit": "per_unit"})
-        check("an administrator can add a service", status == 201 and data["code"] == "TRN-99", data)
+        check("an administrator can add a service", status == 201 and data["code"] == "LDY-01", data)
 
         # --- accounts: staff logins come from an administrator only --------------
         status, data = call("POST", "/api/team", admin_token,
@@ -38229,16 +38212,21 @@ def run_selftest():
         check("customers can't send booking requests", status == 403, status)
 
         # --- the day sheet -----------------------------------------------------------
-        status, ops = call("GET", "/api/operations?from=2026-10-01&days=7", staff_token)
+        # The window follows the seed rather than the calendar: the demo books
+        # its rooms and vans a set number of days out, so a fixed date here
+        # would quietly stop covering them the week after it was written.
+        ops_from = (date.today() + timedelta(days=19)).isoformat()
+        status, ops = call("GET", f"/api/operations?from={ops_from}&days=7", staff_token)
         titles = [e["title"] for e in ops["events"]]
         check("the day sheet gathers what's happening", status == 200 and len(ops["events"]) > 0, len(ops.get("events", [])))
         check("check-ins are on it", any("Check in" in t for t in titles), titles[:6])
         check("airport runs are on it", any(t.startswith("Arrives") for t in titles), titles[:6])
         check("it's grouped by day, in order",
               [d["date"] for d in ops["dates"]] == sorted(d["date"] for d in ops["dates"]), ops["dates"][:2])
-        status, narrow = call("GET", "/api/operations?from=2026-10-02&days=1", staff_token)
+        ops_day = (date.today() + timedelta(days=20)).isoformat()
+        status, narrow = call("GET", f"/api/operations?from={ops_day}&days=1", staff_token)
         check("a single day can be asked for",
-              all(e["date"] == "2026-10-02" for e in narrow["events"]), narrow["events"][:3])
+              all(e["date"] == ops_day for e in narrow["events"]), narrow["events"][:3])
         status, _ = call("GET", "/api/operations", customer_token)
         check("customers don't get the day sheet", status == 403, status)
         status, _ = call("GET", "/api/operations?from=not-a-date", staff_token)
@@ -38380,14 +38368,16 @@ def run_selftest():
         # --- what the customer came for -------------------------------------------------
         status, purposes = call("GET", "/api/meta/purposes", customer_token)
         check("a customer is asked what they came for",
-              status == 200 and {p["key"] for p in purposes["items"]} == {"translation", "camp", "competition"}
+              status == 200 and {p["key"] for p in purposes["items"]} == {"camp", "competition"}
               and purposes["chosen"] is None, purposes.get("items"))
-        status, chosen = call("POST", "/api/auth/purpose", customer_token, {"purpose": "translation"})
-        check("and the choice is remembered", chosen["purpose"] == "translation"
+        status, chosen = call("POST", "/api/auth/purpose", customer_token, {"purpose": "camp"})
+        check("and the choice is remembered", chosen["purpose"] == "camp"
               and chosen["landing"] == "/orders.html", chosen)
         status, profile = call("GET", "/api/auth/me", customer_token)
         check("so they land there next time without being asked again",
-              profile["purpose"] == "translation", profile.get("purpose"))
+              profile["purpose"] == "camp", profile.get("purpose"))
+        status, data = call("POST", "/api/auth/purpose", customer_token, {"purpose": "translation"})
+        check("and the retired translation mode is gone with the rest of it", status == 400, data)
         status, data = call("POST", "/api/auth/purpose", customer_token, {"purpose": "nonsense"})
         check("an unknown mode is refused", status == 400, data)
         status, orders_now = call("GET", "/api/orders", customer_token)
@@ -43529,6 +43519,9 @@ def run_selftest():
 
         # An older database with the original orders table: its CHECK has no
         # 'package', so the table has to be rebuilt around the existing rows.
+        # Its translation order is the point of the test as much as the rebuild
+        # is: the service was retired, so nothing can raise another one, but a
+        # portal that took that work keeps every row of it.
         legacy_orders = workdir / "legacy-orders.db"
         conn = connect_db(legacy_orders)
         conn.executescript("""

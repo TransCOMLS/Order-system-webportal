@@ -4,7 +4,7 @@ A customer + staff web portal for TransCOM Language Service, and the system
 that runs their championships. Individual and organisation customers build
 orders from the published service price list
 (accommodation, meals, transport, training facilities) or raise a
-translation/venue/scheduling request, staff work them through a shared queue,
+hotel/venue/transport/scheduling request, staff work them through a shared queue,
 and money follows either a pay-now or bill-monthly path.
 
 **Stack:** Python + Flask + SQLite, vanilla HTML/CSS/JS frontend, no build step.
@@ -74,7 +74,7 @@ portal puts in front of inviting anybody.
 | Email | Password | Role |
 |---|---|---|
 | admin@portal.local | admin123 | admin |
-| ploy@portal.local | staff123 | staff (translation) |
+| ploy@portal.local | staff123 | staff (bookings) |
 | beam@portal.local | staff123 | staff (travel/venue) |
 | somchai@example.com | password123 | individual customer |
 | alex@globex.example | password123 | business admin (Globex, invoice-billed) |
@@ -1450,12 +1450,11 @@ and that is what the importer asks for — it says so if a `.hy3` is uploaded.
 
 ## What a customer sees
 
-The portal does three unrelated jobs, and showing everyone all three makes all
-three harder. So after signing in a customer picks what they came for:
+The portal does two unrelated jobs, and showing everyone both makes both
+harder. So after signing in a customer picks what they came for:
 
 | Mode | What it shows |
 |---|---|
-| Translation & interpreting | Documents and interpreters. No room types, no start lists. |
 | Training camp or visit | The price list — pool time, accommodation, meals, transport. |
 | Competition entry | A registration code, then entries, rooming, accreditation and results. |
 
@@ -1490,7 +1489,7 @@ books.
   `POST /api/team`, which administrators can call; an organisation
   administrator can add seats inside their own organisation and nothing else.
 - **Polymorphic requests too.** Anything not on the price list is still a
-  typed request (translation, hotel, venue, transport, scheduling) with its own
+  typed request (hotel, venue, transport, scheduling) with its own
   fields, defined in `SERVICE_TYPES` — no migration to add one.
 - **A lifecycle both sides drive.** Staff move an order through the full
   state machine; customers accept or decline their quote and can pull a
@@ -1697,11 +1696,29 @@ The original multi-file version of the same app (`app.py`, `routes/`,
 **not** been updated with the features above — `order_portal.py` is the
 current one.
 
+## The translation service, and why the word is still in the schema
+
+The portal began as an order system for translation work, and for a while it
+took both: documents to translate alongside rooms, vans and pool time. The
+translation side has been retired. Nothing offers it — it is gone from
+`SERVICE_TYPES`, from the customer modes, from the order form and from the
+navigation — and `POST /api/orders` answers `Unknown service_type` to anyone
+who asks for it by hand.
+
+One place still names it. The `orders` table's CHECK constraint keeps
+`'translation'` in its list, and that is deliberate: `rebuild_table()` recreates
+that table around the rows a database already holds, and a portal that took
+translation work for two years must not lose two years of orders, payments,
+invoices and message threads to a constraint. Those rows still list, still open,
+still carry their attributes, and still count in the revenue report under a
+`translation` heading. They simply cannot be joined by new ones.
+
+If you are starting from `--empty` this never arises, and the constraint is
+three words of history in a file that has plenty of it.
+
 ## Not yet built
 
 
-- Translation and interpreting rates: they aren't on the published price list,
-  so staff add them as a custom priced line on the order.
 - A bank feed: the fetched rate is a mid-market reference rate, which is never
   exactly what a bank gives. Point `PORTAL_FX_URL` at your bank if it publishes
   one, set `PORTAL_FX_SPREAD`, or have staff record the credited THB amount.

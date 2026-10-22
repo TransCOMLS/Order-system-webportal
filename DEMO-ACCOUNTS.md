@@ -68,7 +68,7 @@ These are **demo passwords in a demo database** — they are literals in
 | Sign in as | Password | Role | What they see |
 |---|---|---|---|
 | `admin@portal.local` | `admin123` | **admin** | Everything staff see, plus Accounts and the front page at `/site.html` |
-| `ploy@portal.local` | `staff123` | **staff** | The queue, competitions, invoices, finance, vendors, the price list. Skills: en-th and th-en translation |
+| `ploy@portal.local` | `staff123` | **staff** | The queue, competitions, invoices, finance, vendors, the price list. Skills: group bookings, accommodation |
 | `beam@portal.local` | `staff123` | **staff** | The same. Skills: has vehicle, venue coordination |
 
 Those are all the staff categories there are: **admin** and **staff**.

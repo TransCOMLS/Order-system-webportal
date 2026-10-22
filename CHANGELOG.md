@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,239**. The dependency list
+The file started at **1,230 lines** and is now **44,232**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,36 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The translation work comes out — 1,249 checks
+The portal was an order system for a translation company before it was anything
+else, and it had been carrying both jobs: documents to translate on one side,
+rooms and vans and pool time on the other. The translation side is now gone.
+
+What went: the `translation` service type and its source language, target
+language, word count and deadline; the *Translation & interpreting* mode a
+customer could pick on the way in; the due-date rule that read a deadline; the
+branch in the order form that hid the price list because a document has no
+room type; the demo's two translation orders, their messages and the staff
+member whose skills were language pairs. The customer modes are now the two
+that are left — a training camp or visit, and a competition entry — and the
+order form offers hotel, venue, transport and scheduling.
+
+One thing deliberately stayed. The `orders` table's CHECK constraint still
+lists `'translation'`, because `rebuild_table()` recreates that table around
+whatever rows a database already holds, and dropping the word would mean a
+portal that took translation work could not open its own history. So old
+translation orders still list, still open with their attributes intact, still
+show their payments and message threads, and still count in the revenue report
+under their own heading — they simply cannot be joined by new ones. That was
+checked against a database seeded by the previous build rather than argued
+from the code: two translation orders, read back through the new one.
+
+Found on the way and fixed: the day-sheet test asked for a fixed calendar week
+in October 2026, while the demo books its rooms and vans a set number of days
+from today. The week had passed, so three checks had been failing before any of
+this started. The window now follows the seed, as it should have from the
+first.
 
 ### A system with nothing in it — 1,248 checks
 The demo is a good way to see what the system does and a poor way to find out
