@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,232**. The dependency list
+The file started at **1,230 lines** and is now **44,389**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,44 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### A stylesheet somebody else drew — 1,249 checks
+The whole visual layer of this system is one stylesheet: 303 lines shared by
+29 pages through a single placeholder. That makes it the one part of a 44,000
+line file that can be handed to somebody else without handing over anything
+else, so it was: a design kit went out with the stylesheet, twelve real pages
+captured with real data, screenshots of each, and a brief. The brief mattered
+more than the ask. Three of its constraints are invisible from the CSS and
+each would have broken something quietly:
+
+The Thai table is keyed on the English strings, so rewriting a button from
+`Save` to `Save changes` does not reword it — it silently stops being
+translated, with no error anywhere. The application binds to class names and
+ids directly, so a tidier name is a broken screen. And the system is installed
+on a laptop at a venue and routinely runs with no internet at all, so a
+linked web font is a font that is simply absent on the day; there were zero
+external requests and there still are.
+
+What came back kept all 43 custom properties by name, dropped none of the 220
+selectors, added 24, and added no external request and no new `!important`.
+It brought a type scale, tables that read at a glance, focus rings a keyboard
+user can follow, and a public face with some occasion to it.
+
+Two things were changed on the way in. The new stylesheet animates a live
+indicator, so a `prefers-reduced-motion` block was added: a viewer who asked
+their system for less motion should not get a pulsing dot for a whole session.
+
+The second was a bug that had been shipping for weeks. `STYLE_CSS` was a plain
+triple-quoted string, and the podium rule reads `content: "\1F947"` — the gold
+medal. In a non-raw Python string `\1` is an octal escape, so what reached the
+browser was `chr(1)` followed by the literal text `F947`. Every public podium
+has been showing a control character and four stray characters where the
+medals should be. The string is now raw and the medals render.
+
+Checked the way the last change was: 1,249 checks, thirty-six screens walked
+across three roles in English and Thai with no console errors and no failed
+requests, and the Thai line-height rule confirmed firing at 26.25px on a
+`lang="th"` root rather than assumed.
 
 ### The translation work comes out — 1,249 checks
 The portal was an order system for a translation company before it was anything
