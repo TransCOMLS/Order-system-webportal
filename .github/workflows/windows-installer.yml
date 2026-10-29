@@ -43,7 +43,7 @@ jobs:
           "value=$v" >> $env:GITHUB_OUTPUT
           "Building $v"
 
-      # The suite is the same 1,271 checks that run everywhere else. An
+      # The suite is the same 1,275 checks that run everywhere else. An
       # installer built from a red commit is worse than no installer.
       - name: Run the self-test
         run: python order_portal.py --selftest

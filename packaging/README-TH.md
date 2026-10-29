@@ -207,6 +207,29 @@ PORTAL_BASE_URL=http://ชื่อเครื่อง:5000
 กด **Back up the data now** ใน Start Menu แล้วค่อยรันตัวติดตั้ง ไม่ใช่เพราะคาดว่าจะมีปัญหา
 แต่เพราะการสำรองข้อมูลมีค่าก็ต่อเมื่อทำก่อนเกิดเรื่อง
 
+### ถ้าขึ้น "DeleteFile failed; code 5"
+
+ถ้าเจอกล่องแบบนี้ระหว่างติดตั้งทับ
+
+```
+C:\Program Files\CALMS\calms.exe
+An error occurred while trying to replace the existing file:
+DeleteFile failed; code 5.  Access is denied.
+```
+
+แปลว่าโปรแกรมเก่ายังรันอยู่ Windows จึงไม่ยอมให้เขียนทับ ตัวติดตั้งตั้งแต่รุ่นนี้ไปจัดการให้เอง
+แล้ว แต่ถ้าเจอกับตัวติดตั้งรุ่นเก่า ให้เปิด Command Prompt แบบ **Run as administrator**
+แล้วรัน
+
+```
+schtasks /End /TN "CALMS Portal"
+taskkill /F /T /IM calms.exe
+```
+
+แล้วกลับไปกด **Try again** ที่กล่องเดิม
+
+**อย่ากด Skip this file** เพราะจะได้โปรแกรมรุ่นเก่าอยู่กับไฟล์รุ่นใหม่ ซึ่งแย่กว่าไม่ได้อัปเดตเลย
+
 ### อย่าอัปเดตระหว่างวันแข่ง
 
 ระบบจะหยุดไปราวครึ่งนาทีตอนเปลี่ยนไฟล์ ถ้ากำลังมีคนกรอกผลอยู่ ให้รอหลังจบวัน

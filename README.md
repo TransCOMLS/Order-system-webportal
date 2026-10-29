@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,271 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,275 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1756,6 +1756,18 @@ avoids bundling a service wrapper and keeps the download to one file. It opens
 the port only when asked to be reachable, and the uninstaller takes the task
 and the firewall rule away again.
 
+**Stopping it is not ending the task.** A PyInstaller onefile build unpacks
+itself and then re-runs the *same* path as a second process, so `calms.exe` is
+open twice over. `schtasks /End` takes the first and leaves the second holding
+the file, which Windows then refuses to replace — *DeleteFile failed; code 5*,
+on an upgrade, after the wizard has finished asking its questions. Every place
+that means to stop the program now kills the tree by name as well: the
+installer, the uninstaller, and *Stop the service*. The installer proves it
+worked by deleting the file rather than assuming, and if something still holds
+it — a console somebody started it in, an antivirus mid-scan — it falls back on
+the one move Windows does allow, renaming a running image out of the way, so
+the new build has somewhere to land.
+
 **Installing over the top is the upgrade path.** The installer knows it is one
 because the data folder already holds a database, and then it stops the service
 before replacing files (Windows will not overwrite a running executable), asks
@@ -1803,7 +1815,7 @@ and both the manual and `--access internet` say so.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,271 checks: signup for both account types (and that signup
+database and runs 1,275 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

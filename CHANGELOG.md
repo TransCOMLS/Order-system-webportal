@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,820**. The dependency list
+The file started at **1,230 lines** and is now **44,840**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,47 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Ending the task was not stopping the program — 1,275 checks
+An upgrade stopped dead on a dialog nobody wants to see halfway through an
+install:
+
+```
+C:\Program Files\CALMS\calms.exe
+An error occurred while trying to replace the existing file:
+DeleteFile failed; code 5.  Access is denied.
+```
+
+The installer did stop the scheduled task first, which was supposed to be the
+whole answer and had been written down as such. It was not. A PyInstaller
+onefile build unpacks itself to a temporary folder and then re-runs the *same*
+path as a second process, so `calms.exe` is open twice over; `schtasks /End`
+takes the first and leaves the second holding the file. Windows will not
+replace a running image, so the copy step failed — and it failed *after* the
+wizard had asked everything, which is the worst place to fail.
+
+Three places meant to stop the program and all three had the same gap: the
+installer, the uninstaller, and *Stop the service* in the Start menu. That
+last one is the sharpest, because it is what the manual tells somebody to use
+before an upgrade, and it was leaving the program running. All three now kill
+the tree by name as well as ending the task.
+
+The installer no longer takes its own word for it either: it deletes the file
+to prove it is free, retrying for six seconds, and if something still holds it
+— a console somebody started it in, an antivirus mid-scan — it falls back on
+the one move Windows does allow, renaming a running image out of the way so
+the new build has somewhere to land. The leftover is swept up on the next
+install and at uninstall. Only if even that fails does `PrepareToInstall`
+return, which gets a sentence somebody can act on instead of a Win32 error
+code, and stops before a single file has been touched.
+
+Four checks, each put to the test by removing the fix it describes: the
+installer, the uninstaller and the service script each kill the program rather
+than just the task, and a build that had to be renamed is cleaned up.
+
+1,275 checks.
+
+---
 
 ### Choosing again who can reach it — 1,271 checks
 "If I install the update over the top, can I pick a different answer to *who

@@ -44036,6 +44036,26 @@ def run_selftest():
                   "WriteAccessScript;" in code
                   and 'Type: files; Name: "{app}\\access.cmd"' in iss)
 
+            # A onefile build runs a second copy of itself from the same path,
+            # so ending the scheduled task leaves calms.exe open and an
+            # upgrade stops on "DeleteFile failed; code 5". Every place that
+            # means to stop the program has to kill the tree, not the task.
+            for where, text, why in (
+                    ("the installer",
+                     code.split("function FreeTheExecutable", 1)[1]
+                         .split("function PrepareToInstall", 1)[0],
+                     "an upgrade cannot replace a running build"),
+                    ("the uninstaller", iss.split("[UninstallRun]", 1)[1].split("[", 1)[0],
+                     "an uninstall cannot delete a running build"),
+                    ("stopping the service", code.split("WriteServiceScript", 1)[1]
+                                                 .split("end;", 1)[0],
+                     "the shortcut would not actually stop it")):
+                check(f"{where} kills the program, not just the task",
+                      "taskkill" in text, why)
+            check("and a build that had to be renamed is cleaned up",
+                  "RenameFile(Exe, Old)" in code
+                  and 'Type: files; Name: "{app}\\{#AppExe}.old"' in iss)
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)

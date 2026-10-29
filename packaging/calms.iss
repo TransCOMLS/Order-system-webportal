@@ -65,6 +65,7 @@ Type: files; Name: "{app}\Open {#AppName}.url"
 Type: files; Name: "{app}\backup.cmd"
 Type: files; Name: "{app}\service.cmd"
 Type: files; Name: "{app}\access.cmd"
+Type: files; Name: "{app}\{#AppExe}.old"
 
 [Icons]
 Name: "{group}\Open {#AppName}"; Filename: "{app}\Open {#AppName}.url"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
@@ -79,6 +80,9 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 [UninstallRun]
 ; Leave the machine as it was found: no task, no firewall hole.
 Filename: "schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""; Flags: runhidden; RunOnceId: "StopTask"
+; Ending the task leaves the second process a onefile build runs, and that
+; one holds calms.exe open, so the uninstaller could not remove it either.
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM ""{#AppExe}"""; Flags: runhidden; RunOnceId: "KillProcess"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; Flags: runhidden; RunOnceId: "DropTask"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"""; Flags: runhidden; RunOnceId: "DropRule"
 
@@ -248,18 +252,50 @@ begin
   Result := (PageID = HostPage.ID) and (Reach <> 2);
 end;
 
-{ Windows will not let an installer overwrite calms.exe while the service is
-  running it, so stop the task before any file is copied. CurStepChanged
-  starts it again once the new build is in place. On a first install there is
-  no task and schtasks simply says so. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Windows will not let an installer overwrite calms.exe while anything is
+  running it, so the old one has to be out of the way before a file is copied.
+
+  Ending the scheduled task is not enough. A PyInstaller onefile build
+  unpacks itself and then re-runs the *same* path as a second process, so
+  calms.exe is open twice over; ending the task takes the first and leaves
+  the second holding the file. That is the "DeleteFile failed; code 5" an
+  upgrade used to stop on. Kill the tree by name, then prove it worked by
+  deleting the file rather than assuming.
+
+  If something still has it — a console somebody started it in, an antivirus
+  mid-scan — fall back on the one move Windows does allow: a running image
+  can be renamed even when it cannot be deleted. The new build then has
+  somewhere to land, and the leftover is swept up afterwards. }
+function FreeTheExecutable: Boolean;
 var
-  Code: Integer;
+  Exe, Old: String;
+  Code, Tries: Integer;
+begin
+  Result := True;
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  if not FileExists(Exe) then Exit;
+  Exec('schtasks.exe', '/End /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "{#AppExe}"', '',
+       SW_HIDE, ewWaitUntilTerminated, Code);
+  for Tries := 1 to 12 do
+  begin
+    if DeleteFile(Exe) then Exit;
+    Sleep(500);
+  end;
+  Old := Exe + '.old';
+  DeleteFile(Old);
+  Result := RenameFile(Exe, Old);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   WasUpgrade := IsUpgrade;
-  Exec('schtasks.exe', '/End /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(2000);
+  if not FreeTheExecutable then
+    Result := '{#AppName} is still running, and Windows will not replace a' + #13#10 +
+              'program while it runs.' + #13#10 + #13#10 +
+              'Open the Start menu, run "Stop the service", then start this' + #13#10 +
+              'installer again. If that does not help, restart the computer.';
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -357,7 +393,7 @@ procedure WriteServiceScript;
 var
   Lines: TArrayOfString;
 begin
-  SetArrayLength(Lines, 12);
+  SetArrayLength(Lines, 13);
   Lines[0] := '@echo off';
   Lines[1] := 'rem Starting and stopping a task that runs as SYSTEM needs an';
   Lines[2] := 'rem administrator, which a Start menu shortcut does not come with.';
@@ -369,7 +405,10 @@ begin
   Lines[8] := ')';
   Lines[9] := 'if /I "%1"=="start" schtasks /Run /TN "{#TaskName}"';
   Lines[10] := 'if /I "%1"=="stop" schtasks /End /TN "{#TaskName}"';
-  Lines[11] := 'timeout /t 3 >nul';
+  { Same reason as FreeTheExecutable: ending the task leaves the second copy
+    a onefile build runs, so "Stop the service" would not actually stop it. }
+  Lines[11] := 'if /I "%1"=="stop" taskkill /F /T /IM "{#AppExe}" >nul 2>&1';
+  Lines[12] := 'timeout /t 3 /nobreak >nul';
   SaveStringsToFile(ExpandConstant('{app}') + '\service.cmd', Lines, False);
 end;
 
@@ -443,6 +482,8 @@ begin
   WriteBackupScript;
   WriteServiceScript;
   WriteAccessScript;
+  { If the old build had to be renamed rather than deleted, it is free now. }
+  DeleteFile(Exe + '.old');
 
   { WriteSettingsFile leaves an existing calms.env alone so a mail password
     survives, which means the access answer cannot be applied by rewriting the
