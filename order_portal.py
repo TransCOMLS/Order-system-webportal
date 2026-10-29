@@ -1,6 +1,6 @@
 """
-TransCOM General Management System (T-GMS) — single-file edition
-===================================
+Competition, Accommodation, Logistic Management System (CALMS) — single-file edition
+====================================================================================
 Everything from the multi-file starter (schema, backend, frontend) folded
 into one script, for whenever one file is easier to read, share, or drop
 into a repo than a whole project tree.
@@ -1880,8 +1880,8 @@ BASE_URL = (os.environ.get("PORTAL_BASE_URL") or "").rstrip("/")
 # a hundred times a day. Both are environment settings so a rename is never
 # another pass through the source.
 SYSTEM = {
-    "name": os.environ.get("PORTAL_SYSTEM_NAME") or "TransCOM General Management System",
-    "short": os.environ.get("PORTAL_SYSTEM_SHORT") or "T-GMS",
+    "name": os.environ.get("PORTAL_SYSTEM_NAME") or "Competition, Accommodation, Logistic Management System",
+    "short": os.environ.get("PORTAL_SYSTEM_SHORT") or "CALMS",
 }
 
 
@@ -2874,7 +2874,7 @@ def _is_number(value):
 # instructions are in English is asking somebody to do a favour in a language
 # they are being asked to correct.
 I18N_REVIEW_NOTE = (
-    "ไฟล์นี้คือข้อความทั้งหมดที่ปรากฏในระบบ T-GMS",
+    f"ไฟล์นี้คือข้อความทั้งหมดที่ปรากฏในระบบ {SYSTEM['short']}",
     "",
     "คอลัมน์ A — ข้อความภาษาอังกฤษ",
     "คอลัมน์ B — คำแปลภาษาไทยที่ระบบใช้อยู่ในปัจจุบัน",
@@ -3531,7 +3531,7 @@ ROLE_LABELS = {
     "individual": "Individual customer",
     "business_user": "Organisation member",
     "business_admin": "Organisation administrator",
-    "staff": "TransCOM staff",
+    "staff": "Staff",
     "admin": "Administrator",
 }
 
@@ -6902,7 +6902,7 @@ def check_receipt(code):
         "valid": True, "receipt_no": row["receipt_no"], "order_id": row["order_ref"],
         "amount": row["amount"], "currency": row["currency"], "method": row["method"],
         "paid_at": row["paid_at"], "verified_at": row["verified_at"],
-        "issuer": "TransCOM Language Service",
+        "issuer": COMPANY["name"],
     })
 
 
@@ -24890,7 +24890,7 @@ def health():
 TRANSLATIONS = {
     "th": {
         # --- chrome, navigation, the words on every page ---
-        "TransCOM General Management System": "ระบบบริหารจัดการทั่วไปของทรานส์คอม",
+        "Competition, Accommodation, Logistic Management System": "ระบบบริหารจัดการการแข่งขัน ที่พักและขนส่ง",
         "Sign in": "เข้าสู่ระบบ",
         "Sign out": "ออกจากระบบ",
         "Log out": "ออกจากระบบ",
@@ -29727,7 +29727,7 @@ ACCOUNTS_TEMPLATE = r'''<!doctype html>
       $("title").textContent = user.role === "admin" ? "Accounts" : `${user.org ? user.org.name : "My"} team`;
       $("blurb").textContent = user.role === "admin"
         ? "Staff and administrator logins are created here and nowhere else — customers who sign up themselves can only ever get a customer account."
-        : "Add colleagues to your organisation. They see your organisation's orders; only you and TransCOM can see the billing side.";
+        : "Add colleagues to your organisation. They see your organisation's orders; only you and the people who run this portal can see the billing side.";
       $("u-role").innerHTML = data.assignable_roles
         .map((role) => `<option value="${role}">${esc(data.role_labels[role])}</option>`).join("");
       $("role-filter").innerHTML = `<option value="">All roles</option>` + Object.entries(data.role_labels)
@@ -37622,6 +37622,10 @@ def run_selftest():
         check("a receipt can be checked without an account",
               response.status_code == 200 and receipt["valid"] and receipt["amount"] == 400
               and receipt["receipt_no"] == verified["receipt_no"], receipt)
+        # It named the company in a string literal once, so every other
+        # document followed PORTAL_COMPANY_NAME and this one did not.
+        check("and it says who issued it, from the setting rather than a literal",
+              receipt["issuer"] == COMPANY["name"], receipt.get("issuer"))
         response = client.get("/api/receipts/not-a-real-code")
         check("a made-up receipt code doesn't check out",
               response.status_code == 404 and response.get_json()["valid"] is False, response.status_code)

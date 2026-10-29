@@ -1,4 +1,4 @@
-# TransCOM General Management System (T-GMS)
+# Competition, Accommodation, Logistic Management System (CALMS)
 
 A customer + staff web portal for TransCOM Language Service, and the system
 that runs their championships. Individual and organisation customers build
@@ -34,9 +34,11 @@ python3 order_portal.py --port 8080  # serve somewhere else
 `PORTAL_SYSTEM_NAME` is the long form that introduces it (the sign-in page, the
 head of a letter, an email subject) and `PORTAL_SYSTEM_SHORT` is what fits in a
 top bar and a browser tab a hundred times a day. They default to
-*TransCOM General Management System* and *T-GMS*. Renaming it again is two
-environment variables and a restart; the Thai rendering lives in the
-translation table beside everything else.
+*Competition, Accommodation, Logistic Management System* and *CALMS*; in Thai, *ระบบบริหารจัดการการแข่งขัน ที่พักและขนส่ง*. Renaming it again is two
+environment variables and a restart, and the Thai rendering lives in the
+translation table beside everything else. The company the portal was built
+for is a separate setting, `PORTAL_COMPANY_NAME`: the system's name travels,
+the company's does not.
 
 Environment overrides: `PORTAL_SECRET_KEY` (set this in production — the
 built-in dev key is printed as a warning on start), `PORTAL_DB`,

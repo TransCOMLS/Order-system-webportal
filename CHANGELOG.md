@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,395**. The dependency list
+The file started at **1,230 lines** and is now **44,399**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,37 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### CALMS — 1,250 checks
+The portal is now the **Competition, Accommodation, Logistic Management
+System**, short form **CALMS**, and in Thai
+**ระบบบริหารจัดการการแข่งขัน ที่พักและขนส่ง**. The old name described who built
+it; this one describes what it does, which is the more useful thing for a
+federation reading a sign-in page to know.
+
+The rename itself was the two environment defaults the README has promised
+since the last one, plus one line in the Thai table. What took the rest of the
+work was the places that had quietly written a name down instead of reading
+it:
+
+The staff role was labelled `TransCOM staff`, which made the label wrong for
+anybody else running this and left it untranslated, since the Thai table had
+no entry for it. It is now `Staff`, which the table has had all along.
+
+The public receipt-checking endpoint — the one an outsider holding a receipt
+calls to see whether it is real — named the company in a string literal. Set
+`PORTAL_COMPANY_NAME` and every document in the system followed it except that
+one, which is the single place where the name is being read by somebody with
+a reason to doubt it. It reads the setting now, and a check pins it there.
+
+The Thai review sheet greeted its reader with a hard-coded short name, on the
+one document that goes to an outsider; it reads the setting too.
+
+The company keeps its own name. The system's name travels and the company's
+does not, and they are separate settings for that reason.
+
+1,250 checks, twenty-one pages free of script errors, thirty-six screens
+walked in both languages, Thai coverage unchanged at 97%.
 
 ### The inline styles that were fighting the stylesheet — 1,249 checks
 A new stylesheet only governs what no inline style overrides, and there were
