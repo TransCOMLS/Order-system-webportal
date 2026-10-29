@@ -64,6 +64,7 @@ Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "IconIn
 Type: files; Name: "{app}\Open {#AppName}.url"
 Type: files; Name: "{app}\backup.cmd"
 Type: files; Name: "{app}\service.cmd"
+Type: files; Name: "{app}\access.cmd"
 
 [Icons]
 Name: "{group}\Open {#AppName}"; Filename: "{app}\Open {#AppName}.url"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
@@ -71,6 +72,7 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Open {#AppName}.url"; IconFil
 Name: "{group}\Data folder"; Filename: "{code:GetDataDir}"
 Name: "{group}\Start the service"; Filename: "{app}\service.cmd"; Parameters: "start"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
 Name: "{group}\Stop the service"; Filename: "{app}\service.cmd"; Parameters: "stop"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
+Name: "{group}\Who can reach this"; Filename: "{app}\access.cmd"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
 Name: "{group}\Back up the data now"; Filename: "{app}\backup.cmd"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
@@ -88,6 +90,11 @@ var
   AdminPage: TInputQueryWizardPage;
   HostPage: TInputQueryWizardPage;
   DoneAddress: String;
+  { IsUpgrade asks whether the database is there, which stops being a question
+    about upgrading the moment --setup creates it. Both of those are read after
+    that point, so they are answered once, while the answer is still true. }
+  WasUpgrade: Boolean;
+  SettingsLoaded: Boolean;
 
 function GetDataDir(Param: String): String;
 begin
@@ -105,6 +112,35 @@ end;
 function BindAddress: String;
 begin
   if Reach = 0 then Result := '127.0.0.1' else Result := '0.0.0.0';
+end;
+
+function AccessMode: String;
+begin
+  if Reach = 0 then Result := 'local'
+  else if Reach = 1 then Result := 'network'
+  else Result := 'internet';
+end;
+
+{ Read one KEY=VALUE back out of calms.env. A commented-out line is not a
+  setting, so an exact match on the start of the line is the whole test. }
+function ReadSetting(Key, Default: String): String;
+var
+  Lines: TArrayOfString;
+  Line: String;
+  I: Integer;
+begin
+  Result := Default;
+  if not LoadStringsFromFile(DataPage.Values[0] + '\calms.env', Lines) then
+    Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+  begin
+    Line := Trim(Lines[I]);
+    if Copy(Line, 1, Length(Key) + 1) = Key + '=' then
+    begin
+      Result := Trim(Copy(Line, Length(Key) + 2, Length(Line)));
+      Exit;
+    end;
+  end;
 end;
 
 function LocalUrl(Param: String): String;
@@ -137,7 +173,7 @@ begin
 
   ReachPage := CreateInputOptionPage(DataPage.ID,
     'Who can reach this system?',
-    'You can change this later from the data folder.',
+    'You can change this later, from the Start menu or by installing over this.',
     'This computer becomes the server. Choose who is allowed to talk to it.',
     True, False);
   ReachPage.Add('This computer only — for trying it out. Nobody else can connect.');
@@ -177,16 +213,35 @@ begin
   Result := FileExists(DataPage.Values[0] + '\portal.db');
 end;
 
+{ An upgrade already has the answers in calms.env. Read them back, so the
+  access page opens on the current setting rather than the default, and so the
+  firewall rule below is written for the port the system is really listening
+  on. Guessing 5000 there would open a port nothing answers on and leave the
+  real one shut. }
+procedure LoadCurrentSettings;
+begin
+  if SettingsLoaded then Exit;
+  SettingsLoaded := True;
+  PortPage.Values[0] := ReadSetting('PORTAL_PORT', '5000');
+  if ReadSetting('PORTAL_HOST', '127.0.0.1') = '127.0.0.1' then
+    ReachPage.SelectedValueIndex := 0
+  else if ReadSetting('PORTAL_BASE_URL', '') <> '' then
+    ReachPage.SelectedValueIndex := 2
+  else
+    ReachPage.SelectedValueIndex := 1;
+end;
+
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   if IsUpgrade then
   begin
-    { Nothing after the data folder is worth asking again. The access and port
-      answers live in calms.env, which an upgrade leaves alone, and the
-      administrator already exists — asking for a password and then ignoring
-      it is worse than not asking. }
-    Result := (PageID = ReachPage.ID) or (PageID = PortPage.ID)
-              or (PageID = HostPage.ID) or (PageID = AdminPage.ID);
+    { Who can reach it is the one answer people do change between events, so
+      it is still asked — opened on the current setting, and applied below.
+      The rest is not: the port and the hostname are in calms.env, which an
+      upgrade leaves alone, and the administrator already exists, so asking
+      for a password and then ignoring it is worse than not asking. }
+    Result := (PageID = PortPage.ID) or (PageID = HostPage.ID)
+              or (PageID = AdminPage.ID);
     Exit;
   end;
   { Only ask for a hostname if they asked to be reachable from outside. }
@@ -202,6 +257,7 @@ var
   Code: Integer;
 begin
   Result := '';
+  WasUpgrade := IsUpgrade;
   Exec('schtasks.exe', '/End /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(2000);
 end;
@@ -211,7 +267,9 @@ var
   Port: Integer;
 begin
   Result := True;
-  if CurPageID = PortPage.ID then
+  if (CurPageID = DataPage.ID) and IsUpgrade then
+    LoadCurrentSettings
+  else if CurPageID = PortPage.ID then
   begin
     Port := StrToIntDef(PortPage.Values[0], -1);
     if (Port < 1) or (Port > 65535) then
@@ -241,12 +299,15 @@ begin
   end;
 end;
 
-procedure WriteSettingsFile;
+{ True if it wrote the file. False means one was already there and was left
+  alone, so whatever was chosen in the wizard still has to be applied to it. }
+function WriteSettingsFile: Boolean;
 var
   Lines: TArrayOfString;
   Count: Integer;
 begin
   { An upgrade must not blow away a mail password somebody typed in here. }
+  Result := False;
   if FileExists(DataPage.Values[0] + '\calms.env') then
     Exit;
   SetArrayLength(Lines, 12);
@@ -272,6 +333,7 @@ begin
   Lines[Count] := '# PORTAL_SMTP_PASSWORD='; Count := Count + 1;
   SetArrayLength(Lines, Count);
   SaveStringsToFile(DataPage.Values[0] + '\calms.env', Lines, False);
+  Result := True;
 end;
 
 procedure WriteBackupScript;
@@ -311,10 +373,64 @@ begin
   SaveStringsToFile(ExpandConstant('{app}') + '\service.cmd', Lines, False);
 end;
 
+{ Switching between the three answers means a line in the settings file, a
+  firewall rule and a restart. Three chores done by hand at a venue is three
+  chances to do two of them, so it is one menu. The port is read back out of
+  the settings file rather than baked in here, because somebody may have
+  changed it since. }
+procedure WriteAccessScript;
+var
+  Lines: TArrayOfString;
+  Exe, Data: String;
+  Count: Integer;
+begin
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  Data := DataPage.Values[0];
+  SetArrayLength(Lines, 33);
+  Count := 0;
+  Lines[Count] := '@echo off'; Count := Count + 1;
+  Lines[Count] := 'title {#AppName} - who can reach this'; Count := Count + 1;
+  Lines[Count] := 'net session >nul 2>&1'; Count := Count + 1;
+  Lines[Count] := 'if %errorlevel% neq 0 ('; Count := Count + 1;
+  Lines[Count] := '  powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath ''%~f0''"'; Count := Count + 1;
+  Lines[Count] := '  exit /b'; Count := Count + 1;
+  Lines[Count] := ')'; Count := Count + 1;
+  { Cleared rather than assumed: an unrecognised answer must leave the system
+    alone, and it would not if MODE already held something. }
+  Lines[Count] := 'set "MODE="'; Count := Count + 1;
+  Lines[Count] := 'set "PORT=5000"'; Count := Count + 1;
+  Lines[Count] := 'for /f "tokens=2 delims==" %%a in (''findstr /b "PORTAL_PORT=" "' + Data + '\calms.env"'') do set "PORT=%%a"'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := '"' + Exe + '" --home "' + Data + '" --access | findstr /b "Reachable"'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'echo    Who should be able to reach {#AppName}?'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'echo      1  This computer only'; Count := Count + 1;
+  Lines[Count] := 'echo      2  Computers on this network'; Count := Count + 1;
+  Lines[Count] := 'echo      3  Also from outside, over the internet'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'set /p choice=   Choose 1, 2 or 3 (anything else leaves it alone): '; Count := Count + 1;
+  Lines[Count] := 'if "%choice%"=="1" set "MODE=local"'; Count := Count + 1;
+  Lines[Count] := 'if "%choice%"=="2" set "MODE=network"'; Count := Count + 1;
+  Lines[Count] := 'if "%choice%"=="3" set "MODE=internet"'; Count := Count + 1;
+  Lines[Count] := 'if not defined MODE exit /b'; Count := Count + 1;
+  Lines[Count] := '"' + Exe + '" --home "' + Data + '" --access %MODE%'; Count := Count + 1;
+  Lines[Count] := 'netsh advfirewall firewall delete rule name="{#AppName}" >nul 2>&1'; Count := Count + 1;
+  Lines[Count] := 'if not "%MODE%"=="local" netsh advfirewall firewall add rule name="{#AppName}" dir=in action=allow protocol=TCP localport=%PORT% profile=private,domain >nul'; Count := Count + 1;
+  Lines[Count] := 'schtasks /End /TN "{#TaskName}" >nul 2>&1'; Count := Count + 1;
+  Lines[Count] := 'timeout /t 2 /nobreak >nul'; Count := Count + 1;
+  Lines[Count] := 'schtasks /Run /TN "{#TaskName}" >nul'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'echo    Done. The firewall has been set and the service restarted.'; Count := Count + 1;
+  Lines[Count] := 'pause'; Count := Count + 1;
+  SaveStringsToFile(ExpandConstant('{app}') + '\access.cmd', Lines, False);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
   Exe, Data, Port, Command: String;
+  Fresh: Boolean;
 begin
   if CurStep <> ssPostInstall then Exit;
 
@@ -323,9 +439,20 @@ begin
   Port := PortPage.Values[0];
 
   ForceDirectories(Data);
-  WriteSettingsFile;
+  Fresh := WriteSettingsFile;
   WriteBackupScript;
   WriteServiceScript;
+  WriteAccessScript;
+
+  { WriteSettingsFile leaves an existing calms.env alone so a mail password
+    survives, which means the access answer cannot be applied by rewriting the
+    file. --access changes that one line and nothing else, and it is the same
+    command the Start menu shortcut runs. This covers an upgrade, and also a
+    first install into a folder a previous attempt had already left a settings
+    file in — where the answer would otherwise be quietly dropped. }
+  if not Fresh then
+    Exec(Exe, '--home "' + Data + '" --access ' + AccessMode, '',
+         SW_HIDE, ewWaitUntilTerminated, Code);
 
   { Prepare the database and create the administrator. --setup, never --empty:
     --empty wipes and then serves, so an upgrade would take the championship
@@ -347,11 +474,13 @@ begin
   Exec('schtasks.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec('schtasks.exe', '/Run /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 
-  if (Reach >= 1) and not IsUpgrade then
+  { netsh adds a second rule rather than replacing one, so clear it first —
+    on every install, because an upgrade may have just narrowed the answer and
+    a rule left open would make that change a lie. }
+  Exec('netsh.exe', 'advfirewall firewall delete rule name="{#AppName}"', '',
+       SW_HIDE, ewWaitUntilTerminated, Code);
+  if Reach >= 1 then
   begin
-    { netsh adds a second rule rather than replacing one, so clear it first. }
-    Exec('netsh.exe', 'advfirewall firewall delete rule name="{#AppName}"', '',
-         SW_HIDE, ewWaitUntilTerminated, Code);
     Command := 'advfirewall firewall add rule name="{#AppName}" dir=in action=allow' +
                ' protocol=TCP localport=' + Port + ' profile=private,domain';
     Exec('netsh.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
@@ -369,13 +498,15 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
   begin
-    if IsUpgrade then
+    if WasUpgrade then
     begin
       WizardForm.FinishedLabel.Caption :=
         '{#AppName} has been updated.' + #13#10 + #13#10 +
         'Your championship data, your settings and your administrator account' + #13#10 +
         'were left exactly as they were, and the service is running again.' + #13#10 + #13#10 +
-        'The address people use has not changed. Settings are in' + #13#10 +
+        'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +
+        'To change who can reach it without running this again, use' + #13#10 +
+        '"Who can reach this" in the Start menu. Settings are in' + #13#10 +
         '    ' + DataPage.Values[0] + '\calms.env';
       Exit;
     end;
@@ -384,6 +515,8 @@ begin
       'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +
       'On this computer you can also use ' + LocalUrl('') + #13#10 + #13#10 +
       'Sign in as ' + AdminPage.Values[0] + '. The data is in' + #13#10 +
-      '    ' + DataPage.Values[0];
+      '    ' + DataPage.Values[0] + #13#10 + #13#10 +
+      'To change who can reach it later, use "Who can reach this"' + #13#10 +
+      'in the Start menu.';
   end;
 end;

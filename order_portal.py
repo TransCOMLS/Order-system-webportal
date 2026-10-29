@@ -174,6 +174,72 @@ def load_settings_file(folder):
 
 SETTINGS_FILE, SETTINGS_TAKEN = load_settings_file(BASE_DIR)
 
+
+def write_setting(path, key, value):
+    """Set one KEY=VALUE in the settings file, leaving the rest of it alone.
+
+    Somebody's comments and their mail password are in this file, so it is
+    rewritten line by line rather than regenerated. A key that is there is
+    replaced in place, including one that had been commented out; a key that
+    is not is appended.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    wanted, done = f"{key}={value}", False
+    for index, line in enumerate(lines):
+        bare = line.strip().lstrip("#").strip()
+        if bare.split("=", 1)[0].strip() == key:
+            lines[index] = wanted
+            done = True
+            break
+    if not done:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(wanted)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# Who can reach this installation, and what each answer means on the wire.
+ACCESS_MODES = {
+    "local": ("127.0.0.1", "this computer only"),
+    "network": ("0.0.0.0", "every computer on this network"),
+    "internet": ("0.0.0.0", "this network, and the internet through a tunnel"),
+}
+
+
+def set_access(mode):
+    """Change who can reach this installation, and say what is left to do.
+
+    This writes the half that is ours. The firewall rule and restarting the
+    service are the operating system's, and the script that calls this does
+    them — said out loud either way, because a setting that has been written
+    but not applied is the kind of thing somebody discovers at a venue.
+    """
+    current = os.environ.get("PORTAL_HOST") or "127.0.0.1"
+    if not mode:
+        now = next((name for name, (host, _) in ACCESS_MODES.items() if host == current), "custom")
+        print(f"Reachable from: {ACCESS_MODES.get(now, (current, current))[1]}  ({current})")
+        print("Change it with --access local, --access network or --access internet.")
+        return 0
+    if mode not in ACCESS_MODES:
+        print(f"--access takes one of: {', '.join(ACCESS_MODES)}")
+        return 1
+    host, description = ACCESS_MODES[mode]
+    write_setting(SETTINGS_FILE, "PORTAL_HOST", host)
+    print(f"Reachable from: {description}  ({host})")
+    print(f"Written to {SETTINGS_FILE}")
+    if mode == "local":
+        print("Close the firewall port and restart the service for this to take effect.")
+    else:
+        print("Open the firewall port and restart the service for this to take effect.")
+    if mode == "internet":
+        print("A tunnel is not set up by this command. Install cloudflared and point")
+        print(f"it at http://localhost:{os.environ.get('PORTAL_PORT') or 5000}, then set")
+        print("PORTAL_BASE_URL in the settings file to the name it gives you.")
+    return 0
+
 DB_PATH = Path(os.environ.get("PORTAL_DB") or (BASE_DIR / "portal.db"))
 DEV_SECRET_KEY = "dev-secret-change-me-before-you-deploy-this"
 
@@ -43901,6 +43967,75 @@ def run_selftest():
         check("and nothing was left in the folder it would have used",
               not (Path(copy_path).parent / "portal.db").exists())
 
+        # --- changing who can reach it, after it is installed ---------------
+        # Three steps done by hand at a venue is three chances to do two of
+        # them. The settings half is ours and has to leave the rest of
+        # somebody's file — comments, a mail password — exactly as it was.
+        def access(*args):
+            return subprocess.run(
+                [sys.executable, str(copy_path), "--home", str(elsewhere)] + list(args),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                env={k: v for k, v in os.environ.items()
+                     if k not in ("PORTAL_DB", "PORTAL_HOME", "PORTAL_HOST")})
+
+        settings = elsewhere / "calms.env"
+        settings.write_text("# kept by hand\nPORTAL_HOST=127.0.0.1\n"
+                            "PORTAL_SMTP_PASSWORD=not-to-be-lost\n", encoding="utf-8")
+        said = access("--access")
+        check("--access says who can reach it now",
+              said.returncode == 0 and "this computer only" in said.stdout, said.stdout)
+        opened = access("--access", "network")
+        after = settings.read_text(encoding="utf-8")
+        check("and opening it to the network rewrites one line",
+              opened.returncode == 0 and "PORTAL_HOST=0.0.0.0" in after, after)
+        check("leaving the comment and the mail password where they were",
+              "# kept by hand" in after and "PORTAL_SMTP_PASSWORD=not-to-be-lost" in after, after)
+        check("and saying the firewall and the service still need doing",
+              "firewall" in opened.stdout and "restart" in opened.stdout, opened.stdout)
+        tunnel = access("--access", "internet")
+        check("the internet mode admits it does not build the tunnel",
+              "not set up by this command" in tunnel.stdout, tunnel.stdout)
+        shut = access("--access", "local")
+        check("and it closes again", shut.returncode == 0
+              and "PORTAL_HOST=127.0.0.1" in settings.read_text(encoding="utf-8"))
+        check("an access mode nobody has heard of is refused",
+              access("--access", "sideways").returncode == 1)
+
+        # --- the installer script ---------------------------------------
+        # None of this can be run on anything but Windows, which is exactly
+        # why it is checked here: the two bugs these catch were invisible
+        # until somebody installed, and one of them made a fresh install
+        # announce itself as an upgrade.
+        iss_path = Path(__file__).resolve().parent / "packaging" / "calms.iss"
+        if iss_path.exists():
+            iss = iss_path.read_text(encoding="utf-8")
+            code = iss.split("[Code]", 1)[1]
+            plain = re.sub(r"\{[^}]*\}", " ", code)       # drop Pascal comments
+            check("the installer has no line continuations",
+                  "\\\n" not in iss,
+                  "Inno has none: a trailing backslash truncates the line")
+            check("and its begin and end are balanced",
+                  len(re.findall(r"\bbegin\b", plain)) == len(re.findall(r"\bend\b", plain)))
+            after_install = plain.split("ssPostInstall", 1)[1]
+            # IsUpgrade asks whether the database exists, and --setup creates
+            # it. Reading it afterwards says "upgrade" on every first install.
+            check("nothing after the install asks whether this was an upgrade",
+                  "IsUpgrade" not in after_install,
+                  "use the answer captured before --setup ran")
+            check("the firewall rule is cleared on every install",
+                  "firewall delete rule" in after_install
+                  and "not IsUpgrade" not in after_install,
+                  "narrowing the access on an upgrade must close the port again")
+            check("an upgrade is still asked who can reach it",
+                  "ReachPage.ID" not in plain.split("if IsUpgrade then", 1)[1]
+                                              .split("Exit;", 1)[0],
+                  "it is the one answer people change between events")
+            check("and the answer is applied when the settings file is kept",
+                  "--access ' + AccessMode" in code and "if not Fresh then" in code)
+            check("the access shortcut is written and removed again",
+                  "WriteAccessScript;" in code
+                  and 'Type: files; Name: "{app}\\access.cmd"' in iss)
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -44036,6 +44171,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --empty         wipe it and leave one administrator, nothing else
   python3 order_portal.py --setup         prepare the database and exit, without serving
   python3 order_portal.py --home DIR      keep the database and settings in DIR
+  python3 order_portal.py --access local|network|internet   who can reach this
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
@@ -44570,6 +44706,8 @@ def parse_args(argv):
                "demo_meet": "--demo-meet" in argv, "empty": "--empty" in argv,
                "i18n_report": "--i18n-report" in argv,
                "setup": "--setup" in argv,
+               "access": "--access" in argv,
+               "access_mode": argv_value("--access", argv),
                "i18n_export": None, "i18n_import": None,
                # An installed copy is told where to listen by its settings
                # file; a command line still wins over both.
@@ -44626,6 +44764,8 @@ if __name__ == "__main__":
         sys.exit(i18n_export(opts["i18n_export"]))
     if opts["i18n_import"]:
         sys.exit(i18n_import(opts["i18n_import"]))
+    if opts["access"]:
+        sys.exit(set_access(opts["access_mode"]))
     if opts["setup"]:
         # An installer runs this and waits for it, so it has to come back.
         # --empty prepares and then serves, which is right at a desk and a

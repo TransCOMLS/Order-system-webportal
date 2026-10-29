@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,124 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,271 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1758,18 +1758,36 @@ and the firewall rule away again.
 
 **Installing over the top is the upgrade path.** The installer knows it is one
 because the data folder already holds a database, and then it stops the service
-before replacing files (Windows will not overwrite a running executable), skips
-every question but the folder, leaves `calms.env` alone so a hand-typed mail
-password survives, and never touches the database — `--setup` migrates in place
+before replacing files (Windows will not overwrite a running executable), asks
+only for the folder and for who may reach it, leaves `calms.env` alone so a
+hand-typed mail password survives, and never touches the database — `--setup` migrates in place
 and refuses to wipe. The task runs the executable with `--home`, so the
 settings file beside the database is the single source of truth for host and
 port rather than a command line that would silently outrank it.
+
+**Changing who can reach it, afterwards.** Three things have to agree: the
+`PORTAL_HOST` line in `calms.env`, the firewall rule, and a restart. Done by
+hand at a venue that is three chances to do two of them, so it is one command.
+`--access local|network|internet` writes the settings half, leaving every other
+line of the file — a mail password included — where it was, and says out loud
+what the operating system still has to do; the installer writes an `access.cmd`
+that runs it and then does the firewall and the restart, reached from the Start
+menu as *Who can reach this*. It reads the port back out of `calms.env` rather
+than assuming 5000, so a rule is never opened on a port nothing answers on.
+Installing over the top asks the same question, opened on the current answer,
+and applies it through the same command — because `calms.env` is deliberately
+left alone on an upgrade, rewriting the file is not available.
 
 Two things it cannot fix. An unsigned installer makes Windows show
 *Windows protected your PC* until somebody buys a code-signing certificate.
 And a LAN install speaks plain HTTP: passwords and passport numbers cross the
 venue's wifi unencrypted unless the Cloudflare Tunnel option is used, which is
-also the only way anybody outside the building can reach it.
+also the only way anybody outside the building can reach it. The installer does
+not set that tunnel up: choosing the third option binds the same address the
+network option does, and installing `cloudflared`, pointing it at
+`http://localhost:5000` and setting `PORTAL_BASE_URL` are still three manual
+steps. Until they are done the third option and the second behave identically,
+and both the manual and `--access internet` say so.
 
 ## Not yet built
 
@@ -1785,7 +1803,7 @@ also the only way anybody outside the building can reach it.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,124 checks: signup for both account types (and that signup
+database and runs 1,271 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

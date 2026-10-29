@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,680**. The dependency list
+The file started at **1,230 lines** and is now **44,820**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,61 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Choosing again who can reach it — 1,271 checks
+"If I install the update over the top, can I pick a different answer to *who
+can reach this*?" No — and finding out why turned up two worse things.
+
+The installer skipped that page entirely on an upgrade, on the reasoning that
+an upgrade should change nothing it was not asked to. Which is right about the
+port, the hostname and the administrator, and wrong about this one: who is
+allowed to connect is the answer that differs between a rehearsal in an office
+and the championship itself. The page is now asked every time, opened on the
+setting currently in `calms.env` so passing straight through it changes
+nothing.
+
+Applying it needed a different route, because an upgrade deliberately leaves
+`calms.env` alone to protect a hand-typed mail password, so the file cannot
+simply be rewritten. `--access local|network|internet` changes that one line
+and nothing else — verified against a file holding a comment and
+`PORTAL_SMTP_PASSWORD`, both still there afterwards — and prints what the
+operating system still has to do. The installer now calls it, and so does a
+new `access.cmd` behind a Start menu entry, *Who can reach this*: a numbered
+menu that does all three parts, the settings line, the firewall rule and the
+restart. Three chores by hand at a venue is three chances to do two of them.
+It reads the port back out of `calms.env` instead of assuming 5000, so the
+rule is never opened on a port nothing is listening on.
+
+The two worse things were both the same mistake. `IsUpgrade` asks whether the
+database exists — and `--setup`, which runs during the install step, creates
+it. Everything that asked after that point got "yes" on a brand-new install.
+So the finish page congratulated a first-time installer on an *update* that
+had "left your data exactly as it was", never showing them the address or the
+account they had just created; and the firewall rule, guarded by
+`not IsUpgrade`, was never added at all — the network option, the one the
+manual tells people to choose, opened no port on any install ever made. The
+answer is now captured once, before `--setup` runs. The firewall rule is also
+cleared on every install and re-added only if asked, because narrowing the
+access on an upgrade has to close the port again or the change is a lie.
+
+Seven checks hold the installer script to this, since none of it can be run
+anywhere but Windows: that nothing after the install step asks whether this
+was an upgrade, that the firewall is cleared unconditionally, that the access
+page is not skipped, that the answer is applied when the settings file is
+kept, that the shortcut is written and removed again, that the Pascal
+balances, and that no line ends in a backslash — Inno has no line
+continuation, and a stray one silently truncates. Each was put to the test by
+reintroducing the bug it describes and watching it go red.
+
+Also written down plainly, in both the manual and the README: the installer
+does not set up the Cloudflare Tunnel. The third option binds what the second
+binds, and until `cloudflared` is installed and `PORTAL_BASE_URL` is set, the
+two behave identically. `--access internet` says the same thing to anyone who
+runs it.
+
+1,271 checks.
+
+---
 
 ### Installing over the top — 1,257 checks
 "Can I just run the new installer over the old one?" is the right question to
