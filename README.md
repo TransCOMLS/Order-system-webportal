@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,275 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,283 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1790,6 +1790,19 @@ Installing over the top asks the same question, opened on the current answer,
 and applies it through the same command — because `calms.env` is deliberately
 left alone on an upgrade, rewriting the file is not available.
 
+**The name it answers to is a separate question from who may reach it**, and
+it arrives later: choosing to be reachable from outside is a decision somebody
+makes at install time, while the hostname comes from whoever set the tunnel up,
+often the next day. `--base-url` writes `PORTAL_BASE_URL` the same careful way
+`--access` writes `PORTAL_HOST` — one line, the rest of the file untouched —
+normalising a bare `calms.example.org` into an address and refusing anything
+that is not one. It matters more than it looks: every link in every email the
+system sends is built from it, so until it is set those links point at a
+machine nobody outside the building can see. The hostname page is now shown on
+an upgrade too, pre-filled, rather than skipped — letting somebody choose
+"also from outside" and then never asking what it is called leaves the choice
+half made — and the Start menu's *Who can reach this* asks for it as well.
+
 Two things it cannot fix. An unsigned installer makes Windows show
 *Windows protected your PC* until somebody buys a code-signing certificate.
 And a LAN install speaks plain HTTP: passwords and passport numbers cross the
@@ -1815,7 +1828,7 @@ and both the manual and `--access internet` say so.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,275 checks: signup for both account types (and that signup
+database and runs 1,283 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

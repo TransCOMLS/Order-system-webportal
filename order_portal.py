@@ -240,6 +240,33 @@ def set_access(mode):
         print("PORTAL_BASE_URL in the settings file to the name it gives you.")
     return 0
 
+def set_base_url(value):
+    """Set the address people outside the venue type, once a tunnel exists.
+
+    Separate from --access on purpose. Choosing to be reachable from outside
+    and knowing the name it will answer to are two different moments: the
+    name usually arrives later, from whoever set the tunnel up. Links in
+    email are built from this, so until it is right those links point at a
+    machine nobody outside the building can see.
+    """
+    current = os.environ.get("PORTAL_BASE_URL") or ""
+    if not value:
+        print(f"Public address: {current or 'not set'}")
+        print("Set it with --base-url https://calms.example.org")
+        return 0
+    url = value.strip().rstrip("/")
+    if "://" not in url:
+        url = "https://" + url
+    if not re.match(r"^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:\d+)?(/.*)?$", url):
+        print(f"That does not look like an address: {value}")
+        return 1
+    write_setting(SETTINGS_FILE, "PORTAL_BASE_URL", url)
+    print(f"Public address: {url}")
+    print(f"Written to {SETTINGS_FILE}")
+    print("Restart the service for links in email to start using it.")
+    return 0
+
+
 DB_PATH = Path(os.environ.get("PORTAL_DB") or (BASE_DIR / "portal.db"))
 DEV_SECRET_KEY = "dev-secret-change-me-before-you-deploy-this"
 
@@ -44001,6 +44028,30 @@ def run_selftest():
         check("an access mode nobody has heard of is refused",
               access("--access", "sideways").returncode == 1)
 
+        # --- the address people outside the venue type -------------------
+        # Separate from --access because the two arrive at different times:
+        # the name comes from whoever set the tunnel up, usually later.
+        unset = access("--base-url")
+        check("--base-url says there is no public address yet",
+              "not set" in unset.stdout, unset.stdout)
+        named = access("--base-url", "calms.example.org")
+        after = settings.read_text(encoding="utf-8")
+        check("and a bare name is written as an address",
+              named.returncode == 0 and "PORTAL_BASE_URL=https://calms.example.org" in after,
+              after)
+        check("without disturbing the rest of the file",
+              "# kept by hand" in after and "PORTAL_SMTP_PASSWORD=not-to-be-lost" in after,
+              after)
+        trailing = access("--base-url", "https://meet.example.org/")
+        check("a scheme and a trailing slash are taken as given",
+              "PORTAL_BASE_URL=https://meet.example.org\n" in settings.read_text(encoding="utf-8"),
+              trailing.stdout)
+        nonsense = access("--base-url", "not a hostname!!")
+        check("and something that is not an address is refused",
+              nonsense.returncode == 1
+              and "PORTAL_BASE_URL=https://meet.example.org" in settings.read_text(encoding="utf-8"),
+              nonsense.stdout)
+
         # --- the installer script ---------------------------------------
         # None of this can be run on anything but Windows, which is exactly
         # why it is checked here: the two bugs these catch were invisible
@@ -44055,6 +44106,19 @@ def run_selftest():
             check("and a build that had to be renamed is cleaned up",
                   "RenameFile(Exe, Old)" in code
                   and 'Type: files; Name: "{app}\\{#AppExe}.old"' in iss)
+
+            # Letting somebody choose "also from outside" and then never
+            # asking what the system is called leaves the choice half made.
+            upgrade_skips = plain.split("if IsUpgrade then", 1)[1].split("Exit;", 1)[0]
+            check("an upgrade that opens it to the internet still asks the name",
+                  "HostPage.ID" in upgrade_skips and "Reach <> 2" in upgrade_skips,
+                  "the hostname page must follow the same rule as a first install")
+            check("and the name it is given is applied",
+                  "--base-url" in code.split("if not Fresh then", 1)[1]
+                                      .split("end;", 1)[0],
+                  "an upgrade leaves calms.env alone, so it needs the command")
+            check("the menu asks for the name as well",
+                  "--base-url \"%PUBLIC%\"" in code)
 
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
@@ -44192,6 +44256,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --setup         prepare the database and exit, without serving
   python3 order_portal.py --home DIR      keep the database and settings in DIR
   python3 order_portal.py --access local|network|internet   who can reach this
+  python3 order_portal.py --base-url URL  the address people outside the venue type
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
@@ -44728,6 +44793,8 @@ def parse_args(argv):
                "setup": "--setup" in argv,
                "access": "--access" in argv,
                "access_mode": argv_value("--access", argv),
+               "base_url": "--base-url" in argv,
+               "base_url_value": argv_value("--base-url", argv),
                "i18n_export": None, "i18n_import": None,
                # An installed copy is told where to listen by its settings
                # file; a command line still wins over both.
@@ -44786,6 +44853,8 @@ if __name__ == "__main__":
         sys.exit(i18n_import(opts["i18n_import"]))
     if opts["access"]:
         sys.exit(set_access(opts["access_mode"]))
+    if opts["base_url"]:
+        sys.exit(set_base_url(opts["base_url_value"]))
     if opts["setup"]:
         # An installer runs this and waits for it, so it has to come back.
         # --empty prepares and then serves, which is right at a desk and a

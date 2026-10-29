@@ -223,16 +223,24 @@ end;
   on. Guessing 5000 there would open a port nothing answers on and leave the
   real one shut. }
 procedure LoadCurrentSettings;
+var
+  Url: String;
 begin
   if SettingsLoaded then Exit;
   SettingsLoaded := True;
   PortPage.Values[0] := ReadSetting('PORTAL_PORT', '5000');
+  Url := ReadSetting('PORTAL_BASE_URL', '');
   if ReadSetting('PORTAL_HOST', '127.0.0.1') = '127.0.0.1' then
     ReachPage.SelectedValueIndex := 0
-  else if ReadSetting('PORTAL_BASE_URL', '') <> '' then
+  else if Url <> '' then
     ReachPage.SelectedValueIndex := 2
   else
     ReachPage.SelectedValueIndex := 1;
+  { The box asks for a name, not a URL, so show it the way it was asked for. }
+  if Pos('://', Url) > 0 then
+    HostPage.Values[0] := Copy(Url, Pos('://', Url) + 3, Length(Url))
+  else
+    HostPage.Values[0] := Url;
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -244,8 +252,11 @@ begin
       The rest is not: the port and the hostname are in calms.env, which an
       upgrade leaves alone, and the administrator already exists, so asking
       for a password and then ignoring it is worse than not asking. }
-    Result := (PageID = PortPage.ID) or (PageID = HostPage.ID)
-              or (PageID = AdminPage.ID);
+    { The hostname follows the same rule as a first install rather than
+      being skipped outright: letting somebody choose "also from outside"
+      and then never asking what it is called leaves the choice half made. }
+    Result := (PageID = PortPage.ID) or (PageID = AdminPage.ID)
+              or ((PageID = HostPage.ID) and (Reach <> 2));
     Exit;
   end;
   { Only ask for a hostname if they asked to be reachable from outside. }
@@ -425,7 +436,9 @@ var
 begin
   Exe := ExpandConstant('{app}\{#AppExe}');
   Data := DataPage.Values[0];
-  SetArrayLength(Lines, 33);
+  { Sized generously and trimmed to what was written, so adding a line here
+    is not also an arithmetic exercise. }
+  SetArrayLength(Lines, 64);
   Count := 0;
   Lines[Count] := '@echo off'; Count := Count + 1;
   Lines[Count] := 'title {#AppName} - who can reach this'; Count := Count + 1;
@@ -437,6 +450,7 @@ begin
   { Cleared rather than assumed: an unrecognised answer must leave the system
     alone, and it would not if MODE already held something. }
   Lines[Count] := 'set "MODE="'; Count := Count + 1;
+  Lines[Count] := 'set "PUBLIC="'; Count := Count + 1;
   Lines[Count] := 'set "PORT=5000"'; Count := Count + 1;
   Lines[Count] := 'for /f "tokens=2 delims==" %%a in (''findstr /b "PORTAL_PORT=" "' + Data + '\calms.env"'') do set "PORT=%%a"'; Count := Count + 1;
   Lines[Count] := 'echo.'; Count := Count + 1;
@@ -453,6 +467,16 @@ begin
   Lines[Count] := 'if "%choice%"=="2" set "MODE=network"'; Count := Count + 1;
   Lines[Count] := 'if "%choice%"=="3" set "MODE=internet"'; Count := Count + 1;
   Lines[Count] := 'if not defined MODE exit /b'; Count := Count + 1;
+  { Choosing the third answer without being asked what the system is called
+    leaves the choice half made, so ask here too. Blank keeps what is set. }
+  Lines[Count] := 'if not "%MODE%"=="internet" goto apply'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'echo    The address people outside the venue will type, once the'; Count := Count + 1;
+  Lines[Count] := 'echo    Cloudflare Tunnel is set up. Blank leaves it as it is.'; Count := Count + 1;
+  Lines[Count] := 'echo.'; Count := Count + 1;
+  Lines[Count] := 'set /p PUBLIC=   Hostname: '; Count := Count + 1;
+  Lines[Count] := 'if defined PUBLIC "' + Exe + '" --home "' + Data + '" --base-url "%PUBLIC%"'; Count := Count + 1;
+  Lines[Count] := ':apply'; Count := Count + 1;
   Lines[Count] := '"' + Exe + '" --home "' + Data + '" --access %MODE%'; Count := Count + 1;
   Lines[Count] := 'netsh advfirewall firewall delete rule name="{#AppName}" >nul 2>&1'; Count := Count + 1;
   Lines[Count] := 'if not "%MODE%"=="local" netsh advfirewall firewall add rule name="{#AppName}" dir=in action=allow protocol=TCP localport=%PORT% profile=private,domain >nul'; Count := Count + 1;
@@ -462,6 +486,7 @@ begin
   Lines[Count] := 'echo.'; Count := Count + 1;
   Lines[Count] := 'echo    Done. The firewall has been set and the service restarted.'; Count := Count + 1;
   Lines[Count] := 'pause'; Count := Count + 1;
+  SetArrayLength(Lines, Count);
   SaveStringsToFile(ExpandConstant('{app}') + '\access.cmd', Lines, False);
 end;
 
@@ -492,8 +517,13 @@ begin
     first install into a folder a previous attempt had already left a settings
     file in — where the answer would otherwise be quietly dropped. }
   if not Fresh then
+  begin
     Exec(Exe, '--home "' + Data + '" --access ' + AccessMode, '',
          SW_HIDE, ewWaitUntilTerminated, Code);
+    if (Reach = 2) and (HostPage.Values[0] <> '') then
+      Exec(Exe, '--home "' + Data + '" --base-url "' + HostPage.Values[0] + '"', '',
+           SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
 
   { Prepare the database and create the administrator. --setup, never --empty:
     --empty wipes and then serves, so an upgrade would take the championship

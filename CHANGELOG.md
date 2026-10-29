@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,840**. The dependency list
+The file started at **1,230 lines** and is now **44,909**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,40 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The box for the domain name that never appeared — 1,283 checks
+"Why is there no field to type the domain when I pick the third option?"
+Because on an upgrade the hostname page was skipped outright, along with the
+port and the administrator. Skipping those is right. Skipping this one was
+not: the access page had just been changed to be asked every time, so somebody
+could now choose *also from outside* on an upgrade and never be asked what the
+system is called. A choice half made is worse than one not offered.
+
+The hostname page now follows the same rule on an upgrade as on a first
+install — shown when, and only when, the third option is chosen — and it opens
+pre-filled with the name already in `calms.env`, with the scheme stripped
+because the box asks for a name rather than a URL.
+
+Applying it needed the same route the access answer needed, since an upgrade
+leaves `calms.env` alone on purpose: `--base-url` writes that one line and
+nothing else, turning a bare `calms.example.org` into an address and refusing
+anything that is not one. It is a separate command from `--access` because the
+two arrive at different times — the decision at install, the name from whoever
+set the tunnel up, often a day later. The Start menu's *Who can reach this*
+asks for it too, after the third option, with blank meaning keep what is there.
+
+This is not cosmetic. Every link in every email the system sends is built from
+`PORTAL_BASE_URL`; until it is right they point at a machine nobody outside
+the venue can reach.
+
+Eight checks, three of them against the installer script. One of those first
+passed with its fix removed — `--base-url` appeared elsewhere in the file —
+which is the second time that trap has been walked into in two commits, so it
+now reads only the block that applies the setting.
+
+1,283 checks.
+
+---
 
 ### Ending the task was not stopping the program — 1,275 checks
 An upgrade stopped dead on a dialog nobody wants to see halfway through an
