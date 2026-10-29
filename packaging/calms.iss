@@ -36,6 +36,16 @@ OutputBaseFilename={#AppName}-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+; The setup file, the panel beside Welcome and Finished, and the mark in the
+; corner of every other page. All four are drawn by packaging/make_icon.py,
+; which keeps the installer looking like the thing it installs.
+SetupIconFile=calms.ico
+WizardImageFile=wizard-large.bmp,wizard-large-2x.bmp
+WizardSmallImageFile=wizard-small.bmp,wizard-small-2x.bmp
+; Modern style drops the welcome page, and this one has something to say:
+; the person clicking Next is about to make this machine the one everything
+; else at the venue depends on.
+DisableWelcomePage=no
 ; The service runs as SYSTEM, writes under ProgramData and opens a firewall
 ; port. All three need an administrator, so ask once, at the start.
 PrivilegesRequired=admin
@@ -44,6 +54,11 @@ UninstallDisplayName={#AppName} {#AppVersion}
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+WelcomeLabel1=Welcome to [name] Setup
+WelcomeLabel2=This will install [name/ver] on this computer.%n%nThis computer becomes the server. Everyone else at the venue reaches it over the network with a browser, and there is nothing to install on their machines.%n%nNothing needs to be installed here first either — no Python, no database. Keep this computer switched on and on the venue's network for the length of the event.
+FinishedHeadingLabel=[name] is ready
 
 [Tasks]
 Name: "desktopicon"; Description: "Put a {#AppName} icon on the desktop"; GroupDescription: "Shortcuts:"
@@ -59,6 +74,11 @@ Source: "README-TH.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "URL"; String: "{code:LocalUrl}"
 Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "IconFile"; String: "{app}\{#AppExe}"
 Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "IconIndex"; String: "0"
+
+; Offered, not done: somebody installing at 2am for tomorrow does not want a
+; browser window, and somebody installing to use it now does.
+[Run]
+Filename: "{app}\Open {#AppName}.url"; Description: "Open {#AppName} now"; Flags: postinstall shellexec nowait skipifsilent
 
 [UninstallDelete]
 Type: files; Name: "{app}\Open {#AppName}.url"
@@ -84,13 +104,15 @@ Filename: "schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""; Flags: runhidd
 ; one holds calms.exe open, so the uninstaller could not remove it either.
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM ""{#AppExe}"""; Flags: runhidden; RunOnceId: "KillProcess"
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; Flags: runhidden; RunOnceId: "DropTask"
+Filename: "schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName} Backup"" /F"; Flags: runhidden; RunOnceId: "DropBackupTask"
 Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"""; Flags: runhidden; RunOnceId: "DropRule"
 
 [Code]
 var
   DataPage: TInputDirWizardPage;
   ReachPage: TInputOptionWizardPage;
-  PortPage: TInputQueryWizardPage;
+  PortLabel: TNewStaticText;
+  PortEdit: TNewEdit;
   AdminPage: TInputQueryWizardPage;
   HostPage: TInputQueryWizardPage;
   DoneAddress: String;
@@ -147,9 +169,20 @@ begin
   end;
 end;
 
+{ Said on the last page, where it is the difference between somebody typing
+  the name and finding nothing, and knowing why. }
+function PublicNote: String;
+begin
+  Result := '';
+  if (Reach = 2) and (HostPage.Values[0] <> '') then
+    Result := 'https://' + HostPage.Values[0] + ' does not answer yet. This' + #13#10 +
+              'installer does not build the Cloudflare Tunnel: install' + #13#10 +
+              'cloudflared here and point it at this computer first.' + #13#10 + #13#10;
+end;
+
 function LocalUrl(Param: String): String;
 begin
-  Result := 'http://localhost:' + PortPage.Values[0] + '/';
+  Result := 'http://localhost:' + PortEdit.Text + '/';
 end;
 
 { The address other computers on this network type. Asking Windows for the
@@ -161,7 +194,7 @@ var
 begin
   Name := GetComputerNameString;
   if Name = '' then Name := 'this-computer';
-  Result := 'http://' + Lowercase(Name) + ':' + PortPage.Values[0] + '/';
+  Result := 'http://' + Lowercase(Name) + ':' + PortEdit.Text + '/';
 end;
 
 procedure InitializeWizard;
@@ -182,21 +215,34 @@ begin
     True, False);
   ReachPage.Add('This computer only — for trying it out. Nobody else can connect.');
   ReachPage.Add('Computers on this network — everyone at the venue. A firewall rule is added.');
-  ReachPage.Add('Also from outside, over the internet — needs Cloudflare Tunnel, set up afterwards.');
+  ReachPage.Add('Also from outside, over the internet — you install Cloudflare Tunnel yourself afterwards. This installer does not.');
   ReachPage.SelectedValueIndex := 1;
 
-  PortPage := CreateInputQueryPage(ReachPage.ID,
-    'Port', 'Which port should it listen on?',
-    'Leave this alone unless something else on this computer already uses it.');
-  PortPage.Add('Port:', False);
-  PortPage.Values[0] := '5000';
+  { The port belongs with this question rather than on a page of its own. It
+    is the other half of how other computers reach this one, and a page that
+    asks a single number is a page people click past without reading it. }
+  ReachPage.CheckListBox.Height := ReachPage.CheckListBox.Height - ScaleY(52);
+  PortLabel := TNewStaticText.Create(WizardForm);
+  PortLabel.Parent := ReachPage.Surface;
+  PortLabel.Left := 0;
+  PortLabel.Top := ReachPage.CheckListBox.Top + ReachPage.CheckListBox.Height + ScaleY(14);
+  PortLabel.Caption := 'Port — leave this alone unless something else here already uses it:';
+  PortEdit := TNewEdit.Create(WizardForm);
+  PortEdit.Parent := ReachPage.Surface;
+  PortEdit.Left := 0;
+  PortEdit.Top := PortLabel.Top + PortLabel.Height + ScaleY(5);
+  PortEdit.Width := ScaleX(84);
+  PortEdit.Text := '5000';
 
-  HostPage := CreateInputQueryPage(PortPage.ID,
+  HostPage := CreateInputQueryPage(ReachPage.ID,
     'Name this system',
-    'The address people type from outside the venue.',
-    'The certificate comes from Cloudflare and every browser already trusts it.' + #13#10 +
-    'You do not need a self-signed certificate, and should not use one.' + #13#10 +
-    'Leave this blank to set the tunnel up later.');
+    'The address people will type from outside the venue, once a tunnel exists.',
+    'This is written down so links in email point at the right place. It does' + #13#10 +
+    'not make the name work: nothing answers to it until you install' + #13#10 +
+    'cloudflared on this computer and point it here. Until then, everyone' + #13#10 +
+    'uses the network address instead.' + #13#10 + #13#10 +
+    'The certificate comes from Cloudflare and every browser already trusts' + #13#10 +
+    'it. You do not need a self-signed certificate, and should not use one.');
   HostPage.Add('Hostname:', False);
   HostPage.Values[0] := '';
 
@@ -228,7 +274,7 @@ var
 begin
   if SettingsLoaded then Exit;
   SettingsLoaded := True;
-  PortPage.Values[0] := ReadSetting('PORTAL_PORT', '5000');
+  PortEdit.Text := ReadSetting('PORTAL_PORT', '5000');
   Url := ReadSetting('PORTAL_BASE_URL', '');
   if ReadSetting('PORTAL_HOST', '127.0.0.1') = '127.0.0.1' then
     ReachPage.SelectedValueIndex := 0
@@ -255,7 +301,7 @@ begin
     { The hostname follows the same rule as a first install rather than
       being skipped outright: letting somebody choose "also from outside"
       and then never asking what it is called leaves the choice half made. }
-    Result := (PageID = PortPage.ID) or (PageID = AdminPage.ID)
+    Result := (PageID = AdminPage.ID)
               or ((PageID = HostPage.ID) and (Reach <> 2));
     Exit;
   end;
@@ -316,9 +362,9 @@ begin
   Result := True;
   if (CurPageID = DataPage.ID) and IsUpgrade then
     LoadCurrentSettings
-  else if CurPageID = PortPage.ID then
+  else if CurPageID = ReachPage.ID then
   begin
-    Port := StrToIntDef(PortPage.Values[0], -1);
+    Port := StrToIntDef(PortEdit.Text, -1);
     if (Port < 1) or (Port > 65535) then
     begin
       MsgBox('A port is a number between 1 and 65535.', mbError, MB_OK);
@@ -364,7 +410,7 @@ begin
   Lines[Count] := '# Anything set in the real environment wins over this file.'; Count := Count + 1;
   Lines[Count] := ''; Count := Count + 1;
   Lines[Count] := 'PORTAL_HOST=' + BindAddress; Count := Count + 1;
-  Lines[Count] := 'PORTAL_PORT=' + PortPage.Values[0]; Count := Count + 1;
+  Lines[Count] := 'PORTAL_PORT=' + PortEdit.Text; Count := Count + 1;
   if (Reach = 2) and (HostPage.Values[0] <> '') then
   begin
     Lines[Count] := 'PORTAL_BASE_URL=https://' + HostPage.Values[0]; Count := Count + 1;
@@ -383,20 +429,36 @@ begin
   Result := True;
 end;
 
+{ Run from the Start menu by a person, and at 03:00 by the scheduler. The
+  argument is what tells the two apart: a nightly run that stopped on `pause`
+  would sit there as SYSTEM until the machine was rebooted, having backed up
+  once and never again. }
 procedure WriteBackupScript;
 var
   Lines: TArrayOfString;
+  Data: String;
+  Count: Integer;
 begin
-  SetArrayLength(Lines, 9);
-  Lines[0] := '@echo off';
-  Lines[1] := 'rem Copy the database somewhere dated. SQLite in WAL mode is safe to copy';
-  Lines[2] := 'rem while the service runs, as long as the -wal file goes with it.';
-  Lines[3] := 'set STAMP=%DATE:/=-%_%TIME::=-%';
-  Lines[4] := 'set STAMP=%STAMP: =0%';
-  Lines[5] := 'md "' + DataPage.Values[0] + '\backups" 2>nul';
-  Lines[6] := 'copy /Y "' + DataPage.Values[0] + '\portal.db*" "' + DataPage.Values[0] + '\backups\"';
-  Lines[7] := 'echo Backed up to ' + DataPage.Values[0] + '\backups';
-  Lines[8] := 'pause';
+  Data := DataPage.Values[0];
+  SetArrayLength(Lines, 32);
+  Count := 0;
+  Lines[Count] := '@echo off'; Count := Count + 1;
+  Lines[Count] := 'rem Copy the database somewhere dated. SQLite in WAL mode is safe to'; Count := Count + 1;
+  Lines[Count] := 'rem copy while the service runs, as long as the -wal file goes too.'; Count := Count + 1;
+  Lines[Count] := 'set STAMP=%DATE:/=-%_%TIME::=-%'; Count := Count + 1;
+  Lines[Count] := 'set "STAMP=%STAMP: =0%"'; Count := Count + 1;
+  Lines[Count] := 'set "STAMP=%STAMP:.=-%"'; Count := Count + 1;
+  { A folder per run. The old script worked out a timestamp and then never
+    used it, copying over the same three files every time: running the backup
+    twice destroyed the first one, which is the opposite of a backup. }
+  Lines[Count] := 'md "' + Data + '\backups\%STAMP%" 2>nul'; Count := Count + 1;
+  Lines[Count] := 'copy /Y "' + Data + '\portal.db*" "' + Data + '\backups\%STAMP%\" >nul'; Count := Count + 1;
+  Lines[Count] := 'echo Backed up to ' + Data + '\backups\%STAMP%'; Count := Count + 1;
+  { Nightly for a season is a lot of copies of a growing database. }
+  Lines[Count] := 'rem Keep the most recent 30 and no more.'; Count := Count + 1;
+  Lines[Count] := 'for /f "skip=30 delims=" %%d in (''dir /b /ad /o-d "' + Data + '\backups" 2^>nul'') do rd /s /q "' + Data + '\backups\%%d"'; Count := Count + 1;
+  Lines[Count] := 'if /I not "%1"=="quiet" pause'; Count := Count + 1;
+  SetArrayLength(Lines, Count);
   SaveStringsToFile(ExpandConstant('{app}') + '\backup.cmd', Lines, False);
 end;
 
@@ -500,8 +562,9 @@ begin
 
   Exe := ExpandConstant('{app}\{#AppExe}');
   Data := DataPage.Values[0];
-  Port := PortPage.Values[0];
+  Port := PortEdit.Text;
 
+  WizardForm.StatusLabel.Caption := 'Preparing the data folder...';
   ForceDirectories(Data);
   Fresh := WriteSettingsFile;
   WriteBackupScript;
@@ -530,6 +593,7 @@ begin
     with it and this step would never return. The password reaches the program
     as an environment variable belonging to this one short-lived process, so it
     is never written to the registry or left in a file. }
+  WizardForm.StatusLabel.Caption := 'Preparing the database and the administrator...';
   Command := '/C set "PORTAL_ADMIN_EMAIL=' + AdminPage.Values[0] + '" && ' +
              'set "PORTAL_ADMIN_PASSWORD=' + AdminPage.Values[1] + '" && ' +
              '"' + Exe + '" --home "' + Data + '" --setup';
@@ -540,11 +604,32 @@ begin
   { Start on boot, as SYSTEM, with nobody logged in. A scheduled task does this
     without a third-party service wrapper, which keeps the installer to one
     file and one thing to trust. }
+  WizardForm.StatusLabel.Caption := 'Registering the service so it starts on boot...';
   Command := '/Create /TN "{#TaskName}" /TR "\"' + Exe + '\" --home \"' + Data +
              '\"" /SC ONSTART /RU SYSTEM /RL HIGHEST /F';
   Exec('schtasks.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec('schtasks.exe', '/Run /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 
+  { A backup nobody remembers to take is not a backup. 03:00 because the
+    venue is asleep and the database is quiet. }
+  WizardForm.StatusLabel.Caption := 'Scheduling the nightly backup for 03:00...';
+  Command := '/Create /TN "{#TaskName} Backup" /TR "\"' + ExpandConstant('{app}\backup.cmd') +
+             '\" quiet" /SC DAILY /ST 03:00 /RU SYSTEM /RL HIGHEST /F';
+  Exec('schtasks.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
+
+  { A server that falls asleep takes the whole venue with it. Only when it is
+    actually serving others — somebody trying it out on their laptop should
+    keep their battery. The monitor is left alone; it is the machine that
+    matters. }
+  if Reach >= 1 then
+  begin
+    WizardForm.StatusLabel.Caption := 'Stopping this computer from going to sleep...';
+    Exec('powercfg.exe', '/change standby-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec('powercfg.exe', '/change hibernate-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, Code);
+    Exec('powercfg.exe', '/change disk-timeout-ac 0', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
+
+  WizardForm.StatusLabel.Caption := 'Setting the firewall rule...';
   { netsh adds a second rule rather than replacing one, so clear it first —
     on every install, because an upgrade may have just narrowed the answer and
     a rule left open would make that change a lie. }
@@ -557,10 +642,10 @@ begin
     Exec('netsh.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
   end;
 
+  { Always the address that answers today. The public name is said separately,
+    with what is still missing, rather than printed here as though it worked. }
   if Reach = 0 then
     DoneAddress := LocalUrl('')
-  else if (Reach = 2) and (HostPage.Values[0] <> '') then
-    DoneAddress := 'https://' + HostPage.Values[0] + '/'
   else
     DoneAddress := NetworkUrl;
 end;
@@ -575,7 +660,8 @@ begin
         '{#AppName} has been updated.' + #13#10 + #13#10 +
         'Your championship data, your settings and your administrator account' + #13#10 +
         'were left exactly as they were, and the service is running again.' + #13#10 + #13#10 +
-        'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +
+        'Other computers at the venue open:' + #13#10 +
+        '    ' + DoneAddress + #13#10 + #13#10 + PublicNote +
         'To change who can reach it without running this again, use' + #13#10 +
         '"Who can reach this" in the Start menu. Settings are in' + #13#10 +
         '    ' + DataPage.Values[0] + '\calms.env';
@@ -583,8 +669,9 @@ begin
     end;
     WizardForm.FinishedLabel.Caption :=
       '{#AppName} is running.' + #13#10 + #13#10 +
-      'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +
-      'On this computer you can also use ' + LocalUrl('') + #13#10 + #13#10 +
+      'Other computers at the venue open:' + #13#10 +
+      '    ' + DoneAddress + #13#10 + #13#10 +
+      'On this computer you can also use ' + LocalUrl('') + #13#10 + #13#10 + PublicNote +
       'Sign in as ' + AdminPage.Values[0] + '. The data is in' + #13#10 +
       '    ' + DataPage.Values[0] + #13#10 + #13#10 +
       'To change who can reach it later, use "Who can reach this"' + #13#10 +

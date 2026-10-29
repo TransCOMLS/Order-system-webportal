@@ -44120,6 +44120,39 @@ def run_selftest():
             check("the menu asks for the name as well",
                   "--base-url \"%PUBLIC%\"" in code)
 
+            # The wizard is the only part of this most people ever see, and
+            # it is the part that cannot be looked at from here at all.
+            art = iss_path.parent
+            check("the wizard is drawn in the system's own colours",
+                  all(f"{n}" in iss for n in ("SetupIconFile", "WizardImageFile",
+                                              "WizardSmallImageFile")))
+            check("and the artwork it names has been drawn",
+                  all((art / n).exists() for n in
+                      ("calms.ico", "wizard-large.bmp", "wizard-large-2x.bmp",
+                       "wizard-small.bmp", "wizard-small-2x.bmp")),
+                  "run python3 packaging/make_icon.py")
+            check("the welcome page is shown, not skipped",
+                  "DisableWelcomePage=no" in iss,
+                  "modern style drops it, and it is where 'this becomes the server' is said")
+            check("the port is asked beside who can reach it",
+                  "PortPage" not in iss and "PortEdit.Parent := ReachPage.Surface" in code,
+                  "a page asking one number is a page people click past")
+
+            # Promises the installer makes on screen that something has to keep.
+            backup = code.split("WriteBackupScript", 1)[1].split("SaveStringsToFile", 1)[0]
+            check("a backup goes in a folder of its own, not over the last one",
+                  "backups\\%STAMP%" in backup,
+                  "copying over the same name means running it twice destroys the first")
+            check("and the nightly run does not stop on a keypress",
+                  'not "%1"=="quiet" pause' in backup
+                  and '\\" quiet" /SC DAILY /ST 03:00' in code,
+                  "as SYSTEM nobody can press it")
+            check("the nightly backup task is removed again at uninstall",
+                  "DropBackupTask" in iss)
+            check("the finish page offers no address that needs a tunnel nobody built",
+                  "DoneAddress := 'https://'" not in code and "PublicNote" in code,
+                  "it used to print the public name as though it answered")
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)

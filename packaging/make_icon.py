@@ -1,13 +1,26 @@
-"""Draw calms.ico, so the thing people double-click every day is not a blank page.
+"""Draw everything the installer and the program are looked at through.
 
-Pure stdlib, like everything else here: the PNG and ICO containers are written
-by hand rather than reaching for a library the project does not otherwise need.
+Pure stdlib, like everything else here: the PNG, ICO and BMP containers are
+written by hand rather than reaching for a library the project does not
+otherwise need.
 
-    python3 packaging/make_icon.py          # writes packaging/calms.ico
+    python3 packaging/make_icon.py
+
+    calms.ico             the program and the setup file, 7 sizes
+    wizard-large.bmp      the teal panel beside Welcome and Finished
+    wizard-large-2x.bmp   the same at double resolution, for a sharp screen
+    wizard-small.bmp      the mark in the corner of every other page
+    wizard-small-2x.bmp
 
 The mark is a rounded teal square with three white waves through it. Water
 reads at 16 pixels where a letter does not, and 16 pixels is the size that
-matters — it is what a taskbar and a Start menu actually show.
+matters — it is what a taskbar and a Start menu actually show. The wizard
+panel is the same idea at the other end of the scale: the mark over a deep
+gradient, with the water carried on across the foot of the panel.
+
+Inno Setup reads only uncompressed BMP here, so that is what it gets: 24-bit,
+bottom-up, rows padded to four bytes. No alpha, which is why the panel is
+composited onto its own background rather than handed over transparent.
 """
 
 import math
@@ -125,6 +138,78 @@ def ico_bytes(images):
     return header + directory + payload
 
 
+def blend(base, w, h, mark, size, left, top):
+    """Composite the RGBA mark onto an opaque RGB canvas, honouring its alpha.
+
+    The canvas is a list of bytearrays so this can write into it in place;
+    everything stays RGBA until the BMP writer drops the alpha it cannot use.
+    """
+    for y in range(size):
+        if not 0 <= top + y < h:
+            continue
+        row, src = base[top + y], mark[y]
+        for x in range(size):
+            if not 0 <= left + x < w:
+                continue
+            alpha = src[x * 4 + 3]
+            if not alpha:
+                continue
+            i = (left + x) * 4
+            for channel in range(3):
+                over, under = src[x * 4 + channel], row[i + channel]
+                row[i + channel] = (over * alpha + under * (255 - alpha)) // 255
+
+
+def render_banner(width, height):
+    """The panel beside Welcome and Finished: a deep gradient, the mark, and
+    the same water running across the foot so the two read as one family."""
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        mix = y / max(height - 1, 1)
+        base = tuple(round(TEAL[i] + (TEAL_DARK[i] - TEAL[i]) * mix) for i in range(3))
+        for x in range(width):
+            colour = base
+            # Two wave bands across the foot, the lower one darker, drawn as
+            # fills rather than strokes so the panel ends on solid colour.
+            for crest, amplitude, shade in ((0.70, 0.030, (10, 74, 80)),
+                                            (0.80, 0.026, (8, 56, 64))):
+                line = height * crest + math.sin((x / width) * math.pi * 2.0) * height * amplitude
+                if y >= line:
+                    colour = shade
+            row += bytes(colour) + b"\xff"
+        rows.append(row)
+    mark = render(round(width * 0.46))
+    size = len(mark)
+    blend(rows, width, height, mark, size, (width - size) // 2, round(height * 0.17))
+    return rows
+
+
+def render_corner(width, height):
+    """The small image sits on the white header strip of every inner page, so
+    it is the mark on white rather than on the brand colour."""
+    rows = [bytearray(b"\xff\xff\xff\xff" * width) for _ in range(height)]
+    size = min(width, height) - 6
+    mark = render(size)
+    blend(rows, width, height, mark, size, (width - size) // 2, (height - size) // 2)
+    return rows
+
+
+def bmp_bytes(rows, width, height):
+    """24-bit BGR, bottom-up, rows padded to four bytes."""
+    padding = b"\x00" * ((-width * 3) % 4)
+    pixels = bytearray()
+    for row in reversed(rows):                 # BMP keeps the bottom row first
+        for x in range(width):
+            r, g, b = row[x * 4], row[x * 4 + 1], row[x * 4 + 2]
+            pixels += bytes((b, g, r))
+        pixels += padding
+    header = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0,
+                         len(pixels), 2835, 2835, 0, 0)
+    return (b"BM" + struct.pack("<IHHI", 14 + len(header) + len(pixels), 0, 0,
+                                14 + len(header)) + header + bytes(pixels))
+
+
 def main():
     images = []
     for size in SIZES:
@@ -133,6 +218,15 @@ def main():
     out = HERE / "calms.ico"
     out.write_bytes(ico_bytes(images))
     print(f"{out} — {len(SIZES)} sizes, {out.stat().st_size / 1024:.1f} KB")
+
+    # The sizes Inno Setup asks for, each with the 2x a sharp screen picks up.
+    for name, width, height, draw in (("wizard-large", 164, 314, render_banner),
+                                      ("wizard-large-2x", 328, 628, render_banner),
+                                      ("wizard-small", 55, 58, render_corner),
+                                      ("wizard-small-2x", 110, 116, render_corner)):
+        path = HERE / f"{name}.bmp"
+        path.write_bytes(bmp_bytes(draw(width, height), width, height))
+        print(f"  drew {name}.bmp  {width}x{height}  {path.stat().st_size / 1024:.1f} KB")
 
 
 if __name__ == "__main__":
