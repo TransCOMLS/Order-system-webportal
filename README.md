@@ -1832,7 +1832,14 @@ an upgrade too, pre-filled, rather than skipped — letting somebody choose
 half made — and the Start menu's *Who can reach this* asks for it as well.
 
 Two things it cannot fix. An unsigned installer makes Windows show
-*Windows protected your PC* until somebody buys a code-signing certificate.
+*Windows protected your PC*, and buying a certificate is not the cure it is
+usually taken for: Microsoft's own guidance is that EV certificates no longer
+affect SmartScreen behaviour, and an ordinary one only helps once publisher
+reputation has accumulated across downloads this will never have. Right-click,
+Properties, Unblock clears the mark-of-the-web and skips the prompt for free;
+a self-signed certificate trusted on the venue's own machines clears it there
+properly. Neither does anything for a stranger's computer, which is the point
+of the warning.
 And a LAN install speaks plain HTTP: passwords and passport numbers cross the
 venue's wifi unencrypted unless the Cloudflare Tunnel option is used, which is
 also the only way anybody outside the building can reach it. The installer does
