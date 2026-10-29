@@ -41,6 +41,10 @@ exe = EXE(
     # often, and this one is already unsigned. Leave it uncompressed.
     upx=False,
     console=True,
+    # Whatever people double-click every day should not be a blank page.
+    # packaging/make_icon.py draws it; it is committed so a build needs no
+    # image tooling.
+    icon=os.path.join(SPECPATH, "calms.ico"),
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

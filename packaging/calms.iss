@@ -45,15 +45,32 @@ UninstallDisplayName={#AppName} {#AppVersion}
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
+[Tasks]
+Name: "desktopicon"; Description: "Put a {#AppName} icon on the desktop"; GroupDescription: "Shortcuts:"
+
 [Files]
 Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README-TH.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
+; A browser address is an Internet Shortcut, not a program shortcut: [Icons]
+; Filename wants a path on disk, so handing it a URL makes a .lnk Windows
+; cannot follow. The .url carries the icon out of the executable.
+[INI]
+Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "URL"; String: "{code:LocalUrl}"
+Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "IconFile"; String: "{app}\{#AppExe}"
+Filename: "{app}\Open {#AppName}.url"; Section: "InternetShortcut"; Key: "IconIndex"; String: "0"
+
+[UninstallDelete]
+Type: files; Name: "{app}\Open {#AppName}.url"
+Type: files; Name: "{app}\backup.cmd"
+Type: files; Name: "{app}\service.cmd"
+
 [Icons]
-Name: "{group}\Open {#AppName}"; Filename: "{code:LocalUrl}"
+Name: "{group}\Open {#AppName}"; Filename: "{app}\Open {#AppName}.url"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Open {#AppName}.url"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0; Tasks: desktopicon
 Name: "{group}\Data folder"; Filename: "{code:GetDataDir}"
-Name: "{group}\Start the service"; Filename: "schtasks.exe"; Parameters: "/Run /TN ""{#TaskName}"""
-Name: "{group}\Stop the service"; Filename: "schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""
+Name: "{group}\Start the service"; Filename: "{app}\service.cmd"; Parameters: "start"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
+Name: "{group}\Stop the service"; Filename: "{app}\service.cmd"; Parameters: "stop"; IconFilename: "{app}\{#AppExe}"; IconIndex: 0
 Name: "{group}\Back up the data now"; Filename: "{app}\backup.cmd"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
@@ -242,6 +259,26 @@ begin
   SaveStringsToFile(ExpandConstant('{app}') + '\backup.cmd', Lines, False);
 end;
 
+procedure WriteServiceScript;
+var
+  Lines: TArrayOfString;
+begin
+  SetArrayLength(Lines, 12);
+  Lines[0] := '@echo off';
+  Lines[1] := 'rem Starting and stopping a task that runs as SYSTEM needs an';
+  Lines[2] := 'rem administrator, which a Start menu shortcut does not come with.';
+  Lines[3] := 'rem Ask for one rather than failing where nobody can see it.';
+  Lines[4] := 'net session >nul 2>&1';
+  Lines[5] := 'if %errorlevel% neq 0 (';
+  Lines[6] := '  powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath ''%~f0'' -ArgumentList ''%1''"';
+  Lines[7] := '  exit /b';
+  Lines[8] := ')';
+  Lines[9] := 'if /I "%1"=="start" schtasks /Run /TN "{#TaskName}"';
+  Lines[10] := 'if /I "%1"=="stop" schtasks /End /TN "{#TaskName}"';
+  Lines[11] := 'timeout /t 3 >nul';
+  SaveStringsToFile(ExpandConstant('{app}') + '\service.cmd', Lines, False);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
@@ -256,6 +293,7 @@ begin
   ForceDirectories(Data);
   WriteSettingsFile;
   WriteBackupScript;
+  WriteServiceScript;
 
   { Prepare the database and create the administrator. --setup, never --empty:
     --empty wipes and then serves, so an upgrade would take the championship
