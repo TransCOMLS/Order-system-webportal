@@ -75,6 +75,26 @@ from flask import (Flask, Response, g, has_app_context, has_request_context,
                    jsonify, request)
 
 # --------------------------------------------------------------------------
+def use_utf8_console():
+    """Write in UTF-8 whatever the console says its encoding is.
+
+    Windows hands a program the machine's legacy code page, and cp1252 has no
+    Thai in it at all — so one Thai line in a report or an import summary ends
+    the run with UnicodeEncodeError. Half this system's text is Thai and the
+    platform it is packaged for is Windows, so the console does not get to
+    decide. `replace` is the backstop: a console whose font cannot draw a
+    glyph should show a box, never stop the program.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass          # detached, replaced by a test, or not a real stream
+
+
+use_utf8_console()
+
+
 # Config
 # --------------------------------------------------------------------------
 
@@ -43693,7 +43713,15 @@ def run_selftest():
         with open(edited, "w", encoding="utf-8-sig", newline="") as handle:
             csv.writer(handle).writerows(review)
         done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(edited)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              # The code page Windows gives a console has no Thai in
+                              # it. Hand the child the worst case so an encoding bug
+                              # is caught here and not on somebody's laptop — and read
+                              # the answer back tolerantly, so a child that does get
+                              # this wrong fails its own check instead of ending the
+                              # suite with a decode error from the harness.
+                              env=dict(os.environ, PYTHONIOENCODING="cp1252"))
         check("a reviewed file applies", done.returncode == 0, done.stdout + done.stderr)
         check("and says which lines it changed", "Hotel" in done.stdout, done.stdout)
         check("and ignores a suggestion for a string that no longer exists",
@@ -43733,7 +43761,12 @@ def run_selftest():
               read_back[2][3] == "competition.html", read_back[2])
         shutil.copy(Path(__file__), copy_path)
         done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(gappy)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              # The code page Windows gives a console has no Thai in
+                              # it. Hand the child the worst case so an encoding bug
+                              # is caught here and not on somebody's laptop.
+                              env=dict(os.environ, PYTHONIOENCODING="cp1252"))
         check("a reviewed workbook applies too", done.returncode == 0,
               done.stdout + done.stderr)
         check("changing only the line that was actually edited",
@@ -43749,7 +43782,12 @@ def run_selftest():
         with open(clashing, "w", encoding="utf-8-sig", newline="") as handle:
             csv.writer(handle).writerows(review)
         done = subprocess.run([sys.executable, str(copy_path), "--i18n-import", str(clashing)],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              # The code page Windows gives a console has no Thai in
+                              # it. Hand the child the worst case so an encoding bug
+                              # is caught here and not on somebody's laptop.
+                              env=dict(os.environ, PYTHONIOENCODING="cp1252"))
         check("a suggestion that collides with another word is refused",
               done.returncode == 1 and "Refused" in done.stdout, done.stdout)
         check("and refused before anything is written",

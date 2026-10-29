@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,523**. The dependency list
+The file started at **1,230 lines** and is now **44,561**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,33 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Thai in a console that cannot carry it — 1,250 checks
+The first build on the Windows runner went red, and what it caught was worth
+the trip. Windows hands a program the machine's legacy code page rather than
+UTF-8, and cp1252 has no Thai character in it at all. So `--i18n-import`,
+which prints each line it changed, died on its first Thai line:
+
+    UnicodeEncodeError: 'charmap' codec can't encode characters in
+    position 17-22: character maps to <undefined>
+
+Nothing was wrong with the packaging. This was the application, on the one
+platform it is being packaged for, in the command whose whole job is to carry
+somebody's Thai corrections back into the system. It had never shown up here
+because this machine's console is UTF-8 and always has been.
+
+`use_utf8_console()` now states the encoding on stdout and stderr rather than
+inheriting one that cannot hold the text, with `replace` as the backstop so a
+console whose font lacks a glyph draws a box instead of stopping the program.
+
+The more useful half is that the suite now proves it on any machine. The three
+subprocesses that exercise `--i18n-import` are handed `PYTHONIOENCODING=cp1252`
+— the console Windows would have given them — so the bug is now reproducible
+on Linux. Taking the fix out makes four checks go red, including the file's own
+structure check noticing the function is defined and never called; putting it
+back makes them green. The parent reads the child's output tolerantly too, so a
+child that does get this wrong fails its own check instead of ending the suite
+with a decode error from the harness, which is what happened the first time.
 
 ### An installer, and the three things that break when you freeze a script — 1,250 checks
 This now builds into `CALMS-Setup-<version>.exe`: a Windows machine runs the
