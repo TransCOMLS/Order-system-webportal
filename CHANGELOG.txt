@@ -6,91 +6,92 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 44,636. The dependency list has not
+The file started at 1,230 lines and is now 44,680. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
 --------
 
-  Where it started — 1,230 lines, no tests ................................ 99
-  Competitions, in depth ................................................. 113
-      The installer hung, and what it was about to do was worse .......... 116
-      Thai in a console that cannot carry it ............................. 143
-      An installer, and the three things that break when you freeze... ... 173
-      CALMS .............................................................. 213
-      The inline styles that were fighting the stylesheet ................ 245
-      A stylesheet somebody else drew .................................... 278
-      The translation work comes out ..................................... 318
-      A system with nothing in it ........................................ 351
-      A clean demo, every account written down, and a sweep of the... .... 377
-      Which sports a meet runs, and a front page somebody owns ........... 406
-      The review sheet as a workbook ..................................... 469
-      Thai that reads like a person wrote it ............................. 492
-      A public face ...................................................... 575
-      Give it its name ................................................... 667
-      Thai and English, switchable per person ............................ 706
-      Give somebody something to look at ................................. 781
-      Put the teams in the water ......................................... 821
-      Check the qualifying times ......................................... 864
-      Re-test the lot at championship scale .............................. 915
-      Feed everybody ..................................................... 942
-      Get everybody into the country ..................................... 995
-      Meet the flights .................................................. 1048
-      Work out the duty roster .......................................... 1087
-      Put the results on a board anybody can read ....................... 1113
-      Read the coach card, and score the routine off it ................. 1140
-      Stop anybody having to read a password out ........................ 1165
-      A record book that carries across meets ........................... 1193
-      Load test and re-audit the whole thing ............................ 1222
-      Run an open water race ............................................ 1252
-      Put the medal ceremonies in the running order ..................... 1279
-      Read the dive sheet, and do the diving arithmetic ................. 1304
-      Say who swims which leg ........................................... 1335
-      Keep the doping control log ....................................... 1354
-      Give accommodation the detail the regulation gives it ............. 1367
-      Read a flight off a boarding pass ................................. 1376
-      Read the programme out of the regulation .......................... 1387
-      Run a water polo tournament ....................................... 1404
-      Have the file check its own shape ................................. 1418
-      Minute the meetings, and record who was not at them ............... 1430
-      Give the meet a timetable ......................................... 1445
-      Print the certificates ............................................ 1458
-      Type the times straight onto the start list ....................... 1472
-      Track the judges each team owes, and charge for the ones they... ... 1484
-      Work out the heats and lanes ...................................... 1498
-      Tell a recognised record from a recorded one ...................... 1517
-      Take protests properly, deposit and all ........................... 1530
-      Charge withdrawals the way the regulation charges them ............ 1548
-      Put the technical panel on the entry list ......................... 1568
-      Learn from seven regulations, 2024 to 2026 ........................ 1582
-      Take the card design as artwork, and print it properly ............ 1597
-      Record what actually arrived, not just what was expected .......... 1608
-      Add the report pack, in CSV, Excel and PDF ........................ 1617
-      Stop losing half-filled forms ..................................... 1626
-      Read a passport instead of retyping it ............................ 1632
-      Make accreditation categories match how a championship issues... ... 1641
-      Ask the customer what they came for, and stop showing them rates ... 1651
-      Take registration in parts, each with its own window .............. 1658
-      Build the programme as a grid, with age groups that mean some... ... 1665
-      Record which edition of the rules a meet runs under ............... 1675
-      Show a team its own results ....................................... 1681
-      Bill each team for its competition on its own invoice ............. 1686
-      Import results from the scoring systems, with medals and records ... 1693
-      Add accreditation cards, printable at CR100/A6, and a gate check ... 1703
-      Add competitions: regulation, programme, prices, codes and te... ... 1710
-  The service business .................................................. 1719
-      Fix a startup failure when upgrading an older database ............ 1722
-      Source each line to its own supplier .............................. 1727
-      Add vendor booking requests, customer itineraries and back-of... ... 1733
-      Send notifications by email, and add a day sheet for staff ........ 1736
-      Add printable quotes, invoices and receipts, and files on an... ... 1742
-      Add rosters, rooming lists, vehicle manifests and flight move... ... 1745
-      Make payments verifiable .......................................... 1751
-      Use the real exchange rate of the day, and keep it updated ........ 1758
-      Add the service price list, multi-item orders and role-gated... ... 1764
-      Fix stale assignment dropdown and mislabelled audit-trail rows .... 1770
-      Build out the order portal: quotes, payments, vendors, invoic... ... 1775
-  Running the tests ..................................................... 1782
+  Where it started — 1,230 lines, no tests ............................... 100
+  Competitions, in depth ................................................. 114
+      Installing over the top ............................................ 117
+      The installer hung, and what it was about to do was worse .......... 149
+      Thai in a console that cannot carry it ............................. 176
+      An installer, and the three things that break when you freeze... ... 206
+      CALMS .............................................................. 246
+      The inline styles that were fighting the stylesheet ................ 278
+      A stylesheet somebody else drew .................................... 311
+      The translation work comes out ..................................... 351
+      A system with nothing in it ........................................ 384
+      A clean demo, every account written down, and a sweep of the... .... 410
+      Which sports a meet runs, and a front page somebody owns ........... 439
+      The review sheet as a workbook ..................................... 502
+      Thai that reads like a person wrote it ............................. 525
+      A public face ...................................................... 608
+      Give it its name ................................................... 700
+      Thai and English, switchable per person ............................ 739
+      Give somebody something to look at ................................. 814
+      Put the teams in the water ......................................... 854
+      Check the qualifying times ......................................... 897
+      Re-test the lot at championship scale .............................. 948
+      Feed everybody ..................................................... 975
+      Get everybody into the country .................................... 1028
+      Meet the flights .................................................. 1081
+      Work out the duty roster .......................................... 1120
+      Put the results on a board anybody can read ....................... 1146
+      Read the coach card, and score the routine off it ................. 1173
+      Stop anybody having to read a password out ........................ 1198
+      A record book that carries across meets ........................... 1226
+      Load test and re-audit the whole thing ............................ 1255
+      Run an open water race ............................................ 1285
+      Put the medal ceremonies in the running order ..................... 1312
+      Read the dive sheet, and do the diving arithmetic ................. 1337
+      Say who swims which leg ........................................... 1368
+      Keep the doping control log ....................................... 1387
+      Give accommodation the detail the regulation gives it ............. 1400
+      Read a flight off a boarding pass ................................. 1409
+      Read the programme out of the regulation .......................... 1420
+      Run a water polo tournament ....................................... 1437
+      Have the file check its own shape ................................. 1451
+      Minute the meetings, and record who was not at them ............... 1463
+      Give the meet a timetable ......................................... 1478
+      Print the certificates ............................................ 1491
+      Type the times straight onto the start list ....................... 1505
+      Track the judges each team owes, and charge for the ones they... ... 1517
+      Work out the heats and lanes ...................................... 1531
+      Tell a recognised record from a recorded one ...................... 1550
+      Take protests properly, deposit and all ........................... 1563
+      Charge withdrawals the way the regulation charges them ............ 1581
+      Put the technical panel on the entry list ......................... 1601
+      Learn from seven regulations, 2024 to 2026 ........................ 1615
+      Take the card design as artwork, and print it properly ............ 1630
+      Record what actually arrived, not just what was expected .......... 1641
+      Add the report pack, in CSV, Excel and PDF ........................ 1650
+      Stop losing half-filled forms ..................................... 1659
+      Read a passport instead of retyping it ............................ 1665
+      Make accreditation categories match how a championship issues... ... 1674
+      Ask the customer what they came for, and stop showing them rates ... 1684
+      Take registration in parts, each with its own window .............. 1691
+      Build the programme as a grid, with age groups that mean some... ... 1698
+      Record which edition of the rules a meet runs under ............... 1708
+      Show a team its own results ....................................... 1714
+      Bill each team for its competition on its own invoice ............. 1719
+      Import results from the scoring systems, with medals and records ... 1726
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 1736
+      Add competitions: regulation, programme, prices, codes and te... ... 1743
+  The service business .................................................. 1752
+      Fix a startup failure when upgrading an older database ............ 1755
+      Source each line to its own supplier .............................. 1760
+      Add vendor booking requests, customer itineraries and back-of... ... 1766
+      Send notifications by email, and add a day sheet for staff ........ 1769
+      Add printable quotes, invoices and receipts, and files on an... ... 1775
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 1778
+      Make payments verifiable .......................................... 1784
+      Use the real exchange rate of the day, and keep it updated ........ 1791
+      Add the service price list, multi-item orders and role-gated... ... 1797
+      Fix stale assignment dropdown and mislabelled audit-trail rows .... 1803
+      Build out the order portal: quotes, payments, vendors, invoic... ... 1808
+  Running the tests ..................................................... 1815
 
 ------------------------------------------------------------------------------
 
@@ -112,6 +113,38 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+Installing over the top — 1,257 checks
+--------------------------------------
+
+"Can I just run the new installer over the old one?" is the right question to
+ask before trusting software with a championship, and the honest answer was
+four things long.
+
+The service would still be running calms.exe, and Windows does not let an
+installer overwrite a running executable. The installer now stops the
+scheduled task before a single file is copied, and starts it again afterwards.
+
+calms.env was rewritten every time, so a mail password somebody had typed in
+by hand would have gone on the first upgrade. It is left alone when it exists.
+
+The administrator page was always shown, and --setup correctly refuses to
+touch an account that already exists — so somebody would have typed a new
+password, been told nothing, and believed they had changed it. An upgrade now
+asks nothing but the data folder: the port, the access scope and the account
+are all already settled.
+
+And the fourth, which only bit if somebody moved the data: the application
+always looked for its settings in %PROGRAMDATA%\CALMS, whatever folder the
+installer had been pointed at, so a settings file written anywhere else was
+silently ignored. There is a --home now, and the scheduled task passes it.
+That also removed a disagreement nobody would have enjoyed debugging: the task
+used to pass --host and --port on the command line, which outranks the
+settings file, so editing calms.env to change the port would have appeared to
+do nothing.
+
+An upgrade is not guessed at — it is "this data folder already has a database
+in it", which is exactly the condition that matters.
 
 The installer hung, and what it was about to do was worse — 1,255 checks
 ------------------------------------------------------------------------

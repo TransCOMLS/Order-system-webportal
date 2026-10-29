@@ -1756,6 +1756,15 @@ avoids bundling a service wrapper and keeps the download to one file. It opens
 the port only when asked to be reachable, and the uninstaller takes the task
 and the firewall rule away again.
 
+**Installing over the top is the upgrade path.** The installer knows it is one
+because the data folder already holds a database, and then it stops the service
+before replacing files (Windows will not overwrite a running executable), skips
+every question but the folder, leaves `calms.env` alone so a hand-typed mail
+password survives, and never touches the database — `--setup` migrates in place
+and refuses to wipe. The task runs the executable with `--home`, so the
+settings file beside the database is the single source of truth for host and
+port rather than a command line that would silently outrank it.
+
 Two things it cannot fix. An unsigned installer makes Windows show
 *Windows protected your PC* until somebody buys a code-signing certificate.
 And a LAN install speaks plain HTTP: passwords and passport numbers cross the

@@ -171,10 +171,39 @@ begin
   AdminPage.Values[0] := 'admin@' + Lowercase(GetComputerNameString) + '.local';
 end;
 
+{ An upgrade is not a guess: this data folder already has a database in it. }
+function IsUpgrade: Boolean;
+begin
+  Result := FileExists(DataPage.Values[0] + '\portal.db');
+end;
+
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
+  if IsUpgrade then
+  begin
+    { Nothing after the data folder is worth asking again. The access and port
+      answers live in calms.env, which an upgrade leaves alone, and the
+      administrator already exists — asking for a password and then ignoring
+      it is worse than not asking. }
+    Result := (PageID = ReachPage.ID) or (PageID = PortPage.ID)
+              or (PageID = HostPage.ID) or (PageID = AdminPage.ID);
+    Exit;
+  end;
   { Only ask for a hostname if they asked to be reachable from outside. }
   Result := (PageID = HostPage.ID) and (Reach <> 2);
+end;
+
+{ Windows will not let an installer overwrite calms.exe while the service is
+  running it, so stop the task before any file is copied. CurStepChanged
+  starts it again once the new build is in place. On a first install there is
+  no task and schtasks simply says so. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  Exec('schtasks.exe', '/End /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(2000);
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -217,6 +246,9 @@ var
   Lines: TArrayOfString;
   Count: Integer;
 begin
+  { An upgrade must not blow away a mail password somebody typed in here. }
+  if FileExists(DataPage.Values[0] + '\calms.env') then
+    Exit;
   SetArrayLength(Lines, 12);
   Count := 0;
   Lines[Count] := '# CALMS settings. One KEY=VALUE per line, # starts a comment.'; Count := Count + 1;
@@ -300,10 +332,9 @@ begin
     with it and this step would never return. The password reaches the program
     as an environment variable belonging to this one short-lived process, so it
     is never written to the registry or left in a file. }
-  Command := '/C set "PORTAL_DB=' + Data + '\portal.db" && ' +
-             'set "PORTAL_ADMIN_EMAIL=' + AdminPage.Values[0] + '" && ' +
+  Command := '/C set "PORTAL_ADMIN_EMAIL=' + AdminPage.Values[0] + '" && ' +
              'set "PORTAL_ADMIN_PASSWORD=' + AdminPage.Values[1] + '" && ' +
-             '"' + Exe + '" --setup';
+             '"' + Exe + '" --home "' + Data + '" --setup';
   if not Exec(ExpandConstant('{cmd}'), Command, '', SW_HIDE, ewWaitUntilTerminated, Code) then
     MsgBox('Could not prepare the database. You can run' + #13#10 +
            Exe + ' --setup' + #13#10 + 'from a command prompt afterwards.', mbError, MB_OK);
@@ -311,13 +342,16 @@ begin
   { Start on boot, as SYSTEM, with nobody logged in. A scheduled task does this
     without a third-party service wrapper, which keeps the installer to one
     file and one thing to trust. }
-  Command := '/Create /TN "{#TaskName}" /TR "\"' + Exe + '\" --host ' + BindAddress +
-             ' --port ' + Port + '" /SC ONSTART /RU SYSTEM /RL HIGHEST /F';
+  Command := '/Create /TN "{#TaskName}" /TR "\"' + Exe + '\" --home \"' + Data +
+             '\"" /SC ONSTART /RU SYSTEM /RL HIGHEST /F';
   Exec('schtasks.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
   Exec('schtasks.exe', '/Run /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 
-  if Reach >= 1 then
+  if (Reach >= 1) and not IsUpgrade then
   begin
+    { netsh adds a second rule rather than replacing one, so clear it first. }
+    Exec('netsh.exe', 'advfirewall firewall delete rule name="{#AppName}"', '',
+         SW_HIDE, ewWaitUntilTerminated, Code);
     Command := 'advfirewall firewall add rule name="{#AppName}" dir=in action=allow' +
                ' protocol=TCP localport=' + Port + ' profile=private,domain';
     Exec('netsh.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
@@ -335,6 +369,16 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
   begin
+    if IsUpgrade then
+    begin
+      WizardForm.FinishedLabel.Caption :=
+        '{#AppName} has been updated.' + #13#10 + #13#10 +
+        'Your championship data, your settings and your administrator account' + #13#10 +
+        'were left exactly as they were, and the service is running again.' + #13#10 + #13#10 +
+        'The address people use has not changed. Settings are in' + #13#10 +
+        '    ' + DataPage.Values[0] + '\calms.env';
+      Exit;
+    end;
     WizardForm.FinishedLabel.Caption :=
       '{#AppName} is running.' + #13#10 + #13#10 +
       'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +

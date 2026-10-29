@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,636**. The dependency list
+The file started at **1,230 lines** and is now **44,680**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,36 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### Installing over the top — 1,257 checks
+"Can I just run the new installer over the old one?" is the right question to
+ask before trusting software with a championship, and the honest answer was
+four things long.
+
+The service would still be running `calms.exe`, and Windows does not let an
+installer overwrite a running executable. The installer now stops the
+scheduled task before a single file is copied, and starts it again afterwards.
+
+`calms.env` was rewritten every time, so a mail password somebody had typed in
+by hand would have gone on the first upgrade. It is left alone when it exists.
+
+The administrator page was always shown, and `--setup` correctly refuses to
+touch an account that already exists — so somebody would have typed a new
+password, been told nothing, and believed they had changed it. An upgrade now
+asks nothing but the data folder: the port, the access scope and the account
+are all already settled.
+
+And the fourth, which only bit if somebody moved the data: the application
+always looked for its settings in `%PROGRAMDATA%\CALMS`, whatever folder the
+installer had been pointed at, so a settings file written anywhere else was
+silently ignored. There is a `--home` now, and the scheduled task passes it.
+That also removed a disagreement nobody would have enjoyed debugging: the task
+used to pass `--host` and `--port` on the command line, which outranks the
+settings file, so editing `calms.env` to change the port would have appeared
+to do nothing.
+
+An upgrade is not guessed at — it is "this data folder already has a database
+in it", which is exactly the condition that matters.
 
 ### The installer hung, and what it was about to do was worse — 1,255 checks
 The first real install stopped on *Installing* and stayed there. The installer

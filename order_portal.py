@@ -98,16 +98,41 @@ use_utf8_console()
 # Config
 # --------------------------------------------------------------------------
 
+def argv_value(flag, argv=None):
+    """The value after a flag on the command line, or "" if it is not there.
+
+    Needed before the proper argument parsing runs, because where this
+    installation lives decides where its settings file is, and the settings
+    file is read before anything else.
+    """
+    argv = sys.argv[1:] if argv is None else argv
+    if flag in argv:
+        index = argv.index(flag)
+        if index + 1 < len(argv):
+            return argv[index + 1]
+    return ""
+
+
 def installation_dir():
     """Where this installation keeps the things it writes.
 
-    From source that is the folder holding this file. Frozen into a Windows
-    executable it must not be: PyInstaller unpacks itself into a temporary
-    folder that Windows deletes when the program exits, so a database written
-    beside the executable is gone the moment somebody closes it. A packaged
-    build keeps its data in ProgramData, which is writable by the service,
-    survives an upgrade, and is where an administrator looks for a backup.
+    An installer that let somebody choose the folder says so, with --home or
+    PORTAL_HOME; that always wins, and is how the service finds the settings
+    file next to its database rather than wherever the default happens to be.
+
+    Failing that: from source, the folder holding this file. Frozen into a
+    Windows executable it must not be, because PyInstaller unpacks itself into
+    a temporary folder that Windows deletes when the program exits — a
+    database written beside the executable is gone the moment somebody closes
+    it. So a packaged build falls back to ProgramData, which the service can
+    write, which survives an upgrade, and which is where an administrator
+    looks for a backup.
     """
+    told = os.environ.get("PORTAL_HOME") or argv_value("--home")
+    if told:
+        folder = Path(told).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder.resolve()
     if getattr(sys, "frozen", False):
         shared = os.environ.get("PROGRAMDATA")
         folder = Path(shared) / "CALMS" if shared else Path(sys.executable).resolve().parent
@@ -43858,6 +43883,24 @@ def run_selftest():
                   and reopened.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] == 1)
             reopened.close()
 
+        # An installer lets somebody put the data on another drive, and then
+        # the service has to find the settings file next to the database
+        # rather than wherever the default would have been.
+        elsewhere = workdir / "another-drive"
+        elsewhere.mkdir()
+        (elsewhere / "calms.env").write_text("PORTAL_TOKEN_TTL=3\n", encoding="utf-8")
+        told = subprocess.run(
+            [sys.executable, str(copy_path), "--home", str(elsewhere), "--setup"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+            env={k: v for k, v in os.environ.items() if k not in ("PORTAL_DB", "PORTAL_HOME")}
+            | {"PORTAL_ADMIN_EMAIL": "elsewhere@example.org",
+               "PORTAL_ADMIN_PASSWORD": "another-password"})
+        check("--home puts the database where it was told",
+              told.returncode == 0 and (elsewhere / "portal.db").exists(),
+              told.stdout + told.stderr)
+        check("and nothing was left in the folder it would have used",
+              not (Path(copy_path).parent / "portal.db").exists())
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -43992,6 +44035,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --demo-meet     seed a worked championship to click through
   python3 order_portal.py --empty         wipe it and leave one administrator, nothing else
   python3 order_portal.py --setup         prepare the database and exit, without serving
+  python3 order_portal.py --home DIR      keep the database and settings in DIR
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
