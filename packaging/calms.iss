@@ -257,16 +257,18 @@ begin
   WriteSettingsFile;
   WriteBackupScript;
 
-  { Create the administrator and nothing else. The password reaches the program
+  { Prepare the database and create the administrator. --setup, never --empty:
+    --empty wipes and then serves, so an upgrade would take the championship
+    with it and this step would never return. The password reaches the program
     as an environment variable belonging to this one short-lived process, so it
     is never written to the registry or left in a file. }
   Command := '/C set "PORTAL_DB=' + Data + '\portal.db" && ' +
              'set "PORTAL_ADMIN_EMAIL=' + AdminPage.Values[0] + '" && ' +
              'set "PORTAL_ADMIN_PASSWORD=' + AdminPage.Values[1] + '" && ' +
-             '"' + Exe + '" --empty';
+             '"' + Exe + '" --setup';
   if not Exec(ExpandConstant('{cmd}'), Command, '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    MsgBox('Could not create the administrator account. You can run' + #13#10 +
-           Exe + ' --empty' + #13#10 + 'from a command prompt afterwards.', mbError, MB_OK);
+    MsgBox('Could not prepare the database. You can run' + #13#10 +
+           Exe + ' --setup' + #13#10 + 'from a command prompt afterwards.', mbError, MB_OK);
 
   { Start on boot, as SYSTEM, with nobody logged in. A scheduled task does this
     without a third-party service wrapper, which keeps the installer to one

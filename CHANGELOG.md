@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,561**. The dependency list
+The file started at **1,230 lines** and is now **44,636**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,31 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The installer hung, and what it was about to do was worse — 1,255 checks
+The first real install stopped on *Installing* and stayed there. The installer
+ran `calms.exe --empty` and waited for it, and `--empty` does not come back:
+it prepares a database and then starts serving, which is exactly right at a
+desk and a hang inside an installer. The evidence had been in front of me for
+days — every local run of `--empty` had to be killed by a timeout.
+
+Underneath it was the worse bug. `--empty` means *start over*, so it calls
+`init_db(reset=True)`, which deletes the database file. The installer called
+it on every install, so running the installer again to upgrade would have
+deleted the championship — silently, at the moment somebody thought they were
+being careful by updating. Nobody would have found that until it had already
+happened.
+
+`--setup` is the command an installer should have had: it brings the schema up
+to date, creates an administrator only when there is nobody at all, never
+wipes, and exits. The installer calls that now.
+
+Five checks hold it there, and they are the kind worth having. One runs
+`--setup` under a timeout and fails if it does not come back, because "it
+hangs" is not something a return code tells you. The others put a championship
+into the database, run `--setup` again the way an upgrade would, and assert the
+championship is still there. Making `--setup` destructive on purpose turns two
+of them red; that is what the suite is for.
 
 ### Thai in a console that cannot carry it — 1,250 checks
 The first build on the Windows runner went red, and what it caught was worth

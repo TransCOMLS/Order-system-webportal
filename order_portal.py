@@ -4015,6 +4015,24 @@ def seed_admin_only(conn, quiet=False):
     print(f"  The price list has {items} service(s); everything else is yours to create.")
 
 
+def setup_installation(conn, quiet=False):
+    """Make an installation ready to serve, and change nothing it need not.
+
+    What an installer wants, and the opposite of --empty in the one way that
+    matters: it never wipes. Somebody running the installer again to upgrade
+    has to find their championship where they left it, because that is the
+    mistake in this area nobody can undo. So the schema is brought up to date
+    and an administrator is created only when there is nobody at all.
+    """
+    existing = conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+    if existing:
+        if not quiet:
+            print(f"Ready. {existing} account(s) are already here, so nothing was changed.")
+        return False
+    seed_admin_only(conn, quiet=quiet)
+    return True
+
+
 def seed_demo_data(conn, quiet=False):
     today = date.today()
 
@@ -43793,6 +43811,53 @@ def run_selftest():
         check("and refused before anything is written",
               f'"Hotel": "{thai["Hotel"]}"' in copy_path.read_text(encoding="utf-8"))
 
+        # --- what an installer runs ---------------------------------------
+        # An installer runs a command and waits for it, so the command has to
+        # come back. --empty prepares and then serves, which is right at a
+        # desk and a hung installer on somebody's machine. And an installer
+        # is run again to upgrade, so it must not wipe: that is the one
+        # mistake here nobody can undo.
+        def run_setup(db_file, **extra):
+            return subprocess.run(
+                [sys.executable, str(copy_path), "--setup"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=180,
+                env=dict(os.environ, PORTAL_DB=str(db_file),
+                         PORTAL_ADMIN_EMAIL="installer@example.org",
+                         PORTAL_ADMIN_PASSWORD="an-installer-password", **extra))
+
+        fresh = workdir / "installed.db"
+        try:
+            first = run_setup(fresh)
+            came_back = True
+        except subprocess.TimeoutExpired:
+            first, came_back = None, False
+        check("--setup prepares a database and comes back rather than serving", came_back
+              and first.returncode == 0, first.stdout + first.stderr if first else "it never exited")
+        if came_back:
+            installed = connect_db(fresh)
+            check("and leaves exactly one administrator to sign in with",
+                  [dict(r) for r in installed.execute(
+                      "SELECT email, role FROM users")] == [
+                      {"email": "installer@example.org", "role": "admin"}])
+            check("and the price list, which comes with the schema",
+                  installed.execute("SELECT COUNT(*) AS n FROM catalogue_items"
+                                    ).fetchone()["n"] == len(CATALOGUE_SEED))
+            # Now the upgrade: a second run over a database with a
+            # championship in it has to leave every row of it alone.
+            installed.execute("INSERT INTO competitions (name, status) VALUES (?, 'open')",
+                              ("A championship somebody is running",))
+            installed.commit()
+            installed.close()
+            again = run_setup(fresh)
+            check("running it again — an upgrade — changes nothing",
+                  again.returncode == 0 and "nothing was changed" in again.stdout, again.stdout)
+            reopened = connect_db(fresh)
+            check("and the championship is still there afterwards",
+                  reopened.execute("SELECT COUNT(*) AS n FROM competitions").fetchone()["n"] == 1
+                  and reopened.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"] == 1)
+            reopened.close()
+
         # --- pages ------------------------------------------------------------------
         for path in PAGES:
             res = client.get(path)
@@ -43926,6 +43991,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --selftest      run the end-to-end test suite and exit
   python3 order_portal.py --demo-meet     seed a worked championship to click through
   python3 order_portal.py --empty         wipe it and leave one administrator, nothing else
+  python3 order_portal.py --setup         prepare the database and exit, without serving
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
@@ -44459,6 +44525,7 @@ def parse_args(argv):
     options = {"reset": "--reset" in argv, "selftest": "--selftest" in argv,
                "demo_meet": "--demo-meet" in argv, "empty": "--empty" in argv,
                "i18n_report": "--i18n-report" in argv,
+               "setup": "--setup" in argv,
                "i18n_export": None, "i18n_import": None,
                # An installed copy is told where to listen by its settings
                # file; a command line still wins over both.
@@ -44515,6 +44582,14 @@ if __name__ == "__main__":
         sys.exit(i18n_export(opts["i18n_export"]))
     if opts["i18n_import"]:
         sys.exit(i18n_import(opts["i18n_import"]))
+    if opts["setup"]:
+        # An installer runs this and waits for it, so it has to come back.
+        # --empty prepares and then serves, which is right at a desk and a
+        # hang in an installer.
+        init_db(reset=False, seed=False)
+        with app.app_context():
+            setup_installation(db())
+        sys.exit(0)
     if opts["empty"]:
         # --empty always starts over. Adding an administrator to a database that
         # already has people in it is not what anybody means by empty.
