@@ -4,3 +4,10 @@ portal.db
 instance/
 .venv/
 venv/
+
+# Packaging — build output, and the settings file an installed copy writes
+# (it holds the mail password, so it never belongs in a repository).
+build/
+dist/
+Output/
+calms.env

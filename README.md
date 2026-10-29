@@ -1718,6 +1718,50 @@ still carry their attributes, and still count in the revenue report under a
 If you are starting from `--empty` this never arises, and the constraint is
 three words of history in a file that has plenty of it.
 
+## Running it on a Windows machine
+
+`packaging/` turns this file into an installer that makes a Windows computer
+the machine the rest of a venue talks to. Nobody needs a Windows machine to
+build it: `.github/workflows/windows-installer.yml` builds on GitHub's own
+Windows runner on every push, and the result is on the run's Artifacts page.
+Push a tag like `v1.0.0` and it is attached to a Release as well.
+
+| File | What it is |
+|---|---|
+| `packaging/calms.spec` | PyInstaller: one file in, `dist/calms.exe` out |
+| `packaging/calms.iss` | Inno Setup: the wizard, the service, the firewall rule |
+| `packaging/README-TH.md` | The Thai guide for whoever installs it at the venue |
+| `packaging/requirements-build.txt` | What a build machine needs |
+
+Three things change when this runs frozen rather than from source, all of them
+in `installation_dir()`, `signing_key()` and `load_settings_file()`:
+
+**Where the data goes.** From source, beside this file. Frozen, in
+`C:\ProgramData\CALMS`, because PyInstaller unpacks itself into a temporary
+folder that Windows deletes on exit — a database written beside the executable
+is gone the moment somebody closes the program.
+
+**Where the signing key comes from.** `PORTAL_SECRET_KEY` still wins. Without
+it, a packaged build mints one on first run and keeps it beside the database,
+so no two installations share a key and tokens survive a restart. From source,
+the development key, with the warning it has always printed.
+
+**Where the settings come from.** A Windows service has no shell to export
+environment variables in, so an installed copy reads `KEY=VALUE` lines from
+`calms.env` beside its database. Anything already in the real environment wins
+over the file, and a command-line flag wins over both.
+
+The installer registers a Scheduled Task rather than a Windows service, which
+avoids bundling a service wrapper and keeps the download to one file. It opens
+the port only when asked to be reachable, and the uninstaller takes the task
+and the firewall rule away again.
+
+Two things it cannot fix. An unsigned installer makes Windows show
+*Windows protected your PC* until somebody buys a code-signing certificate.
+And a LAN install speaks plain HTTP: passwords and passport numbers cross the
+venue's wifi unencrypted unless the Cloudflare Tunnel option is used, which is
+also the only way anybody outside the building can reach it.
+
 ## Not yet built
 
 

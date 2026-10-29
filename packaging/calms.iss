@@ -1,0 +1,305 @@
+; Inno Setup script for CALMS.
+;
+;   iscc /DAppVersion=1.0.0 packaging\calms.iss   ->  Output\CALMS-Setup-1.0.0.exe
+;
+; It expects dist\calms.exe to exist already; build that first with
+; pyinstaller --clean --noconfirm packaging\calms.spec
+;
+; What this installer is for: turning a computer into the machine the rest of
+; the venue talks to. So it does the four things somebody would otherwise have
+; to remember — keep the data somewhere writable that survives an upgrade,
+; give the installation its own signing key, start on boot without anybody
+; logging in, and open the port — and then tells them the one address other
+; computers need.
+
+#ifndef AppVersion
+  #define AppVersion "0.0.0-dev"
+#endif
+
+#define AppName      "CALMS"
+#define AppFullName  "Competition, Accommodation, Logistic Management System"
+#define AppExe       "calms.exe"
+#define TaskName     "CALMS Portal"
+
+[Setup]
+AppId={{8E4C1C2A-6A1F-4C6E-9E8B-3C2A7D5F10B4}
+AppName={#AppName}
+AppVerName={#AppName} {#AppVersion}
+AppVersion={#AppVersion}
+VersionInfoVersion=0.0.0
+AppPublisher=TransCOM Language Service
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+OutputDir=..\Output
+OutputBaseFilename={#AppName}-Setup-{#AppVersion}
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+; The service runs as SYSTEM, writes under ProgramData and opens a firewall
+; port. All three need an administrator, so ask once, at the start.
+PrivilegesRequired=admin
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayName={#AppName} {#AppVersion}
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[Files]
+Source: "..\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "README-TH.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
+
+[Icons]
+Name: "{group}\Open {#AppName}"; Filename: "{code:LocalUrl}"
+Name: "{group}\Data folder"; Filename: "{code:GetDataDir}"
+Name: "{group}\Start the service"; Filename: "schtasks.exe"; Parameters: "/Run /TN ""{#TaskName}"""
+Name: "{group}\Stop the service"; Filename: "schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""
+Name: "{group}\Back up the data now"; Filename: "{app}\backup.cmd"
+Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
+
+[UninstallRun]
+; Leave the machine as it was found: no task, no firewall hole.
+Filename: "schtasks.exe"; Parameters: "/End /TN ""{#TaskName}"""; Flags: runhidden; RunOnceId: "StopTask"
+Filename: "schtasks.exe"; Parameters: "/Delete /TN ""{#TaskName}"" /F"; Flags: runhidden; RunOnceId: "DropTask"
+Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#AppName}"""; Flags: runhidden; RunOnceId: "DropRule"
+
+[Code]
+var
+  DataPage: TInputDirWizardPage;
+  ReachPage: TInputOptionWizardPage;
+  PortPage: TInputQueryWizardPage;
+  AdminPage: TInputQueryWizardPage;
+  HostPage: TInputQueryWizardPage;
+  DoneAddress: String;
+
+function GetDataDir(Param: String): String;
+begin
+  Result := DataPage.Values[0];
+end;
+
+{ Reach: 0 = this computer only, 1 = this network, 2 = also from outside }
+function Reach: Integer;
+begin
+  if ReachPage.Values[2] then Result := 2
+  else if ReachPage.Values[1] then Result := 1
+  else Result := 0;
+end;
+
+function BindAddress: String;
+begin
+  if Reach = 0 then Result := '127.0.0.1' else Result := '0.0.0.0';
+end;
+
+function LocalUrl(Param: String): String;
+begin
+  Result := 'http://localhost:' + PortPage.Values[0] + '/';
+end;
+
+{ The address other computers on this network type. Asking Windows for the
+  machine's own name is steadier than guessing which of several adapters
+  carries the venue's network. }
+function NetworkUrl: String;
+var
+  Name: String;
+begin
+  Name := GetComputerNameString;
+  if Name = '' then Name := 'this-computer';
+  Result := 'http://' + Lowercase(Name) + ':' + PortPage.Values[0] + '/';
+end;
+
+procedure InitializeWizard;
+begin
+  DataPage := CreateInputDirPage(wpSelectDir,
+    'Where the championship data is kept',
+    'This is separate from the program, on purpose.',
+    'Entries, results, payments and uploaded files are written here. It stays' + #13#10 +
+    'behind when you uninstall or upgrade, and it is the folder to back up.',
+    False, '');
+  DataPage.Add('');
+  DataPage.Values[0] := ExpandConstant('{commonappdata}\CALMS');
+
+  ReachPage := CreateInputOptionPage(DataPage.ID,
+    'Who can reach this system?',
+    'You can change this later from the data folder.',
+    'This computer becomes the server. Choose who is allowed to talk to it.',
+    True, False);
+  ReachPage.Add('This computer only — for trying it out. Nobody else can connect.');
+  ReachPage.Add('Computers on this network — everyone at the venue. A firewall rule is added.');
+  ReachPage.Add('Also from outside, over the internet — needs Cloudflare Tunnel, set up afterwards.');
+  ReachPage.SelectedValueIndex := 1;
+
+  PortPage := CreateInputQueryPage(ReachPage.ID,
+    'Port', 'Which port should it listen on?',
+    'Leave this alone unless something else on this computer already uses it.');
+  PortPage.Add('Port:', False);
+  PortPage.Values[0] := '5000';
+
+  HostPage := CreateInputQueryPage(PortPage.ID,
+    'Name this system',
+    'The address people type from outside the venue.',
+    'The certificate comes from Cloudflare and every browser already trusts it.' + #13#10 +
+    'You do not need a self-signed certificate, and should not use one.' + #13#10 +
+    'Leave this blank to set the tunnel up later.');
+  HostPage.Add('Hostname:', False);
+  HostPage.Values[0] := '';
+
+  AdminPage := CreateInputQueryPage(HostPage.ID,
+    'Create the administrator',
+    'This is the only account that exists at first.',
+    'Everyone else is added from inside the system. Write the password down' + #13#10 +
+    'now: nothing here can read it back to you afterwards.');
+  AdminPage.Add('Email address:', False);
+  AdminPage.Add('Password:', True);
+  AdminPage.Add('Confirm password:', True);
+  AdminPage.Values[0] := 'admin@' + Lowercase(GetComputerNameString) + '.local';
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  { Only ask for a hostname if they asked to be reachable from outside. }
+  Result := (PageID = HostPage.ID) and (Reach <> 2);
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Port: Integer;
+begin
+  Result := True;
+  if CurPageID = PortPage.ID then
+  begin
+    Port := StrToIntDef(PortPage.Values[0], -1);
+    if (Port < 1) or (Port > 65535) then
+    begin
+      MsgBox('A port is a number between 1 and 65535.', mbError, MB_OK);
+      Result := False;
+    end;
+  end
+  else if CurPageID = AdminPage.ID then
+  begin
+    if Pos('@', AdminPage.Values[0]) = 0 then
+    begin
+      MsgBox('That does not look like an email address. It is the name this' + #13#10 +
+             'administrator signs in with.', mbError, MB_OK);
+      Result := False;
+    end
+    else if Length(AdminPage.Values[1]) < 8 then
+    begin
+      MsgBox('Give the administrator a password of at least 8 characters.', mbError, MB_OK);
+      Result := False;
+    end
+    else if AdminPage.Values[1] <> AdminPage.Values[2] then
+    begin
+      MsgBox('The two passwords are not the same.', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
+end;
+
+procedure WriteSettingsFile;
+var
+  Lines: TArrayOfString;
+  Count: Integer;
+begin
+  SetArrayLength(Lines, 12);
+  Count := 0;
+  Lines[Count] := '# CALMS settings. One KEY=VALUE per line, # starts a comment.'; Count := Count + 1;
+  Lines[Count] := '# Written by the installer; edit it and restart the service to change a setting.'; Count := Count + 1;
+  Lines[Count] := '# Anything set in the real environment wins over this file.'; Count := Count + 1;
+  Lines[Count] := ''; Count := Count + 1;
+  Lines[Count] := 'PORTAL_HOST=' + BindAddress; Count := Count + 1;
+  Lines[Count] := 'PORTAL_PORT=' + PortPage.Values[0]; Count := Count + 1;
+  if (Reach = 2) and (HostPage.Values[0] <> '') then
+  begin
+    Lines[Count] := 'PORTAL_BASE_URL=https://' + HostPage.Values[0]; Count := Count + 1;
+  end
+  else
+  begin
+    Lines[Count] := '# PORTAL_BASE_URL=https://calms.example.org'; Count := Count + 1;
+  end;
+  Lines[Count] := ''; Count := Count + 1;
+  Lines[Count] := '# Mail. Until a host is set, notifications stay inside the system.'; Count := Count + 1;
+  Lines[Count] := '# PORTAL_SMTP_HOST='; Count := Count + 1;
+  Lines[Count] := '# PORTAL_SMTP_USER='; Count := Count + 1;
+  Lines[Count] := '# PORTAL_SMTP_PASSWORD='; Count := Count + 1;
+  SetArrayLength(Lines, Count);
+  SaveStringsToFile(DataPage.Values[0] + '\calms.env', Lines, False);
+end;
+
+procedure WriteBackupScript;
+var
+  Lines: TArrayOfString;
+begin
+  SetArrayLength(Lines, 9);
+  Lines[0] := '@echo off';
+  Lines[1] := 'rem Copy the database somewhere dated. SQLite in WAL mode is safe to copy';
+  Lines[2] := 'rem while the service runs, as long as the -wal file goes with it.';
+  Lines[3] := 'set STAMP=%DATE:/=-%_%TIME::=-%';
+  Lines[4] := 'set STAMP=%STAMP: =0%';
+  Lines[5] := 'md "' + DataPage.Values[0] + '\backups" 2>nul';
+  Lines[6] := 'copy /Y "' + DataPage.Values[0] + '\portal.db*" "' + DataPage.Values[0] + '\backups\"';
+  Lines[7] := 'echo Backed up to ' + DataPage.Values[0] + '\backups';
+  Lines[8] := 'pause';
+  SaveStringsToFile(ExpandConstant('{app}') + '\backup.cmd', Lines, False);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
+  Exe, Data, Port, Command: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  Data := DataPage.Values[0];
+  Port := PortPage.Values[0];
+
+  ForceDirectories(Data);
+  WriteSettingsFile;
+  WriteBackupScript;
+
+  { Create the administrator and nothing else. The password reaches the program
+    as an environment variable belonging to this one short-lived process, so it
+    is never written to the registry or left in a file. }
+  Command := '/C set "PORTAL_DB=' + Data + '\portal.db" && ' +
+             'set "PORTAL_ADMIN_EMAIL=' + AdminPage.Values[0] + '" && ' +
+             'set "PORTAL_ADMIN_PASSWORD=' + AdminPage.Values[1] + '" && ' +
+             '"' + Exe + '" --empty';
+  if not Exec(ExpandConstant('{cmd}'), Command, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    MsgBox('Could not create the administrator account. You can run' + #13#10 +
+           Exe + ' --empty' + #13#10 + 'from a command prompt afterwards.', mbError, MB_OK);
+
+  { Start on boot, as SYSTEM, with nobody logged in. A scheduled task does this
+    without a third-party service wrapper, which keeps the installer to one
+    file and one thing to trust. }
+  Command := '/Create /TN "{#TaskName}" /TR "\"' + Exe + '\" --host ' + BindAddress +
+             ' --port ' + Port + '" /SC ONSTART /RU SYSTEM /RL HIGHEST /F';
+  Exec('schtasks.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Exec('schtasks.exe', '/Run /TN "{#TaskName}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+
+  if Reach >= 1 then
+  begin
+    Command := 'advfirewall firewall add rule name="{#AppName}" dir=in action=allow' +
+               ' protocol=TCP localport=' + Port + ' profile=private,domain';
+    Exec('netsh.exe', Command, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
+
+  if Reach = 0 then
+    DoneAddress := LocalUrl('')
+  else if (Reach = 2) and (HostPage.Values[0] <> '') then
+    DoneAddress := 'https://' + HostPage.Values[0] + '/'
+  else
+    DoneAddress := NetworkUrl;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpFinished then
+  begin
+    WizardForm.FinishedLabel.Caption :=
+      '{#AppName} is running.' + #13#10 + #13#10 +
+      'Other computers open:' + #13#10 + '    ' + DoneAddress + #13#10 + #13#10 +
+      'On this computer you can also use ' + LocalUrl('') + #13#10 + #13#10 +
+      'Sign in as ' + AdminPage.Values[0] + '. The data is in' + #13#10 +
+      '    ' + DataPage.Values[0];
+  end;
+end;

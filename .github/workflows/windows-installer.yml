@@ -1,0 +1,97 @@
+name: Windows installer
+
+# Builds CALMS-Setup-<version>.exe on a Windows machine, because PyInstaller
+# cannot cross-compile: a Windows executable has to be made on Windows. Nobody
+# needs a Windows machine of their own for this — GitHub provides one.
+#
+# Every push builds an installer you can download from the run's Artifacts.
+# Pushing a tag like v1.0.0 also attaches it to a Release.
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build requirements
+        run: pip install -r packaging/requirements-build.txt
+
+      - name: Work out the version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $v = "0.0.$env:GITHUB_RUN_NUMBER-dev"
+          }
+          "value=$v" >> $env:GITHUB_OUTPUT
+          "Building $v"
+
+      # The suite is the same 1,250 checks that run everywhere else. An
+      # installer built from a red commit is worse than no installer.
+      - name: Run the self-test
+        run: python order_portal.py --selftest
+
+      - name: Build the executable
+        run: pyinstaller --clean --noconfirm packaging/calms.spec
+
+      - name: Check the executable starts and serves
+        shell: pwsh
+        run: |
+          $env:PORTAL_DB = "$PWD\ci.db"
+          $env:PORTAL_SECRET_KEY = "ci-only-not-a-real-key"
+          $env:PORTAL_FX_TIMEOUT = "1"
+          $p = Start-Process -FilePath "dist\calms.exe" `
+               -ArgumentList "--port","5000","--host","127.0.0.1" `
+               -PassThru -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Seconds 2
+            try {
+              $r = Invoke-WebRequest "http://127.0.0.1:5000/api/health" -UseBasicParsing -TimeoutSec 5
+              if ($r.StatusCode -eq 200) { $ok = $true; break }
+            } catch { }
+          }
+          # The database must be the one we named, not a temp folder the
+          # bootloader deletes on exit. That bug is invisible until somebody
+          # closes the program and a championship goes with it.
+          $landed = Test-Path "$PWD\ci.db"
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "the packaged executable never answered /api/health" }
+          if (-not $landed) { throw "the packaged executable did not write its database where it was told" }
+          "the packaged executable serves, and its database landed in the right place"
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build the installer
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.version.outputs.value }} packaging\calms.iss
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CALMS-Setup-${{ steps.version.outputs.value }}
+          path: Output/*.exe
+          if-no-files-found: error
+
+      - name: Attach it to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Output/*.exe

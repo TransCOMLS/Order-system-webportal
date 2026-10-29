@@ -1,0 +1,7 @@
+# What a Windows build machine needs. The application itself still asks for
+# nothing but Flask and PyJWT; waitress is the server a packaged copy runs on,
+# and PyInstaller is only ever a build-time tool.
+Flask>=3.0,<4
+PyJWT>=2.7,<3
+waitress>=3.0,<4
+pyinstaller>=6.6,<7

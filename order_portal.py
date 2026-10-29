@@ -78,12 +78,98 @@ from flask import (Flask, Response, g, has_app_context, has_request_context,
 # Config
 # --------------------------------------------------------------------------
 
-BASE_DIR = Path(__file__).resolve().parent
+def installation_dir():
+    """Where this installation keeps the things it writes.
+
+    From source that is the folder holding this file. Frozen into a Windows
+    executable it must not be: PyInstaller unpacks itself into a temporary
+    folder that Windows deletes when the program exits, so a database written
+    beside the executable is gone the moment somebody closes it. A packaged
+    build keeps its data in ProgramData, which is writable by the service,
+    survives an upgrade, and is where an administrator looks for a backup.
+    """
+    if getattr(sys, "frozen", False):
+        shared = os.environ.get("PROGRAMDATA")
+        folder = Path(shared) / "CALMS" if shared else Path(sys.executable).resolve().parent
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    return Path(__file__).resolve().parent
+
+
+BASE_DIR = installation_dir()
+
+
+def load_settings_file(folder):
+    """Read settings a packaged install keeps in a file beside its database.
+
+    A Windows service has no shell to export environment variables in, and
+    putting a mail password in the registry so the whole machine can read it is
+    not an improvement. So an installed build reads KEY=VALUE lines from
+    calms.env: one per line, # starts a comment, quotes around a value are
+    optional. Anything already set in the real environment wins, so a command
+    line, a test, or a container always overrides the file.
+    """
+    path = folder / "calms.env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return path, 0
+    taken = 0
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+            taken += 1
+    return path, taken
+
+
+SETTINGS_FILE, SETTINGS_TAKEN = load_settings_file(BASE_DIR)
+
 DB_PATH = Path(os.environ.get("PORTAL_DB") or (BASE_DIR / "portal.db"))
 DEV_SECRET_KEY = "dev-secret-change-me-before-you-deploy-this"
-JWT_SECRET_KEY = os.environ.get("PORTAL_SECRET_KEY") or DEV_SECRET_KEY
+
+
+def signing_key():
+    """The key this installation signs tokens with, and where it came from.
+
+    PORTAL_SECRET_KEY wins. Failing that, a packaged build makes one on first
+    run and keeps it beside the database, so tokens survive a restart and no
+    two installations share a key. From source with neither, the development
+    key, which the start-up banner complains about.
+    """
+    from_env = os.environ.get("PORTAL_SECRET_KEY")
+    if from_env:
+        return from_env, "environment"
+    if getattr(sys, "frozen", False):
+        keyfile = BASE_DIR / "secret.key"
+        try:
+            existing = keyfile.read_text(encoding="utf-8").strip() if keyfile.exists() else ""
+            if existing:
+                return existing, "file"
+            minted = secrets.token_urlsafe(48)
+            keyfile.write_text(minted, encoding="utf-8")
+            try:                      # readable by the service account alone
+                os.chmod(keyfile, 0o600)
+            except OSError:
+                pass
+            return minted, "generated"
+        except OSError:
+            pass
+    return DEV_SECRET_KEY, "development"
+
+
+JWT_SECRET_KEY, JWT_SECRET_SOURCE = signing_key()
 TOKEN_TTL_HOURS = int(os.environ.get("PORTAL_TOKEN_TTL") or 12)
 PBKDF2_ITERATIONS = 200_000
+# How long a writer waits for the database before giving up on a busy moment.
+SQLITE_BUSY_SECONDS = float(os.environ.get("PORTAL_DB_TIMEOUT") or 10)
+# Request threads when served by waitress. A venue is tens of people, not tens
+# of thousands, and SQLite is happier with a bounded number of writers.
+SERVER_THREADS = int(os.environ.get("PORTAL_THREADS") or 12)
 
 DEFAULT_CURRENCY = "THB"          # legacy single-service orders
 CATALOGUE_CURRENCY = "USD"        # the published service price list is in USD
@@ -3759,9 +3845,17 @@ def is_staff(user):
 # --------------------------------------------------------------------------
 
 def connect_db(path=None):
-    conn = sqlite3.connect(path or DB_PATH)
+    conn = sqlite3.connect(path or DB_PATH, timeout=SQLITE_BUSY_SECONDS)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # A championship is a room of people writing at once. SQLite's default
+    # journal makes one writer block every reader, and with no busy timeout a
+    # second writer does not queue — it raises "database is locked" and the
+    # person loses what they typed. WAL lets readers carry on through a write;
+    # the timeout makes a writer wait its turn instead of failing.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute(f"PRAGMA busy_timeout = {int(SQLITE_BUSY_SECONDS * 1000)}")
+    conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 
 
@@ -43799,7 +43893,7 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
   python3 order_portal.py --port 8080     serve on another port
   python3 order_portal.py --host 0.0.0.0  listen on every interface
-  python3 order_portal.py --no-debug      no reloader or debugger
+  python3 order_portal.py --debug         reloader and debugger, for development only
   python3 order_portal.py --no-fx         don't fetch exchange rates in the background
   python3 order_portal.py --no-email      don't start the mail sender
 
@@ -44328,7 +44422,11 @@ def parse_args(argv):
                "demo_meet": "--demo-meet" in argv, "empty": "--empty" in argv,
                "i18n_report": "--i18n-report" in argv,
                "i18n_export": None, "i18n_import": None,
-               "host": "127.0.0.1", "port": 5000, "debug": "--no-debug" not in argv,
+               # An installed copy is told where to listen by its settings
+               # file; a command line still wins over both.
+               "host": os.environ.get("PORTAL_HOST") or "127.0.0.1",
+               "port": int(os.environ.get("PORTAL_PORT") or 5000),
+               "debug": "--debug" in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
     # --i18n-export may be given without a filename; --i18n-import may not,
     # because there is no sensible guess at which file somebody was sent back.
@@ -44345,6 +44443,28 @@ def parse_args(argv):
                 raise SystemExit(f"{flag} needs a value")
             options[key] = cast(argv[index + 1])
     return options
+
+
+def serve(host, port, debug):
+    """Hand the app to whatever server this installation actually has.
+
+    Flask's own server is for development and says so on every start. A
+    packaged build ships waitress, which is pure Python, runs on Windows, and
+    serves more than one person at a time. Running from source without it
+    still works — the warning is there so nobody runs a championship on the
+    development server by accident.
+    """
+    if debug:
+        app.run(debug=True, host=host, port=port)
+        return
+    try:
+        from waitress import serve as waitress_serve
+    except ImportError:
+        print("! waitress is not installed, so this is Flask's development server. "
+              "Fine for a look; install waitress before anybody relies on it.")
+        app.run(debug=False, host=host, port=port, threaded=True)
+        return
+    waitress_serve(app, host=host, port=port, threads=SERVER_THREADS)
 
 
 if __name__ == "__main__":
@@ -44376,8 +44496,12 @@ if __name__ == "__main__":
             if not db().execute("SELECT 1 FROM competitions LIMIT 1").fetchone():
                 print("No competition on file. Run with --demo-meet for a worked championship "
                       "to click through.")
-    if JWT_SECRET_KEY == DEV_SECRET_KEY:
+    if SETTINGS_TAKEN:
+        print(f"Settings: {SETTINGS_TAKEN} read from {SETTINGS_FILE}")
+    if JWT_SECRET_SOURCE == "development":
         print("! Using the built-in development signing key — set PORTAL_SECRET_KEY before deploying.")
+    elif JWT_SECRET_SOURCE == "generated":
+        print(f"Signing key: generated for this installation, kept in {BASE_DIR / 'secret.key'}")
     # Flask's reloader runs this file twice; only the serving process polls.
     if opts["fx_updater"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         if start_fx_updater():
@@ -44396,4 +44520,4 @@ if __name__ == "__main__":
             print("Email: no SMTP host set — notifications stay inside the portal.")
     print(f"{SYSTEM['short']} on http://{opts['host']}:{opts['port']}  "
           f"(database: {DB_PATH})")
-    app.run(debug=opts["debug"], host=opts["host"], port=opts["port"])
+    serve(opts["host"], opts["port"], opts["debug"])

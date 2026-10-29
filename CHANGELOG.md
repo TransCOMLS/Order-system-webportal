@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,399**. The dependency list
+The file started at **1,230 lines** and is now **44,523**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,44 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### An installer, and the three things that break when you freeze a script — 1,250 checks
+This now builds into `CALMS-Setup-<version>.exe`: a Windows machine runs the
+installer, answers five questions, and becomes the server the rest of the
+venue talks to. The build happens on GitHub's Windows runner, because
+PyInstaller cannot cross-compile and nobody should need a Windows machine of
+their own to make one.
+
+Being one file with every page inlined as a string turned out to be the thing
+that made this easy — there is no templates folder and no static tree to
+collect, so the PyInstaller spec has no `datas` at all. What was not easy was
+what a frozen script gets wrong:
+
+**It writes its database into a folder Windows deletes.** `BASE_DIR` was
+`Path(__file__).parent`, which under PyInstaller is the temporary folder the
+bootloader unpacks into and removes on exit. A championship would have
+survived exactly until somebody closed the program. Frozen builds now keep
+their data in ProgramData, and the CI step that starts the packaged executable
+asserts the database landed where it was told, because this is not a bug you
+notice by looking.
+
+**It has no shell to be configured from.** A service started by the task
+scheduler inherits nothing, so an installed copy reads `KEY=VALUE` lines from
+`calms.env` beside its database — the real environment still wins over the
+file, and a command-line flag over both.
+
+**It shares a signing key with every other copy.** A packaged build now mints
+its own on first run and keeps it beside the database.
+
+Two older entries on the problem list closed on the way. SQLite ran on the
+default journal with no busy timeout, which means one writer blocks every
+reader and a second writer does not queue — it raises *database is locked* and
+the person loses what they typed. It opens in WAL with a timeout now. And the
+debugger was opt-out: forget `--no-debug` and Werkzeug's console is on a
+machine other people can reach. It is `--debug` now, and off unless asked for.
+A packaged copy serves through waitress rather than Flask's development
+server; the application's own dependency list is still Flask and PyJWT, since
+waitress is imported only if it is there.
 
 ### CALMS — 1,250 checks
 The portal is now the **Competition, Accommodation, Logistic Management
