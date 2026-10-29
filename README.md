@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,283 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,291 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1756,6 +1756,25 @@ avoids bundling a service wrapper and keeps the download to one file. It opens
 the port only when asked to be reachable, and the uninstaller takes the task
 and the firewall rule away again.
 
+**The wizard is the only part of this most people see.** It is drawn in the
+system's own teal — the setup file, the panel beside Welcome and Finished, and
+the mark in the corner of every other page all come out of
+`packaging/make_icon.py`, from the same rounded square and waves as the program
+icon, as BMP because that is what Inno Setup reads. Modern wizard style had
+quietly dropped the welcome page, which is the one place that says this
+computer becomes the server everyone else depends on; it is shown again, saying
+that. The port sits beside the access question rather than on a page of its
+own, being the other half of the same question. The installing page says what
+it is doing rather than listing filenames.
+
+**What it does besides copying files.** A scheduled task to start on boot, the
+firewall rule, a signing key minted for this installation, the administrator,
+and a nightly backup at 03:00 — each run into its own dated folder, the most
+recent thirty kept, quiet when the scheduler runs it and interactive when a
+person does. When the answer was anything but *this computer only* it also
+holds the power settings open, because a server that falls asleep takes the
+venue with it; a machine only serving itself keeps its battery.
+
 **Stopping it is not ending the task.** A PyInstaller onefile build unpacks
 itself and then re-runs the *same* path as a second process, so `calms.exe` is
 open twice over. `schtasks /End` takes the first and leaves the second holding
@@ -1789,6 +1808,15 @@ than assuming 5000, so a rule is never opened on a port nothing answers on.
 Installing over the top asks the same question, opened on the current answer,
 and applies it through the same command — because `calms.env` is deliberately
 left alone on an upgrade, rewriting the file is not available.
+
+**The finish page offers only an address that answers.** Choosing *also from
+outside* and typing a name used to put that name up as the address other
+computers open. Nothing is listening there: this installer does not build the
+Cloudflare Tunnel, and the name only reaches `calms.env` so that links in email
+point somewhere sensible once one exists. Somebody followed that screen and
+found nothing. The last page now shows the network address, which works today,
+and says separately that the public name does not answer yet and what is
+missing; the option and the hostname page say the same in their own words.
 
 **The name it answers to is a separate question from who may reach it**, and
 it arrives later: choosing to be reachable from outside is a decision somebody
@@ -1828,7 +1856,7 @@ and both the manual and `--access internet` say so.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,283 checks: signup for both account types (and that signup
+database and runs 1,291 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

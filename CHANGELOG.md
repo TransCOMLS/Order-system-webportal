@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,909**. The dependency list
+The file started at **1,230 lines** and is now **44,942**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,56 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The wizard, drawn before it was built — 1,291 checks
+The installer was drawn on paper before it existed, and the built one had
+drifted from the drawing. This closes the gap, and the sharpest thing it
+closes is not visual.
+
+Choosing *also from outside* and typing a name put that name on the finish
+page as the address other computers open. Nothing answers there. This
+installer does not build the Cloudflare Tunnel; the name only reaches
+`calms.env` so that links in email point somewhere sensible once a tunnel
+exists. Somebody read that screen, typed the name, and found nothing — which
+is exactly what the screen deserved. The last page now shows the address that
+works today and says separately that the public name does not answer yet and
+what is missing. The option and the hostname page say the same in their own
+words, and the hostname page no longer opens with reassurance about
+certificates before it has admitted that nothing is listening.
+
+Design. The setup file, the panel beside Welcome and Finished, and the mark in
+the corner of every other page are drawn by `make_icon.py` in the system's own
+teal, from the same rounded square and waves as the program icon, written as
+BMP because that is what Inno Setup reads. Modern wizard style had quietly
+dropped the welcome page — the one place that says this computer becomes the
+server everyone else depends on — so it is shown again, saying that. The port
+moved onto the access page, being the other half of how other computers reach
+this one; a page asking a single number is a page people click past. The
+installing page says what it is doing instead of listing filenames, and the
+last page offers to open the system.
+
+Function the drawing promised and the build did not have: a nightly backup at
+03:00, because a backup nobody remembers to take is not one; and the power
+settings held open when the machine is serving others, because a server that
+falls asleep takes the venue with it — not when it is only serving itself, so
+a laptop keeps its battery.
+
+`backup.cmd` worked out a timestamp and then never used it. Every run copied
+over the same three files, so taking a second backup destroyed the first: one
+backup, forever, pretending to be a series. Each run now gets its own dated
+folder and the most recent thirty are kept. The nightly run also had to stop
+using `pause` — as SYSTEM at 03:00 nobody is there to press it, and it would
+have backed up once and then sat waiting until the machine was rebooted.
+
+Eight more checks, on the things that cannot be seen from here: the artwork is
+named and exists, the welcome page is not skipped, the port is asked beside
+the access question, a backup lands in a folder of its own, the nightly run is
+quiet and daily at 03:00, its task is removed at uninstall, and no address
+needing an unbuilt tunnel is offered as though it worked.
+
+1,291 checks.
+
+---
 
 ### The box for the domain name that never appeared — 1,283 checks
 "Why is there no field to type the domain when I pick the third option?"

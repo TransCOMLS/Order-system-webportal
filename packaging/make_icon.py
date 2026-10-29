@@ -108,15 +108,20 @@ def render(size):
     return rows
 
 
-def png_bytes(rows, size):
-    """A minimal RGBA PNG: signature, IHDR, IDAT, IEND."""
+def png_bytes(rows, width, height):
+    """A minimal RGBA PNG: signature, IHDR, IDAT, IEND.
+
+    Width and height are both asked for even though every icon here is square,
+    because the one caller that is not square got a square header out of the
+    old signature and quietly lost the bottom half of the picture.
+    """
     def chunk(kind, payload):
         return (struct.pack(">I", len(payload)) + kind + payload
                 + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
 
     raw = b"".join(b"\x00" + row for row in rows)      # filter 0 on every line
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 9))
             + chunk(b"IEND", b""))
 
@@ -161,27 +166,48 @@ def blend(base, w, h, mark, size, left, top):
 
 
 def render_banner(width, height):
-    """The panel beside Welcome and Finished: a deep gradient, the mark, and
-    the same water running across the foot so the two read as one family."""
+    """The panel beside Welcome and Finished: the mark on a white plate over a
+    deep gradient, with the same water running across the foot.
+
+    The first attempt drew the mark straight onto the teal and it vanished —
+    the icon's own background is that colour. A light plate is what an app
+    icon sits on when the surface behind it is dark, and it is what makes the
+    shape read from across a desk. The foot waves went the same way: shaded
+    two steps from the gradient they sit on, they were invisible, so the
+    gradient now runs much darker and the waves are darker still.
+    """
+    top_colour, foot_colour = TEAL, (7, 43, 51)
     rows = []
     for y in range(height):
         row = bytearray()
         mix = y / max(height - 1, 1)
-        base = tuple(round(TEAL[i] + (TEAL_DARK[i] - TEAL[i]) * mix) for i in range(3))
+        base = tuple(round(top_colour[i] + (foot_colour[i] - top_colour[i]) * mix)
+                     for i in range(3))
         for x in range(width):
             colour = base
-            # Two wave bands across the foot, the lower one darker, drawn as
-            # fills rather than strokes so the panel ends on solid colour.
-            for crest, amplitude, shade in ((0.70, 0.030, (10, 74, 80)),
-                                            (0.80, 0.026, (8, 56, 64))):
+            for crest, amplitude, shade in ((0.70, 0.032, (6, 50, 57)),
+                                            (0.81, 0.027, (4, 33, 40))):
                 line = height * crest + math.sin((x / width) * math.pi * 2.0) * height * amplitude
                 if y >= line:
                     colour = shade
             row += bytes(colour) + b"\xff"
         rows.append(row)
-    mark = render(round(width * 0.46))
-    size = len(mark)
-    blend(rows, width, height, mark, size, (width - size) // 2, round(height * 0.17))
+
+    size = round(width * 0.52)
+    left, upper = (width - size) // 2, round(height * 0.26)
+    pad = max(round(size * 0.14), 4)
+    plate, radius = size + pad * 2, (size + pad * 2) * 0.24
+    for y in range(plate):
+        if not 0 <= upper - pad + y < height:
+            continue
+        row = rows[upper - pad + y]
+        for x in range(plate):
+            px = left - pad + x
+            if not 0 <= px < width:
+                continue
+            if rounded_square_coverage(x + 0.5, y + 0.5, plate, radius):
+                row[px * 4:px * 4 + 3] = bytes(WHITE)
+    blend(rows, width, height, render(size), size, left, upper)
     return rows
 
 
@@ -213,7 +239,7 @@ def bmp_bytes(rows, width, height):
 def main():
     images = []
     for size in SIZES:
-        images.append((size, png_bytes(render(size), size)))
+        images.append((size, png_bytes(render(size), size, size)))
         print(f"  drew {size}x{size}")
     out = HERE / "calms.ico"
     out.write_bytes(ico_bytes(images))
