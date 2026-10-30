@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,291 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,295 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1809,6 +1809,20 @@ Installing over the top asks the same question, opened on the current answer,
 and applies it through the same command — because `calms.env` is deliberately
 left alone on an upgrade, rewriting the file is not available.
 
+**Behind a tunnel, every request arrives from this machine.** cloudflared
+connects to `localhost`, so `remote_addr` is always `127.0.0.1` and the caller's
+real address can only come out of a header. A browser on the venue's own
+network arrives directly, and there its header is only a claim. `client_ip()`
+believes a forwarded header *only* when the connection itself came from
+localhost — which behind the tunnel means cloudflared and nothing else —
+preferring Cloudflare's `CF-Connecting-IP` and otherwise reading
+`X-Forwarded-For` from the end, where the nearest proxy appends, rather than
+the start, which the client writes. Taking the header as sent, which is what
+the code did, let anything on the network invent an address per request and so
+collect a fresh per-address throttle allowance each time — the limit that stops
+somebody walking a list of email addresses; the per-account limit was never
+affected — and wrote whatever it liked into the audit log.
+
 **The finish page offers only an address that answers.** Choosing *also from
 outside* and typing a name used to put that name up as the address other
 computers open. Nothing is listening there: this installer does not build the
@@ -1863,7 +1877,7 @@ and both the manual and `--access internet` say so.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,291 checks: signup for both account types (and that signup
+database and runs 1,295 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

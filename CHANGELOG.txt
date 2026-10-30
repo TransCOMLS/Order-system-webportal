@@ -6,96 +6,97 @@ now. Newest first. Every entry is one commit on claude/gifted-lovelace-h995jw,
 and the check count is the self-test suite (python3 order_portal.py
 --selftest) at that point.
 
-The file started at 1,230 lines and is now 44,942. The dependency list has not
+The file started at 1,230 lines and is now 45,004. The dependency list has not
 changed: Flask and PyJWT.
 
 CONTENTS
 --------
 
-  Where it started — 1,230 lines, no tests ............................... 104
-  Competitions, in depth ................................................. 118
-      The wizard, drawn before it was built .............................. 121
-      The box for the domain name that never appeared .................... 173
-      Ending the task was not stopping the program ....................... 209
-      Choosing again who can reach it .................................... 250
-      Installing over the top ............................................ 306
-      The installer hung, and what it was about to do was worse .......... 338
-      Thai in a console that cannot carry it ............................. 365
-      An installer, and the three things that break when you freeze... ... 395
-      CALMS .............................................................. 435
-      The inline styles that were fighting the stylesheet ................ 467
-      A stylesheet somebody else drew .................................... 500
-      The translation work comes out ..................................... 540
-      A system with nothing in it ........................................ 573
-      A clean demo, every account written down, and a sweep of the... .... 599
-      Which sports a meet runs, and a front page somebody owns ........... 628
-      The review sheet as a workbook ..................................... 691
-      Thai that reads like a person wrote it ............................. 714
-      A public face ...................................................... 797
-      Give it its name ................................................... 889
-      Thai and English, switchable per person ............................ 928
-      Give somebody something to look at ................................ 1003
-      Put the teams in the water ........................................ 1043
-      Check the qualifying times ........................................ 1086
-      Re-test the lot at championship scale ............................. 1137
-      Feed everybody .................................................... 1164
-      Get everybody into the country .................................... 1217
-      Meet the flights .................................................. 1270
-      Work out the duty roster .......................................... 1309
-      Put the results on a board anybody can read ....................... 1335
-      Read the coach card, and score the routine off it ................. 1362
-      Stop anybody having to read a password out ........................ 1387
-      A record book that carries across meets ........................... 1415
-      Load test and re-audit the whole thing ............................ 1444
-      Run an open water race ............................................ 1474
-      Put the medal ceremonies in the running order ..................... 1501
-      Read the dive sheet, and do the diving arithmetic ................. 1526
-      Say who swims which leg ........................................... 1557
-      Keep the doping control log ....................................... 1576
-      Give accommodation the detail the regulation gives it ............. 1589
-      Read a flight off a boarding pass ................................. 1598
-      Read the programme out of the regulation .......................... 1609
-      Run a water polo tournament ....................................... 1626
-      Have the file check its own shape ................................. 1640
-      Minute the meetings, and record who was not at them ............... 1652
-      Give the meet a timetable ......................................... 1667
-      Print the certificates ............................................ 1680
-      Type the times straight onto the start list ....................... 1694
-      Track the judges each team owes, and charge for the ones they... ... 1706
-      Work out the heats and lanes ...................................... 1720
-      Tell a recognised record from a recorded one ...................... 1739
-      Take protests properly, deposit and all ........................... 1752
-      Charge withdrawals the way the regulation charges them ............ 1770
-      Put the technical panel on the entry list ......................... 1790
-      Learn from seven regulations, 2024 to 2026 ........................ 1804
-      Take the card design as artwork, and print it properly ............ 1819
-      Record what actually arrived, not just what was expected .......... 1830
-      Add the report pack, in CSV, Excel and PDF ........................ 1839
-      Stop losing half-filled forms ..................................... 1848
-      Read a passport instead of retyping it ............................ 1854
-      Make accreditation categories match how a championship issues... ... 1863
-      Ask the customer what they came for, and stop showing them rates ... 1873
-      Take registration in parts, each with its own window .............. 1880
-      Build the programme as a grid, with age groups that mean some... ... 1887
-      Record which edition of the rules a meet runs under ............... 1897
-      Show a team its own results ....................................... 1903
-      Bill each team for its competition on its own invoice ............. 1908
-      Import results from the scoring systems, with medals and records ... 1915
-      Add accreditation cards, printable at CR100/A6, and a gate check ... 1925
-      Add competitions: regulation, programme, prices, codes and te... ... 1932
-  The service business .................................................. 1941
-      Fix a startup failure when upgrading an older database ............ 1944
-      Source each line to its own supplier .............................. 1949
-      Add vendor booking requests, customer itineraries and back-of... ... 1955
-      Send notifications by email, and add a day sheet for staff ........ 1958
-      Add printable quotes, invoices and receipts, and files on an... ... 1964
-      Add rosters, rooming lists, vehicle manifests and flight move... ... 1967
-      Make payments verifiable .......................................... 1973
-      Use the real exchange rate of the day, and keep it updated ........ 1980
-      Add the service price list, multi-item orders and role-gated... ... 1986
-      Fix stale assignment dropdown and mislabelled audit-trail rows .... 1992
-      Build out the order portal: quotes, payments, vendors, invoic... ... 1997
-  Running the tests ..................................................... 2004
+  Where it started — 1,230 lines, no tests ............................... 105
+  Competitions, in depth ................................................. 119
+      What a request says about itself ................................... 122
+      The wizard, drawn before it was built .............................. 161
+      The box for the domain name that never appeared .................... 213
+      Ending the task was not stopping the program ....................... 249
+      Choosing again who can reach it .................................... 290
+      Installing over the top ............................................ 346
+      The installer hung, and what it was about to do was worse .......... 378
+      Thai in a console that cannot carry it ............................. 405
+      An installer, and the three things that break when you freeze... ... 435
+      CALMS .............................................................. 475
+      The inline styles that were fighting the stylesheet ................ 507
+      A stylesheet somebody else drew .................................... 540
+      The translation work comes out ..................................... 580
+      A system with nothing in it ........................................ 613
+      A clean demo, every account written down, and a sweep of the... .... 639
+      Which sports a meet runs, and a front page somebody owns ........... 668
+      The review sheet as a workbook ..................................... 731
+      Thai that reads like a person wrote it ............................. 754
+      A public face ...................................................... 837
+      Give it its name ................................................... 929
+      Thai and English, switchable per person ............................ 968
+      Give somebody something to look at ................................ 1043
+      Put the teams in the water ........................................ 1083
+      Check the qualifying times ........................................ 1126
+      Re-test the lot at championship scale ............................. 1177
+      Feed everybody .................................................... 1204
+      Get everybody into the country .................................... 1257
+      Meet the flights .................................................. 1310
+      Work out the duty roster .......................................... 1349
+      Put the results on a board anybody can read ....................... 1375
+      Read the coach card, and score the routine off it ................. 1402
+      Stop anybody having to read a password out ........................ 1427
+      A record book that carries across meets ........................... 1455
+      Load test and re-audit the whole thing ............................ 1484
+      Run an open water race ............................................ 1514
+      Put the medal ceremonies in the running order ..................... 1541
+      Read the dive sheet, and do the diving arithmetic ................. 1566
+      Say who swims which leg ........................................... 1597
+      Keep the doping control log ....................................... 1616
+      Give accommodation the detail the regulation gives it ............. 1629
+      Read a flight off a boarding pass ................................. 1638
+      Read the programme out of the regulation .......................... 1649
+      Run a water polo tournament ....................................... 1666
+      Have the file check its own shape ................................. 1680
+      Minute the meetings, and record who was not at them ............... 1692
+      Give the meet a timetable ......................................... 1707
+      Print the certificates ............................................ 1720
+      Type the times straight onto the start list ....................... 1734
+      Track the judges each team owes, and charge for the ones they... ... 1746
+      Work out the heats and lanes ...................................... 1760
+      Tell a recognised record from a recorded one ...................... 1779
+      Take protests properly, deposit and all ........................... 1792
+      Charge withdrawals the way the regulation charges them ............ 1810
+      Put the technical panel on the entry list ......................... 1830
+      Learn from seven regulations, 2024 to 2026 ........................ 1844
+      Take the card design as artwork, and print it properly ............ 1859
+      Record what actually arrived, not just what was expected .......... 1870
+      Add the report pack, in CSV, Excel and PDF ........................ 1879
+      Stop losing half-filled forms ..................................... 1888
+      Read a passport instead of retyping it ............................ 1894
+      Make accreditation categories match how a championship issues... ... 1903
+      Ask the customer what they came for, and stop showing them rates ... 1913
+      Take registration in parts, each with its own window .............. 1920
+      Build the programme as a grid, with age groups that mean some... ... 1927
+      Record which edition of the rules a meet runs under ............... 1937
+      Show a team its own results ....................................... 1943
+      Bill each team for its competition on its own invoice ............. 1948
+      Import results from the scoring systems, with medals and records ... 1955
+      Add accreditation cards, printable at CR100/A6, and a gate check ... 1965
+      Add competitions: regulation, programme, prices, codes and te... ... 1972
+  The service business .................................................. 1981
+      Fix a startup failure when upgrading an older database ............ 1984
+      Source each line to its own supplier .............................. 1989
+      Add vendor booking requests, customer itineraries and back-of... ... 1995
+      Send notifications by email, and add a day sheet for staff ........ 1998
+      Add printable quotes, invoices and receipts, and files on an... ... 2004
+      Add rosters, rooming lists, vehicle manifests and flight move... ... 2007
+      Make payments verifiable .......................................... 2013
+      Use the real exchange rate of the day, and keep it updated ........ 2020
+      Add the service price list, multi-item orders and role-gated... ... 2026
+      Fix stale assignment dropdown and mislabelled audit-trail rows .... 2032
+      Build out the order portal: quotes, payments, vendors, invoic... ... 2037
+  Running the tests ..................................................... 2044
 
 ------------------------------------------------------------------------------
 
@@ -117,6 +118,45 @@ and PyJWT — because that is what makes it deployable.
 
 Competitions, in depth
 ======================
+
+What a request says about itself — 1,295 checks
+-----------------------------------------------
+
+Putting the system behind a Cloudflare Tunnel changes who every request
+appears to come from. cloudflared connects to localhost, so remote_addr
+becomes 127.0.0.1 for everybody and the caller's real address can only come
+out of a header. Four places needed that address — the audit log, the login
+throttle, the password-reset throttle, and the row written when a reset token
+is issued — and all four read X-Forwarded-For exactly as sent.
+
+A browser on the venue's own network does not go through any proxy. Its header
+is a claim, and believing it meant anything on that network could write a new
+address on every request and collect a fresh per-address allowance each time.
+That is the limit that stops somebody walking a list of email addresses; the
+per-account limit of eight was never affected, which is why this is a hole
+rather than an open door. The audit log was being written from the same header
+and would have recorded whatever was put in it.
+
+client_ip() now believes a forwarded header only when the connection itself
+came from localhost, which behind the tunnel means cloudflared and nothing
+else. It prefers Cloudflare's CF-Connecting-IP, and otherwise reads
+X-Forwarded-For from the end — where the nearest proxy appends what it
+actually saw — rather than the start, which the client writes.
+
+Found while writing the tunnel instructions rather than from a report, which
+is the good way round. The manual now carries those instructions in full:
+which program to install (the desktop Cloudflare One app is WARP and is the
+wrong direction entirely), that the public hostname's service type must be
+HTTP and not HTTPS or it answers 502, that the name typed into the installer
+only fixes links in email and is not what makes the domain work, and to test
+from a phone on mobile data because a test from the venue's own network cannot
+tell the tunnel from a direct connection.
+
+Four checks, two of which go red when the header is trusted as it used to be.
+
+1,295 checks.
+
+------------------------------------------------------------------------------
 
 The wizard, drawn before it was built — 1,291 checks
 ----------------------------------------------------
@@ -2010,4 +2050,4 @@ Every increment above ends green, offline, against a throwaway database. Most
 also ended with a browser pass over every page and role.
 
 ------------------------------------------------------------------------------
-Generated from CHANGELOG.md on 2026-10-29.
+Generated from CHANGELOG.md on 2026-10-30.

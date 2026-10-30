@@ -3855,7 +3855,7 @@ def audit(conn, action, entity=None, entity_id=None, detail=None):
     """Who did what, kept whether or not anyone is watching."""
     actor = getattr(g, "current_user", None) if has_app_context() else None
     try:
-        ip = request.headers.get("X-Forwarded-For", request.remote_addr) if has_app_context() else None
+        ip = client_ip() if has_app_context() else None
     except RuntimeError:
         ip = None
     conn.execute(
@@ -3863,6 +3863,36 @@ def audit(conn, action, entity=None, entity_id=None, detail=None):
            VALUES (?,?,?,?,?,?,?)""",
         (actor["sub"] if actor else None, actor["name"] if actor else "system",
          action, entity, entity_id, detail, (ip or "")[:60]))
+
+
+def client_ip():
+    """Who is at the other end, as far as it can be known.
+
+    A forwarded header is only believed when the connection itself came from
+    this machine, which behind a Cloudflare Tunnel means cloudflared and
+    nothing else. Anyone can put a header on a request; a browser on the
+    venue's own network reaches this port directly, so its address is known
+    for certain and its claim about itself is not needed.
+
+    It matters because two of the callers key login throttling on what comes
+    back. Trusting the header as sent let a request on the network invent a
+    new address each time and so a fresh allowance each time, which is the
+    whole of the per-address limit -- the one that stops somebody walking a
+    list of email addresses. The per-account limit was never affected. It
+    also kept the audit log honest, which was being written from the same
+    header.
+    """
+    direct = (request.remote_addr or "").strip()
+    if direct in ("127.0.0.1", "::1", ""):
+        # CF-Connecting-IP is Cloudflare's and carries one address. A
+        # forwarded chain is read from the end, where the nearest proxy
+        # appends what it saw, rather than the start, which the client wrote.
+        forwarded = (request.headers.get("CF-Connecting-IP") or "").strip()
+        if not forwarded:
+            forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        if forwarded:
+            return forwarded[:60]
+    return direct[:60]
 
 
 def login_is_throttled(conn, email, ip):
@@ -5049,7 +5079,7 @@ def login():
         raise ApiError("Email and password are required")
 
     conn = db()
-    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+    ip = client_ip()
     if login_is_throttled(conn, email, ip):
         record_login_attempt(conn, email, ip, False)
         audit(conn, "login.throttled", "user", None, email)
@@ -5278,7 +5308,7 @@ def issue_password_link(conn, user, purpose="reset", created_by=None):
         """INSERT INTO password_resets (user_id, token_hash, purpose, expires_at, created_by, created_ip)
            VALUES (?,?,?,?,?,?)""",
         (user["id"], hash_reset_token(token), purpose, expires, created_by,
-         (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+         client_ip()
          if request else None))
     link = portal_link(f"/set-password.html?token={token}")
     hours = int(ttl) if float(ttl).is_integer() else ttl
@@ -5364,7 +5394,7 @@ def request_password_link():
         return jsonify(same_for_everyone)
     # The same throttle the login route uses, on the same table: a reset form
     # is otherwise a way to mail-bomb somebody, or to walk a list of addresses.
-    ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "")[:60]
+    ip = client_ip()
     if login_is_throttled(conn, email, ip):
         conn.commit()
         return jsonify(same_for_everyone)
@@ -38545,6 +38575,38 @@ def run_selftest():
         status, _ = call("POST", "/api/auth/login",
                          payload={"email": "somchai@example.com", "password": "password123"})
         check("and the block lifts", status == 200, status)
+
+        # --- who a request says it is ------------------------------------------------
+        # Behind a Cloudflare Tunnel every request arrives from cloudflared on
+        # this machine, so the real address can only come out of a header. A
+        # browser on the venue's network arrives directly, and its header is
+        # only a claim: believed, it handed anyone a fresh per-address
+        # allowance on every request, and wrote whatever they liked into the
+        # audit log.
+        with app.test_request_context(environ_base={"REMOTE_ADDR": "192.168.1.77"},
+                                      headers={"X-Forwarded-For": "1.2.3.4"}):
+            check("a forwarded header invented on the network is ignored",
+                  client_ip() == "192.168.1.77", client_ip())
+        with app.test_request_context(environ_base={"REMOTE_ADDR": "127.0.0.1"},
+                                      headers={"CF-Connecting-IP": "203.0.113.9"}):
+            check("and the tunnel's own header is believed, coming from this machine",
+                  client_ip() == "203.0.113.9", client_ip())
+        with app.test_request_context(environ_base={"REMOTE_ADDR": "127.0.0.1"},
+                                      headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.9"}):
+            check("a forwarded chain is read from the end, where the proxy writes",
+                  client_ip() == "203.0.113.9", client_ip())
+        client.post("/api/auth/login",
+                    json={"email": "somchai@example.com", "password": "nope"},
+                    headers={"X-Forwarded-For": "1.2.3.4"},
+                    environ_base={"REMOTE_ADDR": "192.168.1.77"})
+        seen = connect_db()
+        row = seen.execute("SELECT ip FROM login_attempts ORDER BY id DESC LIMIT 1").fetchone()
+        check("so a failed login counts against the address it really came from",
+              row is not None and row["ip"] == "192.168.1.77",
+              dict(row) if row else "nothing recorded")
+        seen.execute("DELETE FROM login_attempts")
+        seen.commit()
+        seen.close()
 
         # --- the audit trail ----------------------------------------------------------
         status, data = call("GET", "/api/audit?entity=payment&limit=100", staff_token)

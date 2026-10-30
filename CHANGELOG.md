@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **44,942**. The dependency list
+The file started at **1,230 lines** and is now **45,004**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,43 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### What a request says about itself — 1,295 checks
+Putting the system behind a Cloudflare Tunnel changes who every request
+appears to come from. cloudflared connects to `localhost`, so `remote_addr`
+becomes `127.0.0.1` for everybody and the caller's real address can only come
+out of a header. Four places needed that address — the audit log, the login
+throttle, the password-reset throttle, and the row written when a reset token
+is issued — and all four read `X-Forwarded-For` exactly as sent.
+
+A browser on the venue's own network does not go through any proxy. Its header
+is a claim, and believing it meant anything on that network could write a new
+address on every request and collect a fresh per-address allowance each time.
+That is the limit that stops somebody walking a list of email addresses; the
+per-account limit of eight was never affected, which is why this is a hole
+rather than an open door. The audit log was being written from the same header
+and would have recorded whatever was put in it.
+
+`client_ip()` now believes a forwarded header only when the connection itself
+came from localhost, which behind the tunnel means cloudflared and nothing
+else. It prefers Cloudflare's `CF-Connecting-IP`, and otherwise reads
+`X-Forwarded-For` from the end — where the nearest proxy appends what it
+actually saw — rather than the start, which the client writes.
+
+Found while writing the tunnel instructions rather than from a report, which
+is the good way round. The manual now carries those instructions in full:
+which program to install (the desktop Cloudflare One app is WARP and is the
+wrong direction entirely), that the public hostname's service type must be
+HTTP and not HTTPS or it answers 502, that the name typed into the installer
+only fixes links in email and is not what makes the domain work, and to test
+from a phone on mobile data because a test from the venue's own network cannot
+tell the tunnel from a direct connection.
+
+Four checks, two of which go red when the header is trusted as it used to be.
+
+1,295 checks.
+
+---
 
 ### The wizard, drawn before it was built — 1,291 checks
 The installer was drawn on paper before it existed, and the built one had
