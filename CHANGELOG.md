@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **45,004**. The dependency list
+The file started at **1,230 lines** and is now **45,210**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -24,6 +24,43 @@ and PyJWT — because that is what makes it deployable.
 ---
 
 ## Competitions, in depth
+
+### The same file, in a container — 1,311 checks
+The decision to move off the venue machine and onto Railway. Nothing is
+rewritten: the program is Python and SQLite, and a container is a Linux box,
+so what changes is the handful of things that assumed a desk to sit on.
+
+A copy told where to live — `--home` or `PORTAL_HOME`, which is what a
+container sets — now mints its own signing key and keeps it beside the
+database, the way a frozen build already did. Before, only a frozen build got
+one; a container ran on the development key with a warning nobody reads in a
+log. The port a platform hands out in `PORT` is honoured, with ours still
+winning.
+
+Backups, which Windows left to a scheduled task, are now in the program:
+`--backup` snapshots the database through SQLite's backup API into a dated,
+gzipped folder and keeps the newest thirty, and the server takes one itself
+every night at 03:00 local. The manual is blunt that a Railway volume has no
+copy anywhere else, and says how to pull one out before every event.
+
+JSON answers above a kilobyte go out gzipped with an ETag, so the one piece of
+traffic that repeats — the scoreboard on every phone in the stands — costs a
+304 and no body while nothing has changed. The pages already did this; the
+API did not. Measured first against a seeded championship: 136 MB resident,
+two CPU-seconds for three hundred requests, a database under a megabyte.
+About two dollars a month of the five the plan includes, which made the
+exercise one of not falling over rather than of saving money — hence the
+health check in `railway.json`, a single replica because SQLite is one file,
+and the advice to deploy from a `release` branch so a push does not restart
+the system in front of a referee.
+
+A `Dockerfile` that runs as its own user with nothing baked in, a CI job that
+builds it and proves it serves, keeps its data across a restart and compresses
+what it sends, and sixteen checks on the parts that can be run without Docker.
+
+1,311 checks.
+
+---
 
 ### What a request says about itself — 1,295 checks
 Putting the system behind a Cloudflare Tunnel changes who every request

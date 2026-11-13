@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,295 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,311 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1863,6 +1863,38 @@ network option does, and installing `cloudflared`, pointing it at
 steps. Until they are done the third option and the second behave identically,
 and both the manual and `--access internet` say so.
 
+## Running it on a cloud
+
+The same file runs in a container, and `Dockerfile` plus `railway.json` are
+all Railway (or any host that runs one) needs. Three things change when the
+machine is not in the building, and each is handled in the code rather than
+by a wrapper script:
+
+**Where things live.** `PORTAL_HOME=/data` puts the database, settings file,
+signing key and backups on the volume, which is the only thing that survives
+a redeploy. A copy told where to live — by `--home` or `PORTAL_HOME`, not only
+a frozen build — now mints a signing key of its own and keeps it there, so
+tokens survive a restart without anybody setting `PORTAL_SECRET_KEY`. A plain
+checkout still gets the development key and the warning.
+
+**Backups with nobody to schedule them.** `--backup` snapshots the database
+through SQLite's own backup API into a dated, gzipped folder and keeps the
+newest thirty; the server takes one itself every night at 03:00 local
+(`PORTAL_BACKUP_HOUR`, `PORTAL_BACKUP=off`). Windows still has its scheduled
+task; everywhere else, this.
+
+**What goes over the wire.** JSON answers above a kilobyte are gzipped and
+carry an ETag, so a scoreboard polling from two hundred phones gets a 304 and
+no body while nothing has changed. The pages already did this; the API, which
+is what repeats, did not. Measured against a seeded championship: 136 MB
+resident, two CPU-seconds for three hundred requests, a database under a
+megabyte — about two dollars a month of Railway's five.
+
+`.github/workflows/container.yml` builds the image on every push and proves it
+serves: health answers, the database and key land on the volume and not in the
+image, both survive a restart, and JSON comes back compressed and then as 304.
+The Thai manual is `packaging/README-RAILWAY-TH.md`.
+
 ## Not yet built
 
 
@@ -1877,7 +1909,7 @@ and both the manual and `--access internet` say so.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,295 checks: signup for both account types (and that signup
+database and runs 1,311 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

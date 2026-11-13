@@ -1,0 +1,71 @@
+name: Container
+
+# Builds the same image Railway builds, and proves it serves before anybody
+# deploys it: health answers, the database lands on the volume and not in the
+# image, the signing key is minted there too, and both survive a restart.
+# Nothing here is pushed anywhere; Railway builds its own from the Dockerfile.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t calms:ci .
+
+      - name: Start it the way Railway does
+        run: |
+          docker volume create calms-data
+          docker run -d --name calms -p 18080:8080 \
+            -e PORT=8080 -e PORTAL_FX_TIMEOUT=1 \
+            -e PORTAL_ADMIN_EMAIL=ci@example.org -e PORTAL_ADMIN_PASSWORD=ci-only-password \
+            -v calms-data:/data calms:ci
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:18080/api/health && break
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:18080/api/health >/dev/null || { docker logs calms; exit 1; }
+
+      - name: The data is on the volume, and the key was minted there
+        run: |
+          docker exec calms test -f /data/portal.db
+          docker exec calms test -s /data/secret.key
+          docker logs calms | grep -q "Signing key: generated"
+          docker logs calms | grep -q "Backups: nightly"
+
+      - name: Nothing is baked into the image
+        run: |
+          ! docker run --rm --entrypoint sh calms:ci -c 'ls /app/*.db /app/calms.env /app/secret.key' 2>/dev/null
+
+      - name: A restart keeps everything
+        run: |
+          KEY=$(docker exec calms cat /data/secret.key)
+          docker restart calms
+          for i in $(seq 1 60); do
+            curl -sf http://127.0.0.1:18080/api/health && break
+            sleep 1
+          done
+          test "$(docker exec calms cat /data/secret.key)" = "$KEY"
+          docker exec calms test -f /data/portal.db
+
+      - name: JSON goes out compressed and comes back as 304
+        run: |
+          TOKEN=$(curl -sf -X POST http://127.0.0.1:18080/api/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"email":"ci@example.org","password":"ci-only-password"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+          curl -sf -D headers -o /dev/null -H "Accept-Encoding: gzip" -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/api/catalogue
+          grep -qi '^content-encoding: gzip' headers
+          ETAG=$(grep -i '^etag' headers | cut -d' ' -f2 | tr -d '\r')
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "If-None-Match: $ETAG" -H "Authorization: Bearer $TOKEN" http://127.0.0.1:18080/api/catalogue)
+          test "$CODE" = "304"
+
+      - name: Logs, if anything above went wrong
+        if: failure()
+        run: docker logs calms || true

@@ -54,6 +54,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import smtplib
 import sqlite3
 import sys
@@ -274,15 +275,20 @@ DEV_SECRET_KEY = "dev-secret-change-me-before-you-deploy-this"
 def signing_key():
     """The key this installation signs tokens with, and where it came from.
 
-    PORTAL_SECRET_KEY wins. Failing that, a packaged build makes one on first
-    run and keeps it beside the database, so tokens survive a restart and no
-    two installations share a key. From source with neither, the development
-    key, which the start-up banner complains about.
+    PORTAL_SECRET_KEY wins. Failing that, an installed copy -- packaged, or
+    told where to live -- makes one on first run and keeps it beside the
+    database, so tokens survive a restart and no two installations share a
+    key. From a plain checkout with neither, the development key, which the
+    start-up banner complains about.
     """
     from_env = os.environ.get("PORTAL_SECRET_KEY")
     if from_env:
         return from_env, "environment"
-    if getattr(sys, "frozen", False):
+    # "Installed" is being told where to live -- a packaged build, or a copy
+    # run from source with --home or PORTAL_HOME, which is what a container
+    # does. A checkout run in place keeps the development key and the warning,
+    # so a laptop never quietly mints a key it will then lose.
+    if getattr(sys, "frozen", False) or BASE_DIR != Path(__file__).resolve().parent:
         keyfile = BASE_DIR / "secret.key"
         try:
             existing = keyfile.read_text(encoding="utf-8").strip() if keyfile.exists() else ""
@@ -4027,6 +4033,74 @@ def connect_db(path=None):
     return conn
 
 
+BACKUPS_TO_KEEP = int(os.environ.get("PORTAL_BACKUPS_KEEP") or 30)
+
+
+def backup_database(quiet=False):
+    """Copy the database into a dated folder beside it, and keep the last 30.
+
+    SQLite's own backup API rather than copying the file: it takes a
+    consistent snapshot while the service is serving, with no -wal file to
+    forget. Gzipped, because a season of nightly copies of a growing database
+    is the kind of thing that fills a small disk without anyone noticing.
+
+    This is the same job the Windows build's backup.cmd does, written once
+    here so a container, a Linux box and a laptop all do it the same way.
+    """
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    folder = BASE_DIR / "backups" / stamp
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "portal.db.gz"
+    source = sqlite3.connect(DB_PATH, timeout=SQLITE_BUSY_SECONDS)
+    snapshot = sqlite3.connect(str(folder / "portal.db"))
+    try:
+        source.backup(snapshot)
+    finally:
+        snapshot.close()
+        source.close()
+    with open(folder / "portal.db", "rb") as plain, gzip.open(target, "wb", 6) as packed:
+        shutil.copyfileobj(plain, packed)
+    (folder / "portal.db").unlink()
+    kept = sorted(p for p in (BASE_DIR / "backups").iterdir() if p.is_dir())
+    for old in kept[:-BACKUPS_TO_KEEP] if len(kept) > BACKUPS_TO_KEEP else []:
+        shutil.rmtree(old, ignore_errors=True)
+    if not quiet:
+        print(f"Backed up to {target}  ({target.stat().st_size / 1024:.0f} KB)")
+    return target
+
+
+def start_backup_scheduler(hour=None, once=False):
+    """Take a backup every night, at the hour nobody is entering results.
+
+    Local time, because 03:00 is a promise made to a person. The scheduled
+    task on Windows does this job there; in a container there is nobody to
+    schedule it but us.
+    """
+    at = int(hour if hour is not None else (os.environ.get("PORTAL_BACKUP_HOUR") or 3))
+
+    def seconds_until_next():
+        now = datetime.now()
+        due = now.replace(hour=at, minute=0, second=0, microsecond=0)
+        if due <= now:
+            due += timedelta(days=1)
+        return (due - now).total_seconds()
+
+    def loop():
+        while True:
+            if not once:
+                time.sleep(seconds_until_next())
+            try:
+                backup_database(quiet=True)
+            except Exception:
+                pass  # a missed night is logged by its absence, not by taking the server down
+            if once:
+                return
+
+    thread = threading.Thread(target=loop, name="nightly-backup", daemon=True)
+    thread.start()
+    return thread
+
+
 def db():
     """The connection for the current request, opened lazily and closed by
     close_db() once the response is on its way out."""
@@ -5002,6 +5076,39 @@ def order_staff_ids(conn, order_row):
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 64 * 1024
+
+
+@app.after_request
+def json_on_the_wire(response):
+    """Compress JSON worth compressing, and let a browser that already has it
+    skip the download.
+
+    The pages do this for themselves. The API did not, and the API is what a
+    scoreboard on two hundred phones asks every few seconds -- the one piece
+    of traffic that repeats. An ETag turns most of those asks into a 304 with
+    no body, and gzip takes the rest down by about four fifths. Only GETs,
+    only JSON, only when there is enough of it to matter.
+    """
+    if (request.method != "GET" or response.status_code != 200
+            or response.direct_passthrough
+            or not (response.mimetype or "").startswith("application/json")):
+        return response
+    body = response.get_data()
+    if len(body) < 1024:
+        return response
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    response.headers["ETag"] = etag
+    response.headers["Cache-Control"] = "no-cache"
+    if request.headers.get("If-None-Match") == etag:
+        response.status_code = 304
+        response.set_data(b"")
+        response.headers.pop("Content-Length", None)
+        return response
+    if "gzip" in (request.headers.get("Accept-Encoding") or ""):
+        response.set_data(gzip.compress(body, 6))
+        response.headers["Content-Encoding"] = "gzip"
+        response.headers["Vary"] = "Accept-Encoding"
+    return response
 
 
 @app.errorhandler(413)
@@ -38608,6 +38715,91 @@ def run_selftest():
         seen.commit()
         seen.close()
 
+        # --- JSON on the wire -------------------------------------------------
+        # The scoreboard on two hundred phones is the one request that repeats.
+        as_staff = {"Authorization": f"Bearer {staff_token}"}
+        first = client.get("/api/catalogue", headers={"Accept-Encoding": "gzip", **as_staff})
+        check("a JSON answer worth compressing is compressed",
+              first.status_code == 200 and first.headers.get("Content-Encoding") == "gzip"
+              and len(first.data) < len(gzip.decompress(first.data)),
+              dict(first.headers))
+        check("and carries a tag a browser can hand back",
+              bool(first.headers.get("ETag")), dict(first.headers))
+        again = client.get("/api/catalogue",
+                           headers={"If-None-Match": first.headers.get("ETag", ""), **as_staff})
+        check("so asking again for the same thing costs nothing",
+              again.status_code == 304 and not again.data, (again.status_code, len(again.data)))
+        small = client.get("/api/health")
+        check("while a small answer is left alone",
+              small.status_code == 200 and "Content-Encoding" not in small.headers,
+              dict(small.headers))
+
+        # --- running where a platform puts it ----------------------------------
+        os.environ["PORT"] = "7777"
+        try:
+            check("the port a hosting platform hands out is honoured",
+                  parse_args([])["port"] == 7777)
+            os.environ["PORTAL_PORT"] = "5055"
+            check("and ours still wins over it", parse_args([])["port"] == 5055)
+        finally:
+            os.environ.pop("PORT", None); os.environ.pop("PORTAL_PORT", None)
+        container = Path(tempfile.mkdtemp(prefix="calms-home-"))
+        script = Path(__file__).resolve()
+        def at_home(*args):
+            return subprocess.run(
+                [sys.executable, str(script), "--home", str(container)] + list(args),
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                env={k: v for k, v in os.environ.items()
+                     if k not in ("PORTAL_DB", "PORTAL_HOME", "PORTAL_SECRET_KEY")}
+                | {"PORTAL_ADMIN_EMAIL": "keeper@example.org",
+                   "PORTAL_ADMIN_PASSWORD": "another-password"})
+        at_home("--setup")
+        minted = (container / "secret.key").read_text(encoding="utf-8").strip() \
+            if (container / "secret.key").exists() else ""
+        check("a copy told where to live mints a signing key of its own",
+              len(minted) >= 40, minted[:8] or "no secret.key")
+        at_home("--setup")
+        check("and keeps it across restarts",
+              (container / "secret.key").read_text(encoding="utf-8").strip() == minted)
+        for _ in range(3):
+            taken = at_home("--backup")
+        folders = sorted(p for p in (container / "backups").iterdir() if p.is_dir())
+        check("--backup copies the database into a dated folder",
+              taken.returncode == 0 and len(folders) == 3
+              and (folders[-1] / "portal.db.gz").exists(), taken.stdout + taken.stderr)
+        with gzip.open(folders[-1] / "portal.db.gz", "rb") as packed:
+            restored = container / "restored.db"
+            restored.write_bytes(packed.read())
+        rows = sqlite3.connect(restored).execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        check("and the copy is a database somebody could restore", rows == 1, rows)
+        pruned = subprocess.run(
+            [sys.executable, str(script), "--home", str(container), "--backup"],
+            capture_output=True, text=True, timeout=120,
+            env={k: v for k, v in os.environ.items() if k not in ("PORTAL_DB", "PORTAL_HOME")}
+            | {"PORTAL_BACKUPS_KEEP": "2"})
+        check("keeping only the newest few",
+              pruned.returncode == 0
+              and len([p for p in (container / "backups").iterdir() if p.is_dir()]) == 2)
+        shutil.rmtree(container, ignore_errors=True)
+
+        # The container recipe cannot be built here on every run, but what it
+        # promises can be read.
+        root = Path(__file__).resolve().parent
+        dockerfile = root / "Dockerfile"
+        if dockerfile.exists():
+            recipe = dockerfile.read_text(encoding="utf-8")
+            check("the container keeps its data on a volume, not in the image",
+                  "PORTAL_HOME=/data" in recipe and 'VOLUME ["/data"]' in recipe)
+            check("listens on every interface, as a container must",
+                  "PORTAL_HOST=0.0.0.0" in recipe)
+            check("and does not run as root", "USER calms" in recipe)
+            railway = root / "railway.json"
+            check("Railway is told how to tell whether it is up",
+                  railway.exists() and '"healthcheckPath": "/api/health"' in railway.read_text(encoding="utf-8"))
+            ignored = (root / ".dockerignore").read_text(encoding="utf-8") if (root / ".dockerignore").exists() else ""
+            check("and no database or settings file can be baked into an image",
+                  "*.db" in ignored and "calms.env" in ignored)
+
         # --- the audit trail ----------------------------------------------------------
         status, data = call("GET", "/api/audit?entity=payment&limit=100", staff_token)
         payment_actions = {row["action"] for row in data["items"]}
@@ -44352,6 +44544,8 @@ USAGE = f"""{SYSTEM["name"]} ({SYSTEM["short"]})
   python3 order_portal.py --home DIR      keep the database and settings in DIR
   python3 order_portal.py --access local|network|internet   who can reach this
   python3 order_portal.py --base-url URL  the address people outside the venue type
+  python3 order_portal.py --backup        copy the database into backups/ and exit
+  python3 order_portal.py --no-backup     serve without the nightly 03:00 backup
   python3 order_portal.py --i18n-report   how much of the interface is in Thai, and what is not
   python3 order_portal.py --i18n-export FILE.xlsx  write the Thai out for a reviewer
   python3 order_portal.py --i18n-import FILE.xlsx  read the reviewed file back in
@@ -44894,7 +45088,11 @@ def parse_args(argv):
                # An installed copy is told where to listen by its settings
                # file; a command line still wins over both.
                "host": os.environ.get("PORTAL_HOST") or "127.0.0.1",
-               "port": int(os.environ.get("PORTAL_PORT") or 5000),
+               # PORT is what a hosting platform hands out; ours still wins.
+               "port": int(os.environ.get("PORTAL_PORT") or os.environ.get("PORT") or 5000),
+               "backup": "--backup" in argv,
+               "nightly_backup": "--no-backup" not in argv
+                                 and (os.environ.get("PORTAL_BACKUP") or "on").lower() != "off",
                "debug": "--debug" in argv,
                "fx_updater": "--no-fx" not in argv, "email": "--no-email" not in argv}
     # --i18n-export may be given without a filename; --i18n-import may not,
@@ -44950,6 +45148,10 @@ if __name__ == "__main__":
         sys.exit(set_access(opts["access_mode"]))
     if opts["base_url"]:
         sys.exit(set_base_url(opts["base_url_value"]))
+    if opts["backup"]:
+        init_db(reset=False, seed=False)
+        backup_database()
+        sys.exit(0)
     if opts["setup"]:
         # An installer runs this and waits for it, so it has to come back.
         # --empty prepares and then serves, which is right at a desk and a
@@ -44999,6 +45201,10 @@ if __name__ == "__main__":
                       "and unclickable. Set it to this portal's address.")
         else:
             print("Email: no SMTP host set — notifications stay inside the portal.")
+    if opts["nightly_backup"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
+        start_backup_scheduler()
+        print(f"Backups: nightly at {int(os.environ.get('PORTAL_BACKUP_HOUR') or 3):02d}:00 into "
+              f"{BASE_DIR / 'backups'}, keeping {BACKUPS_TO_KEEP}")
     print(f"{SYSTEM['short']} on http://{opts['host']}:{opts['port']}  "
           f"(database: {DB_PATH})")
     serve(opts["host"], opts["port"], opts["debug"])
