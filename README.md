@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,311 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (1,313 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1870,6 +1870,14 @@ all Railway (or any host that runs one) needs. Three things change when the
 machine is not in the building, and each is handled in the code rather than
 by a wrapper script:
 
+**What an installed copy starts with.** A container starts with nothing but
+`python order_portal.py`, and the first time one did, CI caught it seeding the
+demo accounts — a system on the internet with `admin123` on it. An installed
+copy (packaged, or told where to live) that serves an empty database now gets
+exactly what the installer gives it: the schema and one administrator from
+`PORTAL_ADMIN_EMAIL` / `PORTAL_ADMIN_PASSWORD`. Demo data is for a checkout run
+in place, where it always was.
+
 **Where things live.** `PORTAL_HOME=/data` puts the database, settings file,
 signing key and backups on the volume, which is the only thing that survives
 a redeploy. A copy told where to live — by `--home` or `PORTAL_HOME`, not only
@@ -1909,7 +1917,7 @@ The Thai manual is `packaging/README-RAILWAY-TH.md`.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,311 checks: signup for both account types (and that signup
+database and runs 1,313 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal

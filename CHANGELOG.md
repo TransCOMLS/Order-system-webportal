@@ -5,7 +5,7 @@ now. Newest first. Every entry is one commit on
 `claude/gifted-lovelace-h995jw`, and the check count is the self-test suite
 (`python3 order_portal.py --selftest`) at that point.
 
-The file started at **1,230 lines** and is now **45,210**. The dependency list
+The file started at **1,230 lines** and is now **45,259**. The dependency list
 has not changed: Flask and PyJWT.
 
 ---
@@ -25,7 +25,7 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
-### The same file, in a container — 1,311 checks
+### The same file, in a container — 1,313 checks
 The decision to move off the venue machine and onto Railway. Nothing is
 rewritten: the program is Python and SQLite, and a container is a Linux box,
 so what changes is the handful of things that assumed a desk to sit on.
@@ -54,11 +54,18 @@ health check in `railway.json`, a single replica because SQLite is one file,
 and the advice to deploy from a `release` branch so a push does not restart
 the system in front of a referee.
 
+The first run of that CI job earned its keep at once: the container had
+started with nothing but `python order_portal.py`, and that path seeded the
+demo accounts — a system on the internet with `admin123` on it. An installed
+copy serving an empty database now gets what the installer gives it, the
+schema and one administrator from the environment, and a check starts a copy
+that way and reads the users table: one row, the one it was given.
+
 A `Dockerfile` that runs as its own user with nothing baked in, a CI job that
 builds it and proves it serves, keeps its data across a restart and compresses
-what it sends, and sixteen checks on the parts that can be run without Docker.
+what it sends, and eighteen checks on the parts that can be run without Docker.
 
-1,311 checks.
+1,313 checks.
 
 ---
 

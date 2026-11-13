@@ -143,6 +143,10 @@ def installation_dir():
 
 
 BASE_DIR = installation_dir()
+# An installed copy is one told where to live: a packaged build, or a checkout
+# run with --home or PORTAL_HOME, which is what a container does. A checkout
+# run in place is a developer's, and gets the demo data and the warnings.
+INSTALLED = bool(getattr(sys, "frozen", False)) or BASE_DIR != Path(__file__).resolve().parent
 
 
 def load_settings_file(folder):
@@ -288,7 +292,7 @@ def signing_key():
     # run from source with --home or PORTAL_HOME, which is what a container
     # does. A checkout run in place keeps the development key and the warning,
     # so a laptop never quietly mints a key it will then lose.
-    if getattr(sys, "frozen", False) or BASE_DIR != Path(__file__).resolve().parent:
+    if INSTALLED:
         keyfile = BASE_DIR / "secret.key"
         try:
             existing = keyfile.read_text(encoding="utf-8").strip() if keyfile.exists() else ""
@@ -38780,6 +38784,41 @@ def run_selftest():
         check("keeping only the newest few",
               pruned.returncode == 0
               and len([p for p in (container / "backups").iterdir() if p.is_dir()]) == 2)
+        # The one that matters most: an installed copy that is simply started,
+        # as a container is, must not ship with the demo passwords.
+        import socket
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0)); free_port = probe.getsockname()[1]
+        fresh = Path(tempfile.mkdtemp(prefix="calms-served-"))
+        served = subprocess.Popen(
+            [sys.executable, str(script), "--home", str(fresh), "--port", str(free_port),
+             "--no-fx", "--no-email", "--no-backup"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env={k: v for k, v in os.environ.items()
+                 if k not in ("PORTAL_DB", "PORTAL_HOME", "PORTAL_SECRET_KEY", "PORTAL_HOST")}
+            | {"PORTAL_ADMIN_EMAIL": "keeper@example.org",
+               "PORTAL_ADMIN_PASSWORD": "another-password"})
+        try:
+            up = False
+            for _ in range(100):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{free_port}/api/health", timeout=1):
+                        up = True; break
+                except Exception:
+                    time.sleep(0.2)
+            people = [r[0] for r in sqlite3.connect(fresh / "portal.db")
+                      .execute("SELECT email FROM users ORDER BY email")] if up else []
+            check("an installed copy that is simply started serves",
+                  up, "never answered /api/health")
+            check("with the administrator it was given and nobody else",
+                  people == ["keeper@example.org"], people)
+        finally:
+            served.terminate()
+            try:
+                served.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                served.kill()
+            shutil.rmtree(fresh, ignore_errors=True)
         shutil.rmtree(container, ignore_errors=True)
 
         # The container recipe cannot be built here on every run, but what it
@@ -45166,6 +45205,16 @@ if __name__ == "__main__":
         init_db(reset=True, seed=False)
         with app.app_context():
             seed_admin_only(db())
+    elif INSTALLED and not opts["reset"]:
+        # A container starts with nothing but `python order_portal.py`, and
+        # the first time it did, it seeded the demo accounts -- a system on
+        # the internet with admin123 on it. An installed copy serving an empty
+        # database gets what the installer gives it: the schema and one
+        # administrator from PORTAL_ADMIN_EMAIL / PORTAL_ADMIN_PASSWORD, and
+        # nothing it did not ask for.
+        init_db(reset=False, seed=False)
+        with app.app_context():
+            setup_installation(db(), quiet=True)
     else:
         init_db(reset=opts["reset"])
     # Flask's reloader imports this file twice; seed on the serving pass only,
