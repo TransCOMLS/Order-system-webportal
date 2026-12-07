@@ -4082,12 +4082,17 @@ def backup_database(quiet=False):
     forget. Gzipped, because a season of nightly copies of a growing database
     is the kind of thing that fills a small disk without anyone noticing.
 
-    This is the same job the Windows build's backup.cmd does, written once
-    here so a container, a Linux box and a laptop all do it the same way.
+    Two backups in the same second get their own folders (the second one
+    ends in -02), so one never overwrites the other and the pruning below
+    counts each of them. The suffix keeps the names sorting by age.
     """
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     folder = BASE_DIR / "backups" / stamp
-    folder.mkdir(parents=True, exist_ok=True)
+    n = 1
+    while folder.exists():
+        n += 1
+        folder = BASE_DIR / "backups" / f"{stamp}-{n:02d}"
+    folder.mkdir(parents=True)
     target = folder / "portal.db.gz"
     source = sqlite3.connect(DB_PATH, timeout=SQLITE_BUSY_SECONDS)
     snapshot = sqlite3.connect(str(folder / "portal.db"))
