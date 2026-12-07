@@ -3875,6 +3875,25 @@ def audit(conn, action, entity=None, entity_id=None, detail=None):
          action, entity, entity_id, detail, (ip or "")[:60]))
 
 
+def behind_hosting_edge(address):
+    """True when this copy runs on Railway and the connection came from the
+    platform's own edge rather than from somebody on the internet.
+
+    Without this, every visitor arrives from the same few edge addresses, so
+    the per-address login limit would be shared by everyone at once: a busy
+    registration morning, or one person guessing, could lock the whole venue
+    out. PORTAL_BEHIND_PROXY=on says the same for another host built like it.
+    """
+    if not (os.environ.get("RAILWAY_ENVIRONMENT")
+            or os.environ.get("PORTAL_BEHIND_PROXY", "").lower() in ("1", "on", "yes", "true")):
+        return False
+    try:
+        import ipaddress
+        return not ipaddress.ip_address(address).is_global
+    except ValueError:
+        return False
+
+
 def client_ip():
     """Who is at the other end, as far as it can be known.
 
@@ -3893,6 +3912,19 @@ def client_ip():
     header.
     """
     direct = (request.remote_addr or "").strip()
+    if behind_hosting_edge(direct):
+        # On Railway every request comes through its edge, from an address
+        # on Railway's own private network. The edge writes X-Real-IP itself
+        # and appends to X-Forwarded-For, so those are believed; a
+        # CF-Connecting-IP is not, because anyone can reach the Railway
+        # address without going through Cloudflare and write that header
+        # themselves.
+        forwarded = (request.headers.get("X-Real-IP") or "").strip()
+        if not forwarded:
+            forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+        if forwarded:
+            return forwarded[:60]
+        return direct[:60]
     if direct in ("127.0.0.1", "::1", ""):
         # CF-Connecting-IP is Cloudflare's and carries one address. A
         # forwarded chain is read from the end, where the nearest proxy
@@ -38706,6 +38738,38 @@ def run_selftest():
                                       headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.9"}):
             check("a forwarded chain is read from the end, where the proxy writes",
                   client_ip() == "203.0.113.9", client_ip())
+        # On Railway the connection always comes from its edge, on a private
+        # address, and the edge says who the visitor is. Ignoring that would
+        # put every visitor behind one shared login allowance.
+        saved_env = os.environ.get("RAILWAY_ENVIRONMENT")
+        os.environ["RAILWAY_ENVIRONMENT"] = "production"
+        try:
+            with app.test_request_context(environ_base={"REMOTE_ADDR": "100.64.0.3"},
+                                          headers={"X-Real-IP": "203.0.113.20",
+                                                   "X-Forwarded-For": "6.6.6.6, 203.0.113.20"}):
+                check("on Railway the edge's own X-Real-IP is believed",
+                      client_ip() == "203.0.113.20", client_ip())
+            with app.test_request_context(environ_base={"REMOTE_ADDR": "100.64.0.3"},
+                                          headers={"X-Forwarded-For": "6.6.6.6, 203.0.113.21"}):
+                check("and without it the end of the forwarded chain",
+                      client_ip() == "203.0.113.21", client_ip())
+            with app.test_request_context(environ_base={"REMOTE_ADDR": "100.64.0.3"},
+                                          headers={"CF-Connecting-IP": "6.6.6.6"}):
+                check("but a CF-Connecting-IP written by the visitor is not",
+                      client_ip() == "100.64.0.3", client_ip())
+            with app.test_request_context(environ_base={"REMOTE_ADDR": "198.51.100.7"},
+                                          headers={"X-Real-IP": "6.6.6.6"}):
+                check("and a public address claiming to be someone else is not believed either",
+                      client_ip() == "198.51.100.7", client_ip())
+        finally:
+            if saved_env is None:
+                os.environ.pop("RAILWAY_ENVIRONMENT", None)
+            else:
+                os.environ["RAILWAY_ENVIRONMENT"] = saved_env
+        with app.test_request_context(environ_base={"REMOTE_ADDR": "100.64.0.3"},
+                                      headers={"X-Real-IP": "6.6.6.6"}):
+            check("off Railway a private address's header is still only a claim",
+                  client_ip() == "100.64.0.3", client_ip())
         client.post("/api/auth/login",
                     json={"email": "somchai@example.com", "password": "nope"},
                     headers={"X-Forwarded-For": "1.2.3.4"},
