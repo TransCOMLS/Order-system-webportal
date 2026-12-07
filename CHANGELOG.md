@@ -25,6 +25,19 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Cloud only: the Windows installer is retired
+CALMS now runs on the cloud and nowhere else, so the Windows installer is gone:
+the Inno Setup script, the PyInstaller spec, the wizard artwork and the script
+that drew it, the build requirements, the venue guide and the workflow that
+built `CALMS-Setup.exe` on a Windows runner. The self-test checks that read the
+installer script went with it.
+
+The self-test used to run only inside that workflow, so it now has a job of its
+own in `.github/workflows/container.yml`, beside the image build. The README's
+Windows section is gone, and the Thai Railway guide no longer weighs a venue
+machine against the cloud; it says plainly that the system needs the internet
+and that a backup connection at the venue is worth having.
+
 ### The same file, in a container — 1,313 checks
 The decision to move off the venue machine and onto Railway. Nothing is
 rewritten: the program is Python and SQLite, and a container is a Linux box,

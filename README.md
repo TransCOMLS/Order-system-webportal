@@ -24,7 +24,7 @@ nothing else, which is how it will actually arrive somewhere.
 pip install -r requirements.txt
 python3 order_portal.py              # creates + seeds portal.db, serves http://localhost:5000
 python3 order_portal.py --reset      # wipe and reseed the demo data
-python3 order_portal.py --selftest   # end-to-end API test suite (1,313 checks)
+python3 order_portal.py --selftest   # end-to-end API test suite (about 1,300 checks)
 python3 order_portal.py --demo-meet  # + a worked championship to click through
 python3 order_portal.py --i18n-report # how much of the interface is in Thai
 python3 order_portal.py --port 8080  # serve somewhere else
@@ -1718,151 +1718,6 @@ still carry their attributes, and still count in the revenue report under a
 If you are starting from `--empty` this never arises, and the constraint is
 three words of history in a file that has plenty of it.
 
-## Running it on a Windows machine
-
-`packaging/` turns this file into an installer that makes a Windows computer
-the machine the rest of a venue talks to. Nobody needs a Windows machine to
-build it: `.github/workflows/windows-installer.yml` builds on GitHub's own
-Windows runner on every push, and the result is on the run's Artifacts page.
-Push a tag like `v1.0.0` and it is attached to a Release as well.
-
-| File | What it is |
-|---|---|
-| `packaging/calms.spec` | PyInstaller: one file in, `dist/calms.exe` out |
-| `packaging/calms.iss` | Inno Setup: the wizard, the service, the firewall rule |
-| `packaging/README-TH.md` | The Thai guide for whoever installs it at the venue |
-| `packaging/requirements-build.txt` | What a build machine needs |
-
-Three things change when this runs frozen rather than from source, all of them
-in `installation_dir()`, `signing_key()` and `load_settings_file()`:
-
-**Where the data goes.** From source, beside this file. Frozen, in
-`C:\ProgramData\CALMS`, because PyInstaller unpacks itself into a temporary
-folder that Windows deletes on exit — a database written beside the executable
-is gone the moment somebody closes the program.
-
-**Where the signing key comes from.** `PORTAL_SECRET_KEY` still wins. Without
-it, a packaged build mints one on first run and keeps it beside the database,
-so no two installations share a key and tokens survive a restart. From source,
-the development key, with the warning it has always printed.
-
-**Where the settings come from.** A Windows service has no shell to export
-environment variables in, so an installed copy reads `KEY=VALUE` lines from
-`calms.env` beside its database. Anything already in the real environment wins
-over the file, and a command-line flag wins over both.
-
-The installer registers a Scheduled Task rather than a Windows service, which
-avoids bundling a service wrapper and keeps the download to one file. It opens
-the port only when asked to be reachable, and the uninstaller takes the task
-and the firewall rule away again.
-
-**The wizard is the only part of this most people see.** It is drawn in the
-system's own teal — the setup file, the panel beside Welcome and Finished, and
-the mark in the corner of every other page all come out of
-`packaging/make_icon.py`, from the same rounded square and waves as the program
-icon, as BMP because that is what Inno Setup reads. Modern wizard style had
-quietly dropped the welcome page, which is the one place that says this
-computer becomes the server everyone else depends on; it is shown again, saying
-that. The port sits beside the access question rather than on a page of its
-own, being the other half of the same question. The installing page says what
-it is doing rather than listing filenames.
-
-**What it does besides copying files.** A scheduled task to start on boot, the
-firewall rule, a signing key minted for this installation, the administrator,
-and a nightly backup at 03:00 — each run into its own dated folder, the most
-recent thirty kept, quiet when the scheduler runs it and interactive when a
-person does. When the answer was anything but *this computer only* it also
-holds the power settings open, because a server that falls asleep takes the
-venue with it; a machine only serving itself keeps its battery.
-
-**Stopping it is not ending the task.** A PyInstaller onefile build unpacks
-itself and then re-runs the *same* path as a second process, so `calms.exe` is
-open twice over. `schtasks /End` takes the first and leaves the second holding
-the file, which Windows then refuses to replace — *DeleteFile failed; code 5*,
-on an upgrade, after the wizard has finished asking its questions. Every place
-that means to stop the program now kills the tree by name as well: the
-installer, the uninstaller, and *Stop the service*. The installer proves it
-worked by deleting the file rather than assuming, and if something still holds
-it — a console somebody started it in, an antivirus mid-scan — it falls back on
-the one move Windows does allow, renaming a running image out of the way, so
-the new build has somewhere to land.
-
-**Installing over the top is the upgrade path.** The installer knows it is one
-because the data folder already holds a database, and then it stops the service
-before replacing files (Windows will not overwrite a running executable), asks
-only for the folder and for who may reach it, leaves `calms.env` alone so a
-hand-typed mail password survives, and never touches the database — `--setup` migrates in place
-and refuses to wipe. The task runs the executable with `--home`, so the
-settings file beside the database is the single source of truth for host and
-port rather than a command line that would silently outrank it.
-
-**Changing who can reach it, afterwards.** Three things have to agree: the
-`PORTAL_HOST` line in `calms.env`, the firewall rule, and a restart. Done by
-hand at a venue that is three chances to do two of them, so it is one command.
-`--access local|network|internet` writes the settings half, leaving every other
-line of the file — a mail password included — where it was, and says out loud
-what the operating system still has to do; the installer writes an `access.cmd`
-that runs it and then does the firewall and the restart, reached from the Start
-menu as *Who can reach this*. It reads the port back out of `calms.env` rather
-than assuming 5000, so a rule is never opened on a port nothing answers on.
-Installing over the top asks the same question, opened on the current answer,
-and applies it through the same command — because `calms.env` is deliberately
-left alone on an upgrade, rewriting the file is not available.
-
-**Behind a tunnel, every request arrives from this machine.** cloudflared
-connects to `localhost`, so `remote_addr` is always `127.0.0.1` and the caller's
-real address can only come out of a header. A browser on the venue's own
-network arrives directly, and there its header is only a claim. `client_ip()`
-believes a forwarded header *only* when the connection itself came from
-localhost — which behind the tunnel means cloudflared and nothing else —
-preferring Cloudflare's `CF-Connecting-IP` and otherwise reading
-`X-Forwarded-For` from the end, where the nearest proxy appends, rather than
-the start, which the client writes. Taking the header as sent, which is what
-the code did, let anything on the network invent an address per request and so
-collect a fresh per-address throttle allowance each time — the limit that stops
-somebody walking a list of email addresses; the per-account limit was never
-affected — and wrote whatever it liked into the audit log.
-
-**The finish page offers only an address that answers.** Choosing *also from
-outside* and typing a name used to put that name up as the address other
-computers open. Nothing is listening there: this installer does not build the
-Cloudflare Tunnel, and the name only reaches `calms.env` so that links in email
-point somewhere sensible once one exists. Somebody followed that screen and
-found nothing. The last page now shows the network address, which works today,
-and says separately that the public name does not answer yet and what is
-missing; the option and the hostname page say the same in their own words.
-
-**The name it answers to is a separate question from who may reach it**, and
-it arrives later: choosing to be reachable from outside is a decision somebody
-makes at install time, while the hostname comes from whoever set the tunnel up,
-often the next day. `--base-url` writes `PORTAL_BASE_URL` the same careful way
-`--access` writes `PORTAL_HOST` — one line, the rest of the file untouched —
-normalising a bare `calms.example.org` into an address and refusing anything
-that is not one. It matters more than it looks: every link in every email the
-system sends is built from it, so until it is set those links point at a
-machine nobody outside the building can see. The hostname page is now shown on
-an upgrade too, pre-filled, rather than skipped — letting somebody choose
-"also from outside" and then never asking what it is called leaves the choice
-half made — and the Start menu's *Who can reach this* asks for it as well.
-
-Two things it cannot fix. An unsigned installer makes Windows show
-*Windows protected your PC*, and buying a certificate is not the cure it is
-usually taken for: Microsoft's own guidance is that EV certificates no longer
-affect SmartScreen behaviour, and an ordinary one only helps once publisher
-reputation has accumulated across downloads this will never have. Right-click,
-Properties, Unblock clears the mark-of-the-web and skips the prompt for free;
-a self-signed certificate trusted on the venue's own machines clears it there
-properly. Neither does anything for a stranger's computer, which is the point
-of the warning.
-And a LAN install speaks plain HTTP: passwords and passport numbers cross the
-venue's wifi unencrypted unless the Cloudflare Tunnel option is used, which is
-also the only way anybody outside the building can reach it. The installer does
-not set that tunnel up: choosing the third option binds the same address the
-network option does, and installing `cloudflared`, pointing it at
-`http://localhost:5000` and setting `PORTAL_BASE_URL` are still three manual
-steps. Until they are done the third option and the second behave identically,
-and both the manual and `--access internet` say so.
-
 ## Running it on a cloud
 
 The same file runs in a container, and `Dockerfile` plus `railway.json` are
@@ -1874,7 +1729,7 @@ by a wrapper script:
 `python order_portal.py`, and the first time one did, CI caught it seeding the
 demo accounts — a system on the internet with `admin123` on it. An installed
 copy (packaged, or told where to live) that serves an empty database now gets
-exactly what the installer gives it: the schema and one administrator from
+just the schema and one administrator from
 `PORTAL_ADMIN_EMAIL` / `PORTAL_ADMIN_PASSWORD`. Demo data is for a checkout run
 in place, where it always was.
 
@@ -1888,8 +1743,7 @@ checkout still gets the development key and the warning.
 **Backups with nobody to schedule them.** `--backup` snapshots the database
 through SQLite's own backup API into a dated, gzipped folder and keeps the
 newest thirty; the server takes one itself every night at 03:00 local
-(`PORTAL_BACKUP_HOUR`, `PORTAL_BACKUP=off`). Windows still has its scheduled
-task; everywhere else, this.
+(`PORTAL_BACKUP_HOUR`, `PORTAL_BACKUP=off`).
 
 **What goes over the wire.** JSON answers above a kilobyte are gzipped and
 carry an ETag, so a scoreboard polling from two hundred phones gets a 304 and
@@ -1917,7 +1771,7 @@ The Thai manual is `packaging/README-RAILWAY-TH.md`.
 ## Testing
 
 `python3 order_portal.py --selftest` spins the API up against a throwaway
-database and runs 1,313 checks: signup for both account types (and that signup
+database and runs about 1,300 checks: signup for both account types (and that signup
 can't grant itself a staff role), who may create which accounts, per-role
 visibility, the order lifecycle from both sides, the price list and the
 line-item arithmetic, quoting, payments and refunds, messages and internal
