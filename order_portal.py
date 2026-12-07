@@ -38757,10 +38757,10 @@ def run_selftest():
                                           headers={"CF-Connecting-IP": "6.6.6.6"}):
                 check("but a CF-Connecting-IP written by the visitor is not",
                       client_ip() == "100.64.0.3", client_ip())
-            with app.test_request_context(environ_base={"REMOTE_ADDR": "198.51.100.7"},
+            with app.test_request_context(environ_base={"REMOTE_ADDR": "9.9.9.9"},
                                           headers={"X-Real-IP": "6.6.6.6"}):
                 check("and a public address claiming to be someone else is not believed either",
-                      client_ip() == "198.51.100.7", client_ip())
+                      client_ip() == "9.9.9.9", client_ip())
         finally:
             if saved_env is None:
                 os.environ.pop("RAILWAY_ENVIRONMENT", None)
