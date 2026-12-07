@@ -25,6 +25,12 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Two backups in one second no longer share a folder
+Backup folders are named to the second, so a second backup in the same second
+wrote into the first one's folder. The self-test takes three in a row and
+caught it on `main`. A backup whose folder already exists now gets the next
+free name (`…_120000-02`, `-03`), which still sorts by age for the pruning.
+
 ### Railway builds again: no VOLUME in the Dockerfile
 Railway refuses to build a Dockerfile that declares `VOLUME`, so the first
 deploy of CALMS failed validation and the old portal stayed up. The line is
