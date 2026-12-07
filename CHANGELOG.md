@@ -25,6 +25,13 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Licensed under the GNU AGPL, version 3
+The repository gains a `LICENSE` with the full text of the GNU Affero General
+Public License, version 3, copyright TransCOMLS, and the program says so in an
+SPDX line at the top. The AGPL rather than a looser licence because CALMS is a
+web application: anybody may run and change it, but whoever offers a changed
+copy to other people over the network has to give them its source as well.
+
 ### Cloud only: the Windows installer is retired
 CALMS now runs on the cloud and nowhere else, so the Windows installer is gone:
 the Inno Setup script, the PyInstaller spec, the wizard artwork and the script

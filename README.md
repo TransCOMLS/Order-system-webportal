@@ -1850,3 +1850,18 @@ a 304 with no body at all.
 
 SQLite on one file, and nothing in the read paths grows worse than linearly
 with the number of teams.
+
+## License
+
+Copyright (C) 2026 TransCOMLS.
+
+CALMS is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License, version 3, as published by the
+Free Software Foundation. It is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+or FITNESS FOR A PARTICULAR PURPOSE. See [`LICENSE`](LICENSE) for the full
+text.
+
+In short: anyone may use, change and share it, but whoever runs a changed copy
+as a service that other people use over a network must offer those users the
+complete source code of that copy, under the same licence.
