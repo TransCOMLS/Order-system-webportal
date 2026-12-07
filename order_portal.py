@@ -38893,8 +38893,13 @@ def run_selftest():
         dockerfile = root / "Dockerfile"
         if dockerfile.exists():
             recipe = dockerfile.read_text(encoding="utf-8")
-            check("the container keeps its data on a volume, not in the image",
-                  "PORTAL_HOME=/data" in recipe and 'VOLUME ["/data"]' in recipe)
+            check("the container keeps its data in /data, where the volume is mounted",
+                  "PORTAL_HOME=/data" in recipe)
+            # Railway refuses to build a Dockerfile that declares VOLUME; its
+            # volume is attached to /data in the service settings instead.
+            check("and does not declare VOLUME, which Railway refuses",
+                  not any(line.strip().upper().startswith("VOLUME")
+                          for line in recipe.splitlines()))
             check("listens on every interface, as a container must",
                   "PORTAL_HOST=0.0.0.0" in recipe)
             check("and does not run as root", "USER calms" in recipe)

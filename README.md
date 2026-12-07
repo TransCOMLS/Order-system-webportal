@@ -1735,7 +1735,10 @@ in place, where it always was.
 
 **Where things live.** `PORTAL_HOME=/data` puts the database, settings file,
 signing key and backups on the volume, which is the only thing that survives
-a redeploy. A copy told where to live — by `--home` or `PORTAL_HOME`, not only
+a redeploy. The volume is attached at `/data` in Railway's settings, not
+declared in the Dockerfile (Railway refuses `VOLUME`), and because Railway
+mounts it as root while the image runs as an ordinary user, the service needs
+`RAILWAY_RUN_UID=0`. A copy told where to live — by `--home` or `PORTAL_HOME`, not only
 a frozen build — now mints a signing key of its own and keeps it there, so
 tokens survive a restart without anybody setting `PORTAL_SECRET_KEY`. A plain
 checkout still gets the development key and the warning.

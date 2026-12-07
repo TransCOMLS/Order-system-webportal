@@ -28,17 +28,20 @@ Railway จะเห็นไฟล์ `Dockerfile` ในรีโปและ�
 
 คลิกขวาที่ service → **Add Volume** → Mount path ใส่ **`/data`**
 
+(ต้องเพิ่มที่หน้า Railway เท่านั้น Railway ไม่ยอมให้ประกาศ `VOLUME` ใน Dockerfile)
+
 ไม่ทำขั้นนี้ ระบบยังรันได้ แต่**ข้อมูลหายทุกครั้งที่อัปเดต** เพราะคอนเทนเนอร์ถูกสร้างใหม่
 
 ### 3. ตั้งค่าตัวแปร
 
-แท็บ **Variables** ของ service ใส่สามตัวนี้
+แท็บ **Variables** ของ service ใส่สี่ตัวนี้
 
 | ตัวแปร | ค่า | หมายเหตุ |
 |---|---|---|
 | `PORTAL_ADMIN_EMAIL` | อีเมลแอดมิน | ใช้สร้างบัญชีแรกครั้งเดียว |
 | `PORTAL_ADMIN_PASSWORD` | รหัสผ่าน 8 ตัวขึ้นไป | **จดไว้** ระบบอ่านกลับไม่ได้ |
 | `PORTAL_BASE_URL` | `https://ชื่อโดเมนของคุณ` | ลิงก์ในอีเมลสร้างจากค่านี้ |
+| `RAILWAY_RUN_UID` | `0` | **ต้องมี** Railway ต่อ Volume เป็นของ root ถ้าไม่ตั้ง ระบบเขียนข้อมูลลง `/data` ไม่ได้และไม่ขึ้น |
 
 ไม่ต้องตั้ง `PORT` (Railway ให้เอง) ไม่ต้องตั้ง `PORTAL_SECRET_KEY` (ระบบสร้างเองเก็บไว้ใน `/data`)
 
@@ -107,6 +110,7 @@ railway ssh -- cat /data/backups/$(railway ssh -- ls /data/backups | tail -1)/po
 | อาการ | ดูที่ |
 |---|---|
 | ขึ้น "Application failed to respond" | แท็บ **Deployments → View Logs** ส่วนใหญ่คือยังไม่ตั้ง Volume หรือ build ยังไม่เสร็จ |
+| Log ขึ้น `Permission denied` ที่ `/data` | ยังไม่ได้ตั้ง `RAILWAY_RUN_UID=0` (ข้อ 3) |
 | เข้าได้แต่ข้อมูลหายหลังอัปเดต | ไม่ได้ตั้ง Volume ที่ `/data` (ข้อ 2) |
 | ล็อกอินแอดมินไม่ได้ | ตัวแปรข้อ 3 ตั้งหลังจาก deploy ครั้งแรก — ระบบสร้างแอดมินเฉพาะตอนฐานข้อมูลว่าง ให้ลบ Volume แล้ว deploy ใหม่ |
 | ลิงก์ในอีเมลกดไม่ได้ | `PORTAL_BASE_URL` ไม่ตรงกับโดเมนจริง |

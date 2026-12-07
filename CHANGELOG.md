@@ -25,6 +25,15 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Railway builds again: no VOLUME in the Dockerfile
+Railway refuses to build a Dockerfile that declares `VOLUME`, so the first
+deploy of CALMS failed validation and the old portal stayed up. The line is
+gone; the volume is attached at `/data` in the service settings, as the guide
+already said. The self-test now checks that `/data` is the home and that the
+Dockerfile declares no `VOLUME`. Railway mounts a volume as root and the image
+runs as an ordinary user, so the Thai guide adds `RAILWAY_RUN_UID=0` to the
+variables to set.
+
 ### Licensed under the GNU AGPL, version 3
 The repository gains a `LICENSE` with the full text of the GNU Affero General
 Public License, version 3, copyright TransCOMLS, and the program says so in an
