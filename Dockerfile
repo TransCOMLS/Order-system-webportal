@@ -1,7 +1,7 @@
 # CALMS in a container, for Railway or anywhere else that runs one.
 #
 # One file, two dependencies, no build step: the image is Python plus the
-# program. The database lives on a volume mounted at /data, which is the only
+# program. The database lives on a Railway Volume mounted at /data, which is the only
 # thing that has to survive a redeploy. Everything else is rebuilt from git.
 FROM python:3.12-slim
 
@@ -23,7 +23,6 @@ ENV PORTAL_HOME=/data \
     PORTAL_THREADS=4 \
     PYTHONUNBUFFERED=1 \
     TZ=Asia/Bangkok
-VOLUME ["/data"]
 EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD python -c "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:%s/api/health'%(os.environ.get('PORT') or 5000)).read()" || exit 1
