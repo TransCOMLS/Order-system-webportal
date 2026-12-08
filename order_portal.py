@@ -701,6 +701,11 @@ CREATE TABLE IF NOT EXISTS site_settings (
     tagline        TEXT,
     accent_colour  TEXT,
     hero_media_id  INTEGER REFERENCES attachments(id),
+    -- The look of every page, not only this one: see /theme.css.
+    logo_media_id     INTEGER REFERENCES attachments(id),
+    backdrop_media_id INTEGER REFERENCES attachments(id),
+    theme_colour      TEXT,
+    topbar_colour     TEXT,
     updated_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -1993,6 +1998,12 @@ COLUMN_ADDITIONS = {
     ],
     "attachments": [
         ("competition_id", "INTEGER REFERENCES competitions(id)"),
+    ],
+    "site_settings": [
+        ("logo_media_id", "INTEGER REFERENCES attachments(id)"),
+        ("backdrop_media_id", "INTEGER REFERENCES attachments(id)"),
+        ("theme_colour", "TEXT"),
+        ("topbar_colour", "TEXT"),
     ],
     "participants": [
         ("given_name", "TEXT"),
@@ -13353,7 +13364,8 @@ def public_media_is_public(conn, attachment_id):
                SELECT 1 FROM site_blocks b JOIN site_media m ON m.block_id = b.id
                WHERE b.is_visible = 1 AND m.attachment_id = :a
                UNION ALL
-               SELECT 1 FROM site_settings s WHERE s.hero_media_id = :a
+               SELECT 1 FROM site_settings s WHERE :a IN (s.hero_media_id, s.logo_media_id,
+                                                           s.backdrop_media_id)
                LIMIT 1""", {"a": attachment_id}).fetchone():
         return True
     return bool(conn.execute(
@@ -13420,7 +13432,83 @@ def site_page_json(conn, include_hidden=False):
         "accent_colour": settings["accent_colour"],
         "hero": public_media_url(settings["hero_media_id"]),
         "blocks": blocks,
+        "look": site_look_json(settings),
     }
+
+
+def site_look_json(settings):
+    """The pictures and colours that dress every page, as /theme.css uses them."""
+    return {
+        "logo": public_media_url(settings["logo_media_id"]),
+        "backdrop": public_media_url(settings["backdrop_media_id"]),
+        "theme_colour": settings["theme_colour"],
+        "topbar_colour": settings["topbar_colour"],
+    }
+
+
+def _hex_rgb(colour):
+    colour = colour.lstrip("#")
+    return tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _mix_with_white(colour, share):
+    """`share` of the colour, the rest white, as a hex value: the pale tint
+    behind an active tab is the brand colour watered down, not a second pick."""
+    return "#" + "".join(f"{round(c * share + 255 * (1 - share)):02X}" for c in _hex_rgb(colour))
+
+
+def _ink_for(colour):
+    """White or near-black, whichever reads on this background."""
+    r, g, b = (c / 255 for c in _hex_rgb(colour))
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "#FFFFFF" if lum < 0.55 else "#111816"
+
+
+def theme_css(settings):
+    """The administrator's look, as a stylesheet laid over the built-in one.
+
+    Every page is built once at start-up and served compressed, so the look
+    cannot be baked into them; it rides in this small sheet instead, which each
+    page links after its own styles so that whatever is set here wins.
+    """
+    out = []
+    theme = settings["theme_colour"]
+    if theme:
+        out.append(f":root {{ --accent: {theme}; --accent-ink: {_ink_for(theme)}; "
+                   f"--accent-soft: {_mix_with_white(theme, 0.14)}; }}")
+    bar = settings["topbar_colour"]
+    if bar:
+        ink = _ink_for(bar)
+        out.append(f".topbar {{ background: {bar}; border-bottom-color: transparent; }}")
+        out.append(f".topbar .brand, .topbar .brand a, .topbar .nav > a, .topbar .nav > a.active, "
+                   f".topbar .nav > a:hover, .topbar .nav-group-btn, .topbar .nav-group-btn:hover, "
+                   f".topbar .nav-group.has-active > .nav-group-btn {{ color: {ink}; }}")
+        out.append(".topbar .nav > a:not(.active), .topbar .nav-group:not(.has-active) > .nav-group-btn "
+                   "{ opacity: 0.85; }")
+    logo = public_media_url(settings["logo_media_id"])
+    if logo:
+        # Read by the page's own script, which puts the picture in the bar.
+        out.append(f':root {{ --brand-logo-src: "{logo}"; }}')
+    backdrop = public_media_url(settings["backdrop_media_id"])
+    if backdrop:
+        # A veil over the picture keeps writing that sits straight on the page
+        # (headings, the muted notes under them) readable whatever the photo is.
+        # Staff and team pages only: the public pages have a banner of their own,
+        # and a scoreboard on a screen across a pool wants nothing behind it.
+        out.append("@media screen { body:not(.pub):has(.topbar) { background-image: linear-gradient(rgba(244,245,244,0.82), "
+                   f"rgba(244,245,244,0.82)), url({backdrop}); background-size: cover; "
+                   "background-position: center; background-attachment: fixed; } }")
+    return "\n".join(out) + "\n"
+
+
+@app.get("/theme.css")
+def theme_stylesheet():
+    css = theme_css(site_settings(db()))
+    etag = '"' + hashlib.sha256(css.encode("utf-8")).hexdigest()[:32] + '"'
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
+    return Response(css, mimetype="text/css",
+                    headers={"ETag": etag, "Cache-Control": "no-cache"})
 
 
 @app.get("/api/public/home")
@@ -13491,6 +13579,13 @@ def update_site_page():
             raise ApiError("A colour is a hex value like #0C5C61")
         fields.append("accent_colour = ?")
         args.append(colour or None)
+    for name in ("theme_colour", "topbar_colour"):
+        if name in data:
+            colour = (clean_text(data.get(name), max_length=9) or "").strip()
+            if colour and not re.fullmatch(r"#[0-9A-Fa-f]{6}", colour):
+                raise ApiError("A colour is a hex value like #0C5C61")
+            fields.append(f"{name} = ?")
+            args.append(colour.upper() if colour else None)
     if not fields:
         raise ApiError("Nothing to change")
     conn.execute(f"UPDATE site_settings SET {', '.join(fields)}, "
@@ -13659,6 +13754,45 @@ def set_site_hero():
     audit(conn, "site.hero", "site", 1, stored["filename"])
     conn.commit()
     return jsonify({"hero": public_media_url(stored["id"])}), 201
+
+
+# The two pictures that dress every page, by the name the editor uses for them.
+SITE_LOOK_PICTURES = {"logo": "logo_media_id", "backdrop": "backdrop_media_id"}
+
+
+@app.post("/api/site/look/<slot>")
+@require_auth
+@require_role("admin")
+def set_site_look_picture(slot):
+    if slot not in SITE_LOOK_PICTURES:
+        raise NotFound("The look takes a logo or a backdrop")
+    conn = db()
+    site_settings(conn)
+    stored = store_attachment(conn, request.files.get("file"), g.current_user["sub"],
+                              kind="public_media")
+    if stored["content_type"] not in PUBLIC_IMAGE_TYPES:
+        conn.rollback()
+        raise ApiError("Upload a picture — JPEG, PNG, WebP, GIF or SVG")
+    conn.execute(f"UPDATE site_settings SET {SITE_LOOK_PICTURES[slot]} = ?, "
+                 f"updated_at = datetime('now') WHERE id = 1", (stored["id"],))
+    audit(conn, f"site.{slot}", "site", 1, stored["filename"])
+    conn.commit()
+    return jsonify(site_look_json(site_settings(conn))), 201
+
+
+@app.delete("/api/site/look/<slot>")
+@require_auth
+@require_role("admin")
+def clear_site_look_picture(slot):
+    if slot not in SITE_LOOK_PICTURES:
+        raise NotFound("The look takes a logo or a backdrop")
+    conn = db()
+    site_settings(conn)
+    conn.execute(f"UPDATE site_settings SET {SITE_LOOK_PICTURES[slot]} = NULL, "
+                 f"updated_at = datetime('now') WHERE id = 1")
+    audit(conn, f"site.{slot}.clear", "site", 1, "")
+    conn.commit()
+    return jsonify(site_look_json(site_settings(conn)))
 
 
 @app.get("/api/public/meets")
@@ -25334,6 +25468,13 @@ TRANSLATIONS = {
         "Vendors": "ผู้ให้บริการ",
         "Price list": "รายการราคา",
         "Accounts": "บัญชีผู้ใช้",
+        # the headings that open a drop-down menu in the top bar and on a competition
+        "Money": "เงินและราคา",
+        "Settings": "ตั้งค่าระบบ",
+        "Set-up": "ตั้งค่าการแข่งขัน",
+        "Teams & entries": "ทีมและการสมัคร",
+        "Running the meet": "ดำเนินการแข่งขัน",
+        "Logistics": "ที่พัก เดินทาง อาหาร",
         "My orders": "งานของฉัน",
         "New order": "สร้างงานใหม่",
         "Account": "บัญชีของฉัน",
@@ -26614,6 +26755,20 @@ TRANSLATIONS = {
         "What this meet runs, and what it is offered":
             "กีฬาที่การแข่งขันนี้จัด และเมนูที่จะแสดง",
         "Across the top of the page": "ด้านบนสุดของหน้า",
+        "The look of the system": "หน้าตาของระบบ",
+        "Every page, for everybody": "มีผลกับทุกหน้า สำหรับผู้ใช้ทุกคน",
+        "A logo in the top bar, a picture behind the pages, and the colours of buttons, links and the bar itself. Leave a colour blank to keep the one it shipped with.":
+            "โลโก้บนแถบด้านบน ภาพพื้นหลังของหน้า และสีของปุ่ม ลิงก์ และแถบด้านบน เว้นช่องสีว่างไว้เพื่อใช้สีเดิมของระบบ",
+        "Main colour": "สีหลัก",
+        "Top bar colour": "สีแถบด้านบน",
+        "Save colours": "บันทึกสี",
+        "PNG or SVG with a clear background works best. It is shown about 36 pixels tall.":
+            "แนะนำไฟล์ PNG หรือ SVG พื้นหลังโปร่งใส แสดงผลสูงประมาณ 36 พิกเซล",
+        "Background picture": "ภาพพื้นหลัง",
+        "Shown faintly behind the staff and team pages, so writing stays readable.":
+            "แสดงแบบจาง ๆ ด้านหลังหน้าของเจ้าหน้าที่และทีม เพื่อให้ยังอ่านตัวหนังสือได้ชัด",
+        "None yet.": "ยังไม่มี",
+        "Pick a picture first": "กรุณาเลือกรูปภาพก่อน",
         "Switch to English": "Switch to English",
         "Switch to ไทย": "เปลี่ยนเป็นภาษาไทย",
     },
@@ -26966,7 +27121,10 @@ h3 { font-size: 16px; color: var(--ink); }
 code { background: #EBEBEA; padding: 2px 6px; border-radius: 4px; font-size: 13.5px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
 
 .topbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 32px; border-bottom: 1px solid var(--border); background: var(--surface); position: sticky; top: 0; z-index: 40; gap: 20px; flex-wrap: wrap; box-shadow: 0 1px 3px rgba(0,0,0,0.02); }
-.topbar .brand { font-weight: 700; font-size: 17px; letter-spacing: -0.01em; }
+.topbar .brand { font-weight: 700; font-size: 17px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
+.lk-colour { display: flex; gap: 8px; align-items: center; }
+.lk-colour input[type="color"] { width: 48px; height: 38px; padding: 2px; flex: 0 0 auto; cursor: pointer; }
+.topbar .brand .brand-logo { height: 36px; max-width: 160px; width: auto; object-fit: contain; display: block; }
 .topbar .nav { display: flex; align-items: center; gap: 20px; font-size: 14.5px; flex-wrap: wrap; font-weight: 500; }
 .topbar .nav .who { color: var(--muted); font-weight: 400; }
 .topbar .nav a { color: var(--muted); }
@@ -27020,6 +27178,27 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .tabs button { border: none; background: none; border-radius: 0; padding: 10px 16px; color: var(--muted); border-bottom: 2px solid transparent; box-shadow: none; font-weight: 500; }
 .tabs button:hover { background: #FAFBFA; color: var(--ink); border-bottom-color: var(--border); }
 .tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+/* A long row of tabs is folded into a few headings, each opening a menu. */
+.tab-group { position: relative; }
+.tab-group > .tab-group-btn::after, .nav-group > .nav-group-btn::after { content: "\25BE"; margin-left: 6px; font-size: 11px; }
+.tab-group.has-active > .tab-group-btn { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.tab-group-btn .tab-current { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.tab-group-btn .tab-current:empty { display: none; }
+.tab-group-btn .tab-current::before { content: "\00B7\00A0"; }
+.tab-menu, .nav-menu { display: none; position: absolute; top: 100%; left: 0; z-index: 45; min-width: 210px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.08);
+  flex-direction: column; gap: 2px; }
+.tab-group.open > .tab-menu, .nav-group.open > .nav-menu { display: flex; }
+.tabs .tab-menu button { width: 100%; justify-content: flex-start; text-align: left; border-bottom: none; border-radius: 6px; padding: 8px 12px; color: var(--ink); }
+.tabs .tab-menu button:hover { background: var(--accent-soft); border-bottom: none; }
+.tabs .tab-menu button.active { background: var(--accent-soft); color: var(--accent); }
+.nav-group { position: relative; }
+.nav-group-btn { border: none; background: none; box-shadow: none; padding: 0; color: var(--muted); font-weight: 500; font-size: inherit; }
+.nav-group-btn:hover { background: none; color: var(--ink); }
+.nav-group.has-active > .nav-group-btn { color: var(--ink); font-weight: 700; }
+.topbar .nav .nav-menu a { padding: 8px 12px; border-radius: 6px; color: var(--ink); white-space: nowrap; }
+.topbar .nav .nav-menu a:hover { background: var(--accent-soft); }
+.topbar .nav .nav-menu a.active { background: var(--accent-soft); color: var(--accent); }
 
 .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 20px; flex-wrap: wrap; background: #F8F9F8; padding: 12px; border-radius: 8px; border: 1px solid var(--border); }
 .toolbar input, .toolbar select { width: auto; min-width: 160px; flex: 0 1 auto; padding: 8px 12px; }
@@ -27614,12 +27793,16 @@ async function guard(id, fn) {
 /* ---------- topbar + notifications ---------- */
 function navLinksFor(user) {
   if (isStaff(user)) {
-    const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
-                   ["/results.html", "Results"], ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"],
-                   ["/finance.html", "Finance"], ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
+    // Eleven links in a row was more than anybody could scan, so all but the
+    // two used every day sit under a heading that opens a menu. An entry
+    // whose second item is a list is such a heading.
+    const links = [["/staff.html", "Queue"], ["/today.html", "Today"],
+                   ["Competitions", [["/competitions.html", "All competitions"], ["/results.html", "Results"],
+                                     ["/dashboard.html", "Dashboard"]]],
+                   ["Money", [["/invoices.html", "Invoices"], ["/finance.html", "Finance"],
+                              ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]]]];
     if (user.role === "admin") {
-      links.push(["/site.html", "Front page"]);
-      links.push(["/accounts.html", "Accounts"]);
+      links.push(["Settings", [["/site.html", "Front page"], ["/accounts.html", "Accounts"]]]);
     }
     return links;
   }
@@ -27641,9 +27824,17 @@ function navLinksFor(user) {
 function renderTopbar(user, activeHref) {
   const nav = $("topbar-nav");
   if (!nav) return;
+  const link = ([href, label]) =>
+    `<a href="${href}" class="${href === activeHref ? "active" : ""}">${label}</a>`;
   nav.innerHTML =
-    navLinksFor(user).map(([href, label]) =>
-      `<a href="${href}" class="${href === activeHref ? "active" : ""}">${label}</a>`).join("") +
+    navLinksFor(user).map((entry) => {
+      if (!Array.isArray(entry[1])) return link(entry);
+      const [heading, items] = entry;
+      const here = items.some(([href]) => href === activeHref);
+      return `<span class="nav-group${here ? " has-active" : ""}">` +
+        `<button type="button" class="nav-group-btn" aria-haspopup="true" aria-expanded="false">${heading}</button>` +
+        `<span class="nav-menu">${items.map(link).join("")}</span></span>`;
+    }).join("") +
     `<button class="bell" id="bell-btn" title="Notifications">&#128276;<span class="count" id="bell-count" style="display:none">0</span></button>` +
     `<a href="/account.html" class="who ${activeHref === "/account.html" ? "active" : ""}">${esc(user.name)} &middot; ${esc(roleLabel(user.role))}</a>` +
     `<button class="small" onclick="logout()">Log out</button>`;
@@ -27673,6 +27864,62 @@ function renderTopbar(user, activeHref) {
   refreshNotificationCount();
   setInterval(refreshNotificationCount, 45000);
 }
+
+/* ---------- drop-down menus: top bar headings and grouped tabs ----------
+ * One listener for the whole page, so a menu works whether it was in the HTML
+ * or drawn later by renderTopbar. A page's own tab handler sets .active on the
+ * button first; this runs after it, as the click bubbles up. */
+function closeMenus(except) {
+  document.querySelectorAll(".nav-group.open, .tab-group.open").forEach((group) => {
+    if (group === except) return;
+    group.classList.remove("open");
+    const opener = group.querySelector(".nav-group-btn, .tab-group-btn");
+    if (opener) opener.setAttribute("aria-expanded", "false");
+  });
+}
+function refreshTabGroups() {
+  document.querySelectorAll(".tab-group").forEach((group) => {
+    const active = group.querySelector(".tab-menu button.active");
+    group.classList.toggle("has-active", !!active);
+    const current = group.querySelector(".tab-current");
+    if (current) current.textContent = active ? active.textContent : "";
+  });
+}
+document.addEventListener("click", (e) => {
+  const opener = e.target.closest(".nav-group-btn, .tab-group-btn");
+  if (opener) {
+    const group = opener.parentElement;
+    const opening = !group.classList.contains("open");
+    closeMenus(group);
+    group.classList.toggle("open", opening);
+    opener.setAttribute("aria-expanded", opening ? "true" : "false");
+    return;
+  }
+  closeMenus();
+  if (e.target.closest(".tab-menu")) refreshTabGroups();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+document.addEventListener("DOMContentLoaded", refreshTabGroups);
+
+// The administrator's logo, if there is one. /theme.css names it, so the page
+// learns of it without a request of its own; it goes in front of the name in
+// the top bar, and stands in for the tab's icon too.
+function applyBrandLogo() {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue("--brand-logo-src").trim();
+  const src = raw.replace(/^["']|["']$/g, "");
+  if (!src.startsWith("/public/media/")) return;
+  document.querySelectorAll(".topbar .brand").forEach((brand) => {
+    if (brand.querySelector(".brand-logo")) return;
+    const img = document.createElement("img");
+    img.className = "brand-logo";
+    img.src = src;
+    img.alt = "";
+    brand.prepend(img);
+  });
+  const icon = document.querySelector('link[rel="icon"]');
+  if (icon) { icon.removeAttribute("type"); icon.href = src; }
+}
+document.addEventListener("DOMContentLoaded", applyBrandLogo);
 
 async function refreshNotificationCount() {
   try {
@@ -30669,26 +30916,48 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div id="status-box"></div></div>
     <div id="error" class="error-banner" style="display:none"></div>
 
+    <!-- Nineteen tabs in a row was too many to find anything in, so they are
+         folded under four headings, in the order a meet is built and run. -->
     <div class="tabs" id="tabs">
-      <button data-pane="overview" class="active">Overview</button>
-      <button data-pane="programme">Programme</button>
-      <button data-pane="schedule">Deadlines</button>
-      <button data-pane="prices">Prices</button>
-      <button data-pane="accreditation">Accreditation</button>
-      <button data-pane="invitations">Invitations</button>
-      <button data-pane="teams">Teams</button>
-      <button data-pane="timetable">Timetable</button>
-      <button data-pane="tournament">Tournament</button>
-      <button data-pane="openwater" id="tab-openwater">Open water</button>
-      <button data-pane="transport">Transport</button>
-      <button data-pane="visas">Visas</button>
-      <button data-pane="meals">Meals</button>
-      <button data-pane="qualifying">Qualifying</button>
-      <button data-pane="training">Training</button>
-      <button data-pane="startlists">Start lists</button>
-      <button data-pane="withdrawals">Withdrawals &amp; protests</button>
-      <button data-pane="reports">Reports</button>
-      <button data-pane="publicpage">Public page</button>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Set-up<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="overview" class="active">Overview</button>
+          <button data-pane="programme">Programme</button>
+          <button data-pane="schedule">Deadlines</button>
+          <button data-pane="prices">Prices</button>
+          <button data-pane="publicpage">Public page</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Teams &amp; entries<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="invitations">Invitations</button>
+          <button data-pane="teams">Teams</button>
+          <button data-pane="accreditation">Accreditation</button>
+          <button data-pane="qualifying">Qualifying</button>
+          <button data-pane="withdrawals">Withdrawals &amp; protests</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Running the meet<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="timetable">Timetable</button>
+          <button data-pane="startlists">Start lists</button>
+          <button data-pane="training">Training</button>
+          <button data-pane="tournament">Tournament</button>
+          <button data-pane="openwater" id="tab-openwater">Open water</button>
+          <button data-pane="reports">Reports</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Logistics<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="transport">Transport</button>
+          <button data-pane="visas">Visas</button>
+          <button data-pane="meals">Meals</button>
+        </div>
+      </div>
     </div>
 
     <div id="pane-overview">
@@ -33723,9 +33992,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     }));
 
     /* ---------- wiring ---------- */
-    document.querySelectorAll("#tabs button").forEach((btn) => {
+    // [data-pane]: the headings that open each group of tabs are buttons too.
+    document.querySelectorAll("#tabs button[data-pane]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("#tabs button[data-pane]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
          "timetable", "tournament", "openwater", "transport", "visas", "meals", "qualifying",
@@ -37406,6 +37676,38 @@ SITE_TEMPLATE = r'''<!doctype html>
     <div id="error" class="error-banner" style="display:none"></div>
 
     <div class="card">
+      <div class="card-head"><h2>The look of the system</h2><span class="muted">Every page, for everybody</span></div>
+      <p class="muted sub">A logo in the top bar, a picture behind the pages, and the colours of
+        buttons, links and the bar itself. Leave a colour blank to keep the one it shipped with.</p>
+      <div class="grid-2">
+        <div><label for="lk-theme">Main colour</label>
+          <div class="lk-colour"><input id="lk-theme-pick" type="color" value="#235A4B" />
+            <input id="lk-theme" type="text" placeholder="#235A4B" /></div></div>
+        <div><label for="lk-bar">Top bar colour</label>
+          <div class="lk-colour"><input id="lk-bar-pick" type="color" value="#FFFFFF" />
+            <input id="lk-bar" type="text" placeholder="#FFFFFF" /></div></div>
+      </div>
+      <div class="actions"><button class="small primary" id="lk-save">Save colours</button>
+        <span class="muted" id="lk-saved"></span></div>
+      <div class="grid-2" style="margin-top:14px;">
+        <div><h3>Logo</h3>
+          <div class="muted fine">PNG or SVG with a clear background works best. It is shown about 36 pixels tall.</div>
+          <div class="actions" style="margin-top:8px;">
+            <input type="file" id="lk-logo-file" accept="image/*" />
+            <button class="small" data-look-upload="logo">Upload</button>
+            <button class="small danger" data-look-clear="logo">Remove</button></div>
+          <div id="lk-logo"></div></div>
+        <div><h3>Background picture</h3>
+          <div class="muted fine">Shown faintly behind the staff and team pages, so writing stays readable.</div>
+          <div class="actions" style="margin-top:8px;">
+            <input type="file" id="lk-backdrop-file" accept="image/*" />
+            <button class="small" data-look-upload="backdrop">Upload</button>
+            <button class="small danger" data-look-clear="backdrop">Remove</button></div>
+          <div id="lk-backdrop"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="card-head"><h2>The banner</h2><span class="muted">Across the top of the page</span></div>
       <div class="grid-2">
         <div><label for="sp-headline">Headline</label>
@@ -37449,6 +37751,17 @@ SITE_TEMPLATE = r'''<!doctype html>
       $("sp-headline").value = page.headline || "";
       $("sp-tagline").value = page.tagline || "";
       $("sp-accent").value = page.accent_colour || "";
+      const look = page.look || {};
+      [["lk-theme", look.theme_colour, "#235A4B"], ["lk-bar", look.topbar_colour, "#FFFFFF"]]
+        .forEach(([id, value, shipped]) => {
+          $(id).value = value || "";
+          $(id + "-pick").value = value || shipped;
+        });
+      ["logo", "backdrop"].forEach((slot) => {
+        $(`lk-${slot}`).innerHTML = look[slot]
+          ? `<img src="${esc(look[slot])}" alt="" style="max-width:${slot === "logo" ? 200 : 320}px;max-height:160px;width:auto;border-radius:6px;margin-top:10px;" />`
+          : `<div class="muted" style="margin-top:8px;">None yet.</div>`;
+      });
       $("sp-hero").innerHTML = page.hero
         ? `<img src="${esc(page.hero)}" alt="" style="max-width:520px;width:100%;border-radius:6px;margin-top:10px;" />`
         : `<div class="muted" style="margin-top:8px;">No banner photograph yet. Without one the
@@ -37582,6 +37895,40 @@ SITE_TEMPLATE = r'''<!doctype html>
       await loadSite();
     }));
 
+    // The colour wheel and the hex box are one setting, kept in step.
+    ["lk-theme", "lk-bar"].forEach((id) => {
+      $(id + "-pick").addEventListener("input", () => { $(id).value = $(id + "-pick").value.toUpperCase(); });
+      $(id).addEventListener("change", () => {
+        if (/^#[0-9A-Fa-f]{6}$/.test($(id).value.trim())) $(id + "-pick").value = $(id).value.trim();
+      });
+    });
+
+    // The look lives in /theme.css, which this page loaded when it opened, so a
+    // reload is the honest way to show what was just saved.
+    $("lk-save").addEventListener("click", () => guard("error", async () => {
+      await api("/api/site/page", { method: "PATCH", body: JSON.stringify({
+        theme_colour: $("lk-theme").value.trim(), topbar_colour: $("lk-bar").value.trim() }) });
+      window.location.reload();
+    }));
+
+    document.querySelectorAll("[data-look-upload]").forEach((btn) => {
+      btn.addEventListener("click", () => guard("error", async () => {
+        const slot = btn.dataset.lookUpload;
+        const file = $(`lk-${slot}-file`).files[0];
+        if (!file) throw new Error("Pick a picture first");
+        const form = new FormData();
+        form.append("file", file);
+        await api(`/api/site/look/${slot}`, { method: "POST", body: form });
+        window.location.reload();
+      }));
+    });
+    document.querySelectorAll("[data-look-clear]").forEach((btn) => {
+      btn.addEventListener("click", () => guard("error", async () => {
+        await api(`/api/site/look/${btn.dataset.lookClear}`, { method: "DELETE" });
+        window.location.reload();
+      }));
+    });
+
     $("sp-hero-btn").addEventListener("click", () => guard("error", async () => {
       const file = $("sp-hero-file").files[0];
       if (!file) throw new Error("Pick a picture first");
@@ -37612,6 +37959,8 @@ FAVICON_SVG = (
     ' stroke-linecap="round" stroke-linejoin="round"/></svg>'
 )
 FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
+# After the page's own styles, so the administrator's look wins over them.
+THEME_LINK = '<link rel="stylesheet" href="/theme.css" />'
 
 
 def render_page(template):
@@ -37619,6 +37968,7 @@ def render_page(template):
     all of them without one of them being edited."""
     return (template
             .replace("<style>", FAVICON_LINK + "<style>", 1)
+            .replace("</head>", THEME_LINK + "</head>", 1)
             .replace("/*SYSTEM_NAME*/", SYSTEM["name"])
             .replace("/*SYSTEM_SHORT*/", SYSTEM["short"])
             .replace("/*STYLE_PLACEHOLDER*/", STYLE_CSS)
@@ -44126,6 +44476,55 @@ def run_selftest():
                                content_type="multipart/form-data")
         check("staff cannot change the banner", response.status_code == 403,
               response.status_code)
+
+        # The look of every page: a logo, a backdrop and two colours, through /theme.css.
+        plain = client.get("/theme.css")
+        check("the theme stylesheet is there before anything is chosen",
+              plain.status_code == 200 and "--accent" not in plain.get_data(as_text=True),
+              plain.status_code)
+        status, site = call("PATCH", "/api/site/page", admin_token,
+                            {"theme_colour": "#7a1f3d", "topbar_colour": "#102030"})
+        check("the system's colours are the administrator's to set",
+              status == 200 and site["look"]["theme_colour"] == "#7A1F3D"
+              and site["look"]["topbar_colour"] == "#102030", site.get("look"))
+        status, refused = call("PATCH", "/api/site/page", admin_token,
+                               {"topbar_colour": "navy"})
+        check("and a top bar colour still has to be a colour", status == 400, refused)
+        response = client.post("/api/site/look/logo",
+                               data={"file": (io.BytesIO(png), "logo.png")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("a logo uploads", response.status_code == 201, response.get_json())
+        logo = (response.get_json() or {}).get("logo") or ""
+        check("and a stranger can fetch it, since it sits on every page",
+              logo and client.get(logo).status_code == 200, logo)
+        response = client.post("/api/site/look/backdrop",
+                               data={"file": (io.BytesIO(png), "pool.png")},
+                               headers={"Authorization": f"Bearer {staff_token}"},
+                               content_type="multipart/form-data")
+        check("staff cannot change the backdrop", response.status_code == 403,
+              response.status_code)
+        response = client.post("/api/site/look/mascot",
+                               data={"file": (io.BytesIO(png), "m.png")},
+                               headers={"Authorization": f"Bearer {admin_token}"},
+                               content_type="multipart/form-data")
+        check("and there is no third picture slot", response.status_code == 404,
+              response.status_code)
+        dressed = client.get("/theme.css")
+        css = dressed.get_data(as_text=True)
+        check("the stylesheet then carries the colours and the logo",
+              "--accent: #7A1F3D" in css and "#102030" in css and logo in css, css)
+        check("with white writing on a dark top bar", "#FFFFFF" in css, css)
+        unchanged = client.get("/theme.css", headers={"If-None-Match": dressed.headers["ETag"]})
+        check("and answers 304 while nothing has changed", unchanged.status_code == 304,
+              unchanged.status_code)
+        check("every page links the stylesheet",
+              '/theme.css' in client.get("/login.html").get_data(as_text=True))
+        status, look = call("DELETE", "/api/site/look/logo", admin_token)
+        check("the logo comes off again", status == 200 and look["logo"] is None, look)
+        call("PATCH", "/api/site/page", admin_token, {"theme_colour": "", "topbar_colour": ""})
+        check("and blank colours put the shipped look back",
+              "--accent" not in client.get("/theme.css").get_data(as_text=True))
 
         status, gallery = call("POST", "/api/site/page/blocks", admin_token,
                                {"kind": "gallery", "heading": "The pool"})
