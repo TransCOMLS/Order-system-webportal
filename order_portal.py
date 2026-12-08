@@ -25334,6 +25334,13 @@ TRANSLATIONS = {
         "Vendors": "ผู้ให้บริการ",
         "Price list": "รายการราคา",
         "Accounts": "บัญชีผู้ใช้",
+        # the headings that open a drop-down menu in the top bar and on a competition
+        "Money": "เงินและราคา",
+        "Settings": "ตั้งค่าระบบ",
+        "Set-up": "ตั้งค่าการแข่งขัน",
+        "Teams & entries": "ทีมและการสมัคร",
+        "Running the meet": "ดำเนินการแข่งขัน",
+        "Logistics": "ที่พัก เดินทาง อาหาร",
         "My orders": "งานของฉัน",
         "New order": "สร้างงานใหม่",
         "Account": "บัญชีของฉัน",
@@ -27020,6 +27027,27 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 .tabs button { border: none; background: none; border-radius: 0; padding: 10px 16px; color: var(--muted); border-bottom: 2px solid transparent; box-shadow: none; font-weight: 500; }
 .tabs button:hover { background: #FAFBFA; color: var(--ink); border-bottom-color: var(--border); }
 .tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+/* A long row of tabs is folded into a few headings, each opening a menu. */
+.tab-group { position: relative; }
+.tab-group > .tab-group-btn::after, .nav-group > .nav-group-btn::after { content: "\25BE"; margin-left: 6px; font-size: 11px; }
+.tab-group.has-active > .tab-group-btn { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.tab-group-btn .tab-current { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.tab-group-btn .tab-current:empty { display: none; }
+.tab-group-btn .tab-current::before { content: "\00B7\00A0"; }
+.tab-menu, .nav-menu { display: none; position: absolute; top: 100%; left: 0; z-index: 45; min-width: 210px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.08);
+  flex-direction: column; gap: 2px; }
+.tab-group.open > .tab-menu, .nav-group.open > .nav-menu { display: flex; }
+.tabs .tab-menu button { width: 100%; justify-content: flex-start; text-align: left; border-bottom: none; border-radius: 6px; padding: 8px 12px; color: var(--ink); }
+.tabs .tab-menu button:hover { background: var(--accent-soft); border-bottom: none; }
+.tabs .tab-menu button.active { background: var(--accent-soft); color: var(--accent); }
+.nav-group { position: relative; }
+.nav-group-btn { border: none; background: none; box-shadow: none; padding: 0; color: var(--muted); font-weight: 500; font-size: inherit; }
+.nav-group-btn:hover { background: none; color: var(--ink); }
+.nav-group.has-active > .nav-group-btn { color: var(--ink); font-weight: 700; }
+.topbar .nav .nav-menu a { padding: 8px 12px; border-radius: 6px; color: var(--ink); white-space: nowrap; }
+.topbar .nav .nav-menu a:hover { background: var(--accent-soft); }
+.topbar .nav .nav-menu a.active { background: var(--accent-soft); color: var(--accent); }
 
 .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 20px; flex-wrap: wrap; background: #F8F9F8; padding: 12px; border-radius: 8px; border: 1px solid var(--border); }
 .toolbar input, .toolbar select { width: auto; min-width: 160px; flex: 0 1 auto; padding: 8px 12px; }
@@ -27614,12 +27642,16 @@ async function guard(id, fn) {
 /* ---------- topbar + notifications ---------- */
 function navLinksFor(user) {
   if (isStaff(user)) {
-    const links = [["/staff.html", "Queue"], ["/today.html", "Today"], ["/competitions.html", "Competitions"],
-                   ["/results.html", "Results"], ["/dashboard.html", "Dashboard"], ["/invoices.html", "Invoices"],
-                   ["/finance.html", "Finance"], ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]];
+    // Eleven links in a row was more than anybody could scan, so all but the
+    // two used every day sit under a heading that opens a menu. An entry
+    // whose second item is a list is such a heading.
+    const links = [["/staff.html", "Queue"], ["/today.html", "Today"],
+                   ["Competitions", [["/competitions.html", "All competitions"], ["/results.html", "Results"],
+                                     ["/dashboard.html", "Dashboard"]]],
+                   ["Money", [["/invoices.html", "Invoices"], ["/finance.html", "Finance"],
+                              ["/vendors.html", "Vendors"], ["/catalogue.html", "Price list"]]]];
     if (user.role === "admin") {
-      links.push(["/site.html", "Front page"]);
-      links.push(["/accounts.html", "Accounts"]);
+      links.push(["Settings", [["/site.html", "Front page"], ["/accounts.html", "Accounts"]]]);
     }
     return links;
   }
@@ -27641,9 +27673,17 @@ function navLinksFor(user) {
 function renderTopbar(user, activeHref) {
   const nav = $("topbar-nav");
   if (!nav) return;
+  const link = ([href, label]) =>
+    `<a href="${href}" class="${href === activeHref ? "active" : ""}">${label}</a>`;
   nav.innerHTML =
-    navLinksFor(user).map(([href, label]) =>
-      `<a href="${href}" class="${href === activeHref ? "active" : ""}">${label}</a>`).join("") +
+    navLinksFor(user).map((entry) => {
+      if (!Array.isArray(entry[1])) return link(entry);
+      const [heading, items] = entry;
+      const here = items.some(([href]) => href === activeHref);
+      return `<span class="nav-group${here ? " has-active" : ""}">` +
+        `<button type="button" class="nav-group-btn" aria-haspopup="true" aria-expanded="false">${heading}</button>` +
+        `<span class="nav-menu">${items.map(link).join("")}</span></span>`;
+    }).join("") +
     `<button class="bell" id="bell-btn" title="Notifications">&#128276;<span class="count" id="bell-count" style="display:none">0</span></button>` +
     `<a href="/account.html" class="who ${activeHref === "/account.html" ? "active" : ""}">${esc(user.name)} &middot; ${esc(roleLabel(user.role))}</a>` +
     `<button class="small" onclick="logout()">Log out</button>`;
@@ -27673,6 +27713,42 @@ function renderTopbar(user, activeHref) {
   refreshNotificationCount();
   setInterval(refreshNotificationCount, 45000);
 }
+
+/* ---------- drop-down menus: top bar headings and grouped tabs ----------
+ * One listener for the whole page, so a menu works whether it was in the HTML
+ * or drawn later by renderTopbar. A page's own tab handler sets .active on the
+ * button first; this runs after it, as the click bubbles up. */
+function closeMenus(except) {
+  document.querySelectorAll(".nav-group.open, .tab-group.open").forEach((group) => {
+    if (group === except) return;
+    group.classList.remove("open");
+    const opener = group.querySelector(".nav-group-btn, .tab-group-btn");
+    if (opener) opener.setAttribute("aria-expanded", "false");
+  });
+}
+function refreshTabGroups() {
+  document.querySelectorAll(".tab-group").forEach((group) => {
+    const active = group.querySelector(".tab-menu button.active");
+    group.classList.toggle("has-active", !!active);
+    const current = group.querySelector(".tab-current");
+    if (current) current.textContent = active ? active.textContent : "";
+  });
+}
+document.addEventListener("click", (e) => {
+  const opener = e.target.closest(".nav-group-btn, .tab-group-btn");
+  if (opener) {
+    const group = opener.parentElement;
+    const opening = !group.classList.contains("open");
+    closeMenus(group);
+    group.classList.toggle("open", opening);
+    opener.setAttribute("aria-expanded", opening ? "true" : "false");
+    return;
+  }
+  closeMenus();
+  if (e.target.closest(".tab-menu")) refreshTabGroups();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
+document.addEventListener("DOMContentLoaded", refreshTabGroups);
 
 async function refreshNotificationCount() {
   try {
@@ -30669,26 +30745,48 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       <div id="status-box"></div></div>
     <div id="error" class="error-banner" style="display:none"></div>
 
+    <!-- Nineteen tabs in a row was too many to find anything in, so they are
+         folded under four headings, in the order a meet is built and run. -->
     <div class="tabs" id="tabs">
-      <button data-pane="overview" class="active">Overview</button>
-      <button data-pane="programme">Programme</button>
-      <button data-pane="schedule">Deadlines</button>
-      <button data-pane="prices">Prices</button>
-      <button data-pane="accreditation">Accreditation</button>
-      <button data-pane="invitations">Invitations</button>
-      <button data-pane="teams">Teams</button>
-      <button data-pane="timetable">Timetable</button>
-      <button data-pane="tournament">Tournament</button>
-      <button data-pane="openwater" id="tab-openwater">Open water</button>
-      <button data-pane="transport">Transport</button>
-      <button data-pane="visas">Visas</button>
-      <button data-pane="meals">Meals</button>
-      <button data-pane="qualifying">Qualifying</button>
-      <button data-pane="training">Training</button>
-      <button data-pane="startlists">Start lists</button>
-      <button data-pane="withdrawals">Withdrawals &amp; protests</button>
-      <button data-pane="reports">Reports</button>
-      <button data-pane="publicpage">Public page</button>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Set-up<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="overview" class="active">Overview</button>
+          <button data-pane="programme">Programme</button>
+          <button data-pane="schedule">Deadlines</button>
+          <button data-pane="prices">Prices</button>
+          <button data-pane="publicpage">Public page</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Teams &amp; entries<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="invitations">Invitations</button>
+          <button data-pane="teams">Teams</button>
+          <button data-pane="accreditation">Accreditation</button>
+          <button data-pane="qualifying">Qualifying</button>
+          <button data-pane="withdrawals">Withdrawals &amp; protests</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Running the meet<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="timetable">Timetable</button>
+          <button data-pane="startlists">Start lists</button>
+          <button data-pane="training">Training</button>
+          <button data-pane="tournament">Tournament</button>
+          <button data-pane="openwater" id="tab-openwater">Open water</button>
+          <button data-pane="reports">Reports</button>
+        </div>
+      </div>
+      <div class="tab-group">
+        <button type="button" class="tab-group-btn" aria-haspopup="true" aria-expanded="false">Logistics<span class="tab-current"></span></button>
+        <div class="tab-menu">
+          <button data-pane="transport">Transport</button>
+          <button data-pane="visas">Visas</button>
+          <button data-pane="meals">Meals</button>
+        </div>
+      </div>
     </div>
 
     <div id="pane-overview">
@@ -33723,9 +33821,10 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
     }));
 
     /* ---------- wiring ---------- */
-    document.querySelectorAll("#tabs button").forEach((btn) => {
+    // [data-pane]: the headings that open each group of tabs are buttons too.
+    document.querySelectorAll("#tabs button[data-pane]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        document.querySelectorAll("#tabs button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll("#tabs button[data-pane]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         ["overview", "programme", "schedule", "prices", "accreditation", "invitations", "teams",
          "timetable", "tournament", "openwater", "transport", "visas", "meals", "qualifying",

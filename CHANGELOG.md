@@ -25,6 +25,15 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Long menus fold into drop-downs
+Staff saw eleven links across the top bar, and a competition had nineteen tabs
+in one row: too many to find anything in. The top bar now keeps Queue and Today
+as links and puts the rest under Competitions, Money and (for an admin)
+Settings, each opening a menu. A competition's tabs sit under four headings:
+Set-up, Teams & entries, Running the meet and Logistics. A heading shows which
+of its tabs is open. Escape or a click elsewhere closes a menu. The new
+headings have Thai translations.
+
 ### Two backups in one second no longer share a folder
 Backup folders are named to the second, so a second backup in the same second
 wrote into the first one's folder. The self-test takes three in a row and
