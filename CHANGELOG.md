@@ -25,6 +25,17 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### The administrator dresses the whole system
+The front page could carry a banner photograph and a colour, but every page
+behind sign-in looked the same everywhere. Settings → Front page now has a
+"Look of the system" card: a logo that sits in the top bar (and becomes the
+browser tab icon), a background picture shown faintly behind the staff and
+team pages, a main colour for buttons, links and active tabs, and a colour for
+the top bar itself, with the writing on it turned white or dark to suit. It
+all arrives through a small `/theme.css` that every page links after its own
+styles, because the pages themselves are built once and served compressed.
+Clearing a colour or removing a picture puts the shipped look back.
+
 ### Long menus fold into drop-downs
 Staff saw eleven links across the top bar, and a competition had nineteen tabs
 in one row: too many to find anything in. The top bar now keeps Queue and Today
